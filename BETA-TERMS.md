@@ -42,7 +42,7 @@ I may use your ideas and suggestions in HybridCAD without payment.
 
 Agents work through your own account with the AI service that you choose. The part, its pictures, your words and the files that an agent reads for the task go to that service. Its terms and prices apply, and I do not control them.
 
-You choose in the settings what an agent may do on your computer. With full access it can read and change your files and run commands: this is off by default, and turning it on is your decision and your risk.
+You choose in the settings what an agent may do on your computer. By default it reads only the folder of your project and the folders you add. This keeps an agent to its work, but it is not a protection: its code runs inside HybridCAD with your rights, so do not let agents work on a computer with other people's secrets. With full access an agent can read and change all your files and run commands: this is off by default, and turning it on is your decision and your risk.
 
 ## 8. Your contact details
 

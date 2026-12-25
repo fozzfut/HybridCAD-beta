@@ -8,7 +8,7 @@ CAD for Windows, made for an engineer and AI agents who work on the same project
 
 My name is Ilia Sidorov, I am an R&D engineer. I got tired of Fusion 360, so I forked FreeCAD. I rebuild its tools and the geometry kernel under them, and I added a review module: I give parts to AI agents there, check what they made, and finish by hand what is left.
 
-- **Film**, 28 minutes with chapters, the same jobs in FreeCAD 26.3.0 and in HybridCAD beta: [youtu.be/81Wh3bxc23Y](https://youtu.be/81Wh3bxc23Y)
+- **Film**, 28 minutes, contents in its description, the same jobs in FreeCAD 26.3.0 and in HybridCAD beta: [youtu.be/81Wh3bxc23Y](https://youtu.be/81Wh3bxc23Y)
 - **My site**: [iliasidorov.com](https://iliasidorov.com)
 
 ## Ask for access
@@ -52,11 +52,12 @@ And beyond the numbers:
 ## What you need
 
 - Windows 11, 64-bit. I have not tried Windows 10.
-- About 3 GB of free disk space.
+- About 1.5 GB of free disk space.
 - My own laptop has a Ryzen 5 5600U, 16 GB of memory and an NVIDIA RTX 3050. How the beta feels on other computers is one of the things I want to learn from you.
-- For the AI agents: your own Claude account with Claude Code. Everything else works without it.
+- For the AI agents: your own [Claude Console](https://platform.claude.com) account. You pay Anthropic for what the agents use, and Claude is [not available in every country](https://www.anthropic.com/supported-countries). The rest, about 0.4 GB, is downloaded by the button **Install** in HybridCAD: HD Review > Set Up Agent and Voice. Models of Ollama or LM Studio on your own computer need no account, but that is new and I have hardly tried it.
+- Everything else works without agents.
 
-The beta installs next to your FreeCAD, for your Windows user only, and keeps its settings separately. The installer is not signed yet, so Windows will warn you about an unknown publisher.
+The beta installs next to your FreeCAD, for your Windows user only, and keeps its settings separately. The installer is not signed yet, so Windows says that it protected your PC: press **More info**, then **Run anyway**.
 
 ## What is not ready
 
@@ -65,7 +66,8 @@ The beta installs next to your FreeCAD, for your Windows user only, and keeps it
 - HybridCAD saves `.FCStd` files. FreeCAD opens them and shows the shapes, but the history of HybridCAD operations does not rebuild there.
 - STEP import takes about as long as in FreeCAD, and 1,000 different parts open more slowly: 9.5 s against 6.6.
 - Drawings and design documents: a first trial version, only to look at.
-- Voice input understands only Russian so far.
+- Voice input takes patience to set up: it needs Python 3.9 and a download of 3.6 GB.
+- Left out because of their licences: the FEM solver and mesher (CalculiX, Gmsh), the video of an assembly's motion and the sun's path in BIM. The official FreeCAD has them.
 - Windows only.
 
 ## If something goes wrong
@@ -78,7 +80,8 @@ The export replaces your user name, folders, computer name and e-mail. **The mod
 
 - HybridCAD has no accounts and no telemetry. It does not report anything to me.
 - Your models stay on your computer.
-- AI agents are the exception. When you give an agent a task, the part, its pictures, your words and the files that the agent reads go to the AI service, through your own account with it. An agent may search the web and read files in the folder of your project, and you can switch both off. Full access to your computer is off until you turn it on yourself.
+- AI agents are the exception. When you give an agent a task, the part, its pictures, your words and the files that the agent reads go to the AI service, through your own account with it. An agent may search the web, and it reads only the folder of your project and the folders you add yourself. You can switch both off. Full access to your computer is off until you turn it on.
+- These limits keep an agent to its work, but **they are not a wall**: its code runs inside HybridCAD with your rights. Do not let agents work on a computer with other people's secrets.
 
 ## Licences and sources
 
