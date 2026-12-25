@@ -1,0 +1,88 @@
+# HybridCAD beta
+
+**English** · [Русский](README.ru.md)
+
+CAD for Windows, made for an engineer and AI agents who work on the same project. It is my fork of FreeCAD 26.3.
+
+![Three levels of help: by hand, from a drawing, from rough blocks](img/three-levels.png)
+
+My name is Ilia Sidorov, I am an R&D engineer. I got tired of Fusion 360, so I forked FreeCAD. I rebuild its tools and the geometry kernel under them, and I added a review module: I give parts to AI agents there, check what they made, and finish by hand what is left.
+
+- **Film**, 28 minutes with chapters, the same jobs in FreeCAD 26.3.0 and in HybridCAD beta: [youtu.be/81Wh3bxc23Y](https://youtu.be/81Wh3bxc23Y)
+- **My site**: [iliasidorov.com](https://iliasidorov.com)
+
+## Ask for access
+
+The beta is given on request, there is no public download. Write to me: my e-mail, Telegram, WhatsApp and LinkedIn are [on my site](https://iliasidorov.com/#contact). Please tell me:
+
+1. what you design;
+2. which CAD you work in now;
+3. your version of Windows, and your graphics card if you know it;
+4. whether you want to try the AI agents.
+
+I read every request myself and give access step by step. The answer is a link to the installer and to the sources of the libraries I changed.
+
+**Now, 26 December 2026:** I am checking the first build for testers. You can write already, I will answer when it is ready.
+
+The beta is free. [The terms for testers](BETA-TERMS.md) take two minutes to read.
+
+## What is different
+
+| Same job, same laptop | FreeCAD 26.3.0 | HybridCAD beta | In the film |
+|---|---|---|---|
+| One more M6 hole in a part | 18 actions | **9** | [7:28](https://youtu.be/81Wh3bxc23Y?t=448) |
+| One hole through three files of an assembly | 34 actions | **12** | [7:28](https://youtu.be/81Wh3bxc23Y?t=448) |
+| A whole bearing block from an empty file | 81 actions | **68** | [7:28](https://youtu.be/81Wh3bxc23Y?t=448) |
+| 316 chamfers and shells with an exact answer | 84 right, 145 refused, 87 wrong with the status Valid | **290 right, 26 refused, none wrong** | [14:52](https://youtu.be/81Wh3bxc23Y?t=892) |
+| Assembly of 1,141 separate parts, first picture | 32 s | **13 s** | [1:31](https://youtu.be/81Wh3bxc23Y?t=91) |
+| Dragging that assembly across the screen, NVIDIA RTX 3050 | 12 frames per second | **50** | [1:31](https://youtu.be/81Wh3bxc23Y?t=91) |
+
+One action is one click, one key or one typed value.
+
+And beyond the numbers:
+
+- **AI agents and review.** Mark a face, write what you want, and an agent changes the part. Agents also build parts [from rough blocks](https://youtu.be/81Wh3bxc23Y?t=276) and [from a drawing or a sketch](https://youtu.be/81Wh3bxc23Y?t=358). You accept the result or send it back with a reason.
+- **Modelling the way Fusion 360 does it.** A ribbon with Extrude, Hole, Press Pull, Fillet and Joint, familiar shortcuts, a timeline for every part.
+- **Faces of other parts in your sketch** [without a ShapeBinder by hand](https://youtu.be/81Wh3bxc23Y?t=807), also when the other part is in another file.
+- **A section view** [with hatching](https://youtu.be/81Wh3bxc23Y?t=762) that stays on while the plane moves.
+- **An honest refusal.** When an operation cannot be built, HybridCAD says why and leaves the model as it was.
+
+![The window of HybridCAD beta with the Hole panel](img/window.png)
+
+## What you need
+
+- Windows 11, 64-bit. I have not tried Windows 10.
+- About 3 GB of free disk space.
+- My own laptop has a Ryzen 5 5600U, 16 GB of memory and an NVIDIA RTX 3050. How the beta feels on other computers is one of the things I want to learn from you.
+- For the AI agents: your own Claude account with Claude Code. Everything else works without it.
+
+The beta installs next to your FreeCAD, for your Windows user only, and keeps its settings separately. The installer is not signed yet, so Windows will warn you about an unknown publisher.
+
+## What is not ready
+
+- It is a beta: it can crash or build a wrong shape. **Work on copies of your files** and check the result.
+- Some shapes are still refused.
+- HybridCAD saves `.FCStd` files. FreeCAD opens them and shows the shapes, but the history of HybridCAD operations does not rebuild there.
+- STEP import takes about as long as in FreeCAD, and 1,000 different parts open more slowly: 9.5 s against 6.6.
+- Drawings and design documents: a first trial version, only to look at.
+- Voice input understands only Russian so far.
+- Windows only.
+
+## If something goes wrong
+
+Press **F8** in HybridCAD: it takes a picture of the window, the last actions and a copy of the model, and you write what you expected. Then open the list of reviews, choose **Export selected**, and send me the ZIP.
+
+The export replaces your user name, folders, computer name and e-mail. **The model and the pictures stay in it**, so do not send parts that you have no right to show.
+
+## Your files and your data
+
+- HybridCAD has no accounts and no telemetry. It does not report anything to me.
+- Your models stay on your computer.
+- AI agents are the exception. When you give an agent a task, the part, its pictures, your words and the files that the agent reads go to the AI service, through your own account with it. An agent may search the web and read files in the folder of your project, and you can switch both off. Full access to your computer is off until you turn it on yourself.
+
+## Licences and sources
+
+- FreeCAD, Open CASCADE Technology and OndselSolver, which I changed, are under the GNU LGPL 2.1. Everyone who gets the program also gets their complete sources. Some of my kernel fixes are already public: [freecad-kernel-fixes](https://github.com/fozzfut/freecad-kernel-fixes).
+- The HybridCAD module itself (ribbon, review, agents) is my own closed code. Testers use it under the [terms for testers](BETA-TERMS.md).
+
+HybridCAD is an independent project. It is not affiliated with or endorsed by the FreeCAD project, Open Cascade, Autodesk or Anthropic. Fusion 360 is a trademark of Autodesk, Claude is a trademark of Anthropic. FreeCAD itself lives at [freecad.org](https://www.freecad.org).
