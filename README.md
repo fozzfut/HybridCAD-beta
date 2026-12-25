@@ -54,7 +54,7 @@ And beyond the numbers:
 - Windows 11, 64-bit. I have not tried Windows 10.
 - About 1.5 GB of free disk space.
 - My own laptop has a Ryzen 5 5600U, 16 GB of memory and an NVIDIA RTX 3050. How the beta feels on other computers is one of the things I want to learn from you.
-- For the AI agents: your own [Claude Console](https://platform.claude.com) account. You pay Anthropic for what the agents use, and Claude is [not available in every country](https://www.anthropic.com/supported-countries). The rest, about 0.4 GB, is downloaded by the button **Install** in HybridCAD: HD Review > Set Up Agent and Voice. Models of Ollama or LM Studio on your own computer need no account, but that is new and I have hardly tried it.
+- For the AI agents: your own [Claude Console](https://platform.claude.com) account. You pay Anthropic for what the agents use, and Claude is [not available in every country](https://www.anthropic.com/supported-countries). The rest, about 0.4 GB, is downloaded by the button **Install** in HybridCAD, menu HybridDesign > Review > Set Up Agent and Voice. Models of Ollama or LM Studio on your own computer need no account, but that is new and I have hardly tried it.
 - Everything else works without agents.
 
 The beta installs next to your FreeCAD, for your Windows user only, and keeps its settings separately. The installer is not signed yet, so Windows says that it protected your PC: press **More info**, then **Run anyway**.
