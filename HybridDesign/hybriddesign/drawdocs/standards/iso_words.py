@@ -4,7 +4,6 @@ import re
 
 N = r"\d+(?:,\d+)?"
 D = r"Ø" + N + r"(?:[A-Za-z]{1,2}\d{1,2})?"
-M = r"M" + N + r"(?:(?:×" + N + r")?-\d[GHgh])?"
 A = r"\d+°(?:\d+′)?"
 
 
@@ -27,20 +26,28 @@ def russian(text):
 
 _RECORDS = [(re.compile("^" + rx + r"(\*?)$"), to) for rx, to in (
     (r"(%s)/(%s)×(%s)×(%s)°" % (D, D, N, N), r"\1 ⌴\2 ↧\3 ×\4°\5"),
-    (r"(%s)/(%s)×(%s)°" % (D, D, N), r"\1 ⌵\2×\3°\4"),
-    (r"(%s)/(%s)×(%s)" % (D, D, N), r"\1 ⌴\2 ↧\3\4"),
-    (r"(%s)/(%s)×(%s)°" % (D, N, N), r"\1, \2×\3°\4"),
     (r"(%s)×(%s)-(%s)×(%s)°" % (D, N, N, N), r"\1 ↧\2, \3×\4°\5"),
-    (r"(%s)×(%s)" % (D, N), r"\1 ↧\2\3"),
-    (r"(%s)×(%s)-(%s)/(%s)×(%s)°" % (M, N, N, N, N), r"\1×\2/\3, \4×\5°\6"),
-    (r"(%s)×(%s)-(%s)" % (M, N, N), r"\1×\2/\3\4"),
-    (r"(%s)×(%s)/(%s)×(%s)°" % (M, N, N, N), r"\1×\2, \3×\4°\5"),
-    (r"(%s)/(%s)×(%s)°" % (M, D, N), r"\1 ⌵\2×\3°\4"),
-    (r"(%s)/(%s)×(%s)" % (M, D, N), r"\1 ⌴\2 ↧\3\4"),
-    (r"(%s)/(%s)×(%s)°" % (M, N, N), r"\1, \2×\3°\4"),
     (r"(\d+)×(%s)=(%s)" % (N, N), r"\1×\2 (=\3)\4"),
     (r"(\d+)×(%s)=(%s)" % (A, A), r"\1×\2 (=\3)\4"),
     (r"s(%s)" % N, r"t=\1\2"))]
+
+
+_STEP = r"Ø?%s×(?:%s|%s)" % (N, A, N)
+_THREAD = r"M%s(?:×%s)?(?:-\d\w*(?:-LH)?)?|(?:G|Rc)\d+(?: \d+/\d+|/\d+)?(?:LH)?|#?\d+(?: \d+/\d+|/\d+)?-%s (?:UN[A-Z]+|NPT|BS[WF])(?:-\w+)*" % (N, N, N)
+_HOLE = re.compile(r"^(%s|%s)(?:×(%s)(?:-(%s))?)?((?:/%s)*)(?:, с обратной стороны (%s(?:/%s)*))?(\*?)$" % (D, _THREAD, N, N, _STEP, _STEP, _STEP))
+
+
+def _hole(m):
+    head, reach, depth, near, far, star = m.groups()
+
+    def step(text):
+        size, _x, deep = text.partition("×")
+        return ", " + text if size[0] != "Ø" else " ⌵" + text if "°" in deep else " ⌴%s ↧%s" % (size, deep)
+    out = head + ("" if reach is None else (" ↧" if head[0] == "Ø" else "×") + reach) + ("/" + depth if depth else "")
+    out += "".join(step(t) for t in near.split("/")[1:])
+    if far:
+        out += ", far side " + "".join(step(t) for t in far.split("/")).lstrip(", ")
+    return out + star
 
 
 _TIMES = re.compile(r"^(\d+) (?:отв\.|отверсти[ея]|фаск[аи]|фасок|паза?|пазов|радиуса?|радиусов|бобышк[аи]|бобышек|мест[ао]?) (.+)$")
@@ -99,6 +106,7 @@ _LINES = [(re.compile("^" + rx + "$", re.I), to) for rx, to in (
     (r"(?:Неуказанные радиусы|Радиусы скруглений) (%s) мм(?:, кроме скруглений рёбер (.+?) — по электронной модели детали)?\.?" % N,
      _radii),
     (r"Неуказанные радиусы (%s) мм,? (?:max|не более)\.?" % N, r"Radii not indicated: \1 mm max."),
+    (r"Неуказанные радиусы: наружные (%s) мм, внутренние (%s) мм\.?" % (N, N), r"Radii not indicated: \1 mm outside, \2 mm inside."),
     (r"Неуказанные фаски (%s×\S+?)\.?" % N, r"Chamfers not indicated: \1."),
     (r"Размеры отверстия ([\d–, ]+) — по таблице 1\.", r"Size of hole \1: table 1."),
     (r"Размеры отверстий ([\d–, ]+) — по таблице 1\.", r"Sizes of holes \1: table 1."),
@@ -149,6 +157,9 @@ def _say(text):
         m = rx.match(text)
         if m:
             return m.expand(to)
+    m = _HOLE.match(text)
+    if m:
+        return _hole(m)
     if not russian(text):
         return text
     if text in LETTER:

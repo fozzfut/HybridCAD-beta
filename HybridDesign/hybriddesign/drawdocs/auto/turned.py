@@ -215,7 +215,7 @@ def _thread(stack, at):
     if not thread:
         return {}
     span = thread.get("span") or None
-    return {"thread": dict({k: thread.get(k) for k in ("size", "pitch", "fine", "cls", "length", "inferred")},
+    return {"thread": dict({k: thread.get(k) for k in ("size", "pitch", "fine", "cls", "nominal", "inferred", "turns")},
                            x=sorted(at(t) for t in span) if span else None)}
 
 
@@ -229,6 +229,26 @@ def _hole(stack, place, axes):
     at = lambda t: round(x0 + way * t, 4)
     return dict({"y": y, "z": z, "segs": _pieces(stack, at), "open": [stack["open0"], stack["open1"]][::way], "faces": []},
                 **_thread(stack, at))
+
+
+def borders(thread, lo, hi):
+    if not thread or thread.get("inferred") or not thread.get("x"):
+        return []
+    return [(t, n) for n, t in enumerate(thread["x"]) if (t - lo > 0.05 if n == 0 else hi - t > 0.05)]
+
+
+def made_from(segs, ends, thread=None):
+    sides = [w for w, is_open in zip((-1, 1), ends) if is_open]
+    if len(sides) < 2:
+        return sides
+    r = min(s["p"][1] for s in segs if s["kind"] == "cyl")
+    core = [s for s in segs if s["kind"] == "cyl" and abs(s["p"][1] - r) < 1e-3]
+    if thread and not thread.get("inferred") and thread.get("x"):
+        inside = [thread["x"][0] > core[0]["p"][0] + 1e-3, thread["x"][1] < core[-1]["q"][0] - 1e-3]
+        if inside[0] != inside[1]:
+            return [1 if inside[0] else -1]
+    wide = [max(s["p"][1], s["q"][1]) for s in (segs[0], segs[-1])]
+    return sides if abs(wide[0] - wide[1]) < 1e-3 else [-1 if wide[0] > wide[1] else 1]
 
 
 def _radials(stacks, place, shape):
@@ -351,11 +371,13 @@ def _groups(holes, profile):
             clear = [all(free(profile, x, r, way) for r in (g["r"] - 0.9 * half, g["r"], g["r"] + 0.9 * half))
                      for x, way in ((x0, -1), (x1, 1))]
             g["seen"] = [bool(o and c) for o, c in zip(g["open"], clear)]
+            own = [bool(s and w in made_from(g["segs"], g["open"], g.get("thread"))) for s, w in zip(g["seen"], (-1, 1))]
+            g["seen"] = own if any(own) else g["seen"]
             out.append(g)
     return sorted(out, key=lambda g: (-g["r"], -len(g["angles"])))
 
 
-def _explain(shape, stacks, place):
+def _explain(shape, stacks, place, studs=()):
     rows, holes, rest = [], [], []
     radials = _radials(stacks, place, shape)
     axes = _lines_along(shape, place)
@@ -400,6 +422,15 @@ def _explain(shape, stacks, place):
                         abs(s["p"][0] - k["p"][0]) < 1e-3 or abs(s["q"][0] - k["q"][0]) < 1e-3 for k in h["segs"]):
                     s["thread"] = h["thread"]
                     break
+    for th in studs:
+        a, c = V(*th["a"]), V(*th["c"])
+        _x, y, z = place.of(c)
+        if abs(abs(a.dot(place.x)) - 1) > 1e-7 or math.hypot(y, z) > 1e-3:
+            continue
+        lo, hi = sorted(round(place.of(c + a * t)[0], 4) for t in th["span"])
+        for s in profile:
+            if s["kind"] == "cyl" and not s["inner"] and abs(s["p"][1] - th["r"]) < 1e-3 and s["p"][0] < hi - 1e-3 and s["q"][0] > lo + 1e-3:
+                s["thread"] = dict({k: th[k] for k in ("size", "pitch", "fine", "cls", "nominal", "inferred", "turns", "root")}, x=[lo, hi])
     for s in profile:
         s.pop("span", None)
     cuts, rest = features.find(shape, rest, place, profile) if rest else ([], [])
@@ -726,7 +757,7 @@ def _outline(g, angle):
     return out
 
 
-def read(shape, stacks, side="auto", turn=0, whole=True):
+def read(shape, stacks, side="auto", turn=0, whole=True, studs=()):
     line = axis_line(shape)
     if line is None:
         return None
@@ -741,7 +772,7 @@ def read(shape, stacks, side="auto", turn=0, whole=True):
     def explain(x, y):
         bb = fc_export.tight_bb(fc_export.to_view(shape, (x, y, x.cross(y))))
         place = _Place(x, y, foot, bb.XMin)
-        return place, bb, _explain(shape, stacks, place)
+        return place, bb, _explain(shape, stacks, place, studs)
     place, bb, (profile, holes, radials, cuts, rest) = explain(axis, up)
     if rest and not whole:
         return {"rest": rest}

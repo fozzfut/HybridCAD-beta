@@ -786,11 +786,11 @@ def follow(binder):
                 setattr(obj, PIN_PROP, then.inverse().multiply(geometry.global_placement(obj)))
                 setattr(obj, PIN_OFFSET_PROP, App.Placement(obj.AttachmentOffset))
                 setattr(obj, PIN_REF_PROP, _attachment_key(obj))
-            want = src.multiply(getattr(obj, PIN_PROP))
             attached = _attached_frame(obj)
             if attached is None:
                 continue
             g_host = geometry.global_placement(obj).multiply(obj.Placement.inverse())
+            want = _on_its_face(obj, g_host.multiply(attached), src.multiply(getattr(obj, PIN_PROP)))
             offset = attached.inverse().multiply(g_host.inverse()).multiply(want)
             _record_source(obj, src)
             if _placement_differs(offset, obj.AttachmentOffset):
@@ -929,6 +929,20 @@ def drawings_on(binder):
     return [o for o in binder.InList if attached_to_reference(o) is binder]
 
 
+def _on_its_face(obj, attached, want):
+    if getattr(obj, "MapMode", "") != "FlatFace":
+        return want
+    held = getattr(obj, PIN_OFFSET_PROP)
+    offset = attached.inverse().multiply(want)
+    up = App.Vector(0, 0, 1)
+    was, now = held.Rotation.multVec(up), offset.Rotation.multVec(up)
+    if was.dot(now) <= 0:
+        return want
+    turn = App.Rotation(now, was).multiply(offset.Rotation)
+    place = App.Placement(App.Vector(offset.Base.x, offset.Base.y, held.Base.z), turn)
+    return attached.multiply(place) if _placement_differs(place, offset) else want
+
+
 def pinned_placement(obj):
     if not is_pinned(obj):
         return None
@@ -936,7 +950,10 @@ def pinned_placement(obj):
     if binder is None:
         return None
     src = source_frame(binder)
-    return None if src is None else src.multiply(getattr(obj, PIN_PROP))
+    if src is None:
+        return None
+    attached = geometry.global_placement(obj).multiply(obj.AttachmentOffset.inverse())
+    return _on_its_face(obj, attached, src.multiply(getattr(obj, PIN_PROP)))
 
 
 def _probe_points(obj):

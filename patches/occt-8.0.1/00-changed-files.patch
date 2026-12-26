@@ -6,16 +6,16 @@ Subject: [PATCH] HybridCAD: list of the changed files
 - Every changed file carries a notice on its first lines (LGPL 2.1,
   section 2b); the notice refers to this list.
 ---
- CHANGES-HybridCAD.txt | 161 ++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 161 insertions(+)
+ CHANGES-HybridCAD.txt | 163 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 163 insertions(+)
  create mode 100644 CHANGES-HybridCAD.txt
 
 diff --git a/CHANGES-HybridCAD.txt b/CHANGES-HybridCAD.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f4877510f209d03dfa4870f76be5338ab302771
+index 0000000000000000000000000000000000000000..fee285b1f7a0d0722fa22f9c3b37ec09c739b0b7
 --- /dev/null
 +++ b/CHANGES-HybridCAD.txt
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,163 @@
 +Changes of HybridCAD in Open CASCADE Technology, https://github.com/Open-Cascade-SAS/OCCT, tag V8_0_1
 +
 +Every changed file carries a notice on its first lines. A = added, M = changed, D = removed.
@@ -23,6 +23,8 @@ index 0000000000000000000000000000000000000000..6f4877510f209d03dfa4870f76be5338
 +
 +M   adm/MODULES
 +M*  resources/DrawResources/DrawPlugin
++M   src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.cxx
++M   src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.hxx
 +A   src/Draw/TKGeomCertTest/CMakeLists.txt
 +A   src/Draw/TKGeomCertTest/EXTERNLIB.cmake
 +A   src/Draw/TKGeomCertTest/FILES.cmake

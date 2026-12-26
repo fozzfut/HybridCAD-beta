@@ -135,7 +135,7 @@ def _through(objects):
 class _Below(object):
     def __init__(self, objects):
         self.objects, self._found, self._parts = objects, {}, {}
-        self._moved = any(map(face_moves._is_step, objects))
+        self._moved = any(map(readings.moves, objects))
 
     def feature(self, gone):
         base = gone
@@ -290,7 +290,8 @@ def _counts(user, prop, its):
     elif prop == "Support":
         readers = [u for u in user.InList if not is_holder(u)]
         lying = bool(readers) and all(getattr(u, "MapMode", "") == "FlatFace"
-                                      and [row[0] for row in _references(u, [user])] == ["AttachmentSupport"] for u in readers)
+                                      and {row[0] for row in _references(u, [user])} <= {"AttachmentSupport", "ExternalGeometry"}
+                                      for u in readers)
     else:
         lying = is_solid_feature(user) and prop in LINES + ENDS and (
             prop != "StartReference" or its.line is not None)
@@ -965,13 +966,20 @@ def delete_bodies(bodies, transaction=True):
 
 def _bare(docs):
     from hybriddesign.ops import fillet_feature
-    return {_id(o) for d in docs for o in fillet_feature.bare(d.Objects)}
+    return {_id(o): len(o.EdgeNames) for d in docs for o in d.Objects if fillet_feature.is_hd_blend(o)}
 
 
 def _bare_note(docs, before):
     from hybriddesign.ops import fillet_feature
-    now = [o for d in docs for o in fillet_feature.bare(d.Objects) if _id(o) not in before]
-    return "; " + fillet_feature.bare_note(now) if now else ""
+    fewer = [o for d in docs for o in d.Objects
+             if fillet_feature.is_hd_blend(o) and len(o.EdgeNames) < before.get(_id(o), 0)]
+    now = fillet_feature.bare(fewer)
+    out = [fillet_feature.bare_note(now)] if now else []
+    for o in fewer:
+        gone = before[_id(o)] - len(o.EdgeNames)
+        if list(o.EdgeNames):
+            out.append("%d edge%s of %s went with it" % (gone, "" if gone == 1 else "s", o.Label))
+    return "".join("; " + text for text in out)
 
 
 def _released_note(released):

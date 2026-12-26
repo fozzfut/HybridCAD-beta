@@ -372,10 +372,16 @@ _drilled = {}
 
 def _set_thread(h, thread, tap, fit, model_thread=False):
     ttype, size = thread
+    kept = str(h.ThreadClass) if h.Threaded and str(h.ThreadType) == ttype else ""
     h.ThreadType = ttype
     h.ThreadSize = pick_thread_size(h, size)
     if tap == "tapped":
         h.Threaded = True
+
+        classes = h.getEnumerationsOfProperty("ThreadClass") or []
+        usual = next((c for c in (kept, "6H", "2B", "Normal") if c in classes), None)
+        if usual is not None and str(h.ThreadClass) != usual:
+            h.ThreadClass = usual
         h.ModelThread = bool(model_thread)
     else:
         h.Threaded = False

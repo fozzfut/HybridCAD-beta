@@ -1,5 +1,6 @@
 # HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Stable references: a face, an edge or a vertex a feature is built on, found again by its geometry when FreeCAD has lost its name."""
+import collections
 import contextlib
 import json
 import math
@@ -9,7 +10,7 @@ import FreeCAD as App
 
 from hybriddesign import log
 from hybriddesign.ops import edge_id
-from hybriddesign.ops.geometry import LINK_KINDS
+from hybriddesign.ops.geometry import LINK_KINDS, curve_kind
 
 PROP = "HD_FaceRefs"
 LINK_TYPES = ("App::PropertyLinkSub", "App::PropertyLinkSubList", "App::PropertyLinkSubHidden",
@@ -291,6 +292,68 @@ def origin_of(owner, name, row):
             row["loose"] = loose
         elif loose:
             row["like"] = loose
+        beside = _beside(owner).get(int(name[4:])) if row["elem"] == "Edge" else None
+        if beside and list(_beside(owner).values()).count(beside) == 1:
+            row["beside"] = list(beside)
+        around = _around(owner).get(int(name[4:]), []) if row["elem"] == "Edge" else []
+        if around:
+            row["around"] = [list(each) for each in around]
+
+
+def _meeting(owner):
+    def read():
+        roots = dict((i, root) for root, faces in _origins(owner, "Face", True).items() if len(faces) == 1 for i in faces)
+        if not roots:
+            return {}, {}
+        from hybriddesign.ops.geometry import unnamed
+        shape = unnamed(owner.Shape)
+        edges, faces = {}, {}
+        for i, edge in enumerate(shape.Edges, 1):
+            edges.setdefault(edge.hashCode(), []).append((i, edge))
+        for i, face in enumerate(shape.Faces, 1):
+            for edge in face.Edges:
+                n = next((n for n, one in edges.get(edge.hashCode(), ()) if one.isSame(edge)), None)
+                if n is not None and i not in faces.setdefault(n, []):
+                    faces[n].append(i)
+        return roots, faces
+    return _once("meeting", owner, "Edge", read)
+
+
+def _beside(owner):
+    def read():
+        roots, faces = _meeting(owner)
+        return dict((n, tuple(sorted(roots[i] for i in between))) for n, between in faces.items()
+                    if len(between) == 2 and all(i in roots for i in between))
+    return _once("beside", owner, "Edge", read)
+
+
+def _around(owner):
+    def read():
+        roots, faces = _meeting(owner)
+        next_to = {}
+        for between in faces.values():
+            for i in between:
+                next_to.setdefault(i, set()).update(roots[j] for j in between if j != i and j in roots)
+        out = {}
+        for n, between in faces.items():
+            for one, other in (between, between[::-1]) if len(between) == 2 else ():
+                if one in roots and len(next_to[other] - {roots[one]}) > 1:
+                    out.setdefault(n, []).append((roots[one],) + tuple(sorted(next_to[other])))
+        many = collections.Counter(each for those in out.values() for each in set(those))
+        return dict((n, [each for each in those if many[each] == 1]) for n, those in out.items())
+    return _once("around", owner, "Edge", read)
+
+
+def _between(owner, row):
+    beside, around = tuple(row.get("beside") or ()), set(tuple(each) for each in row.get("around") or ())
+    found = [i for i, faces in _beside(owner).items() if faces == beside] if beside else []
+    if not found and around:
+        found = [i for i, each in _around(owner).items() if around & set(each)]
+    if len(found) != 1:
+        return []
+    from hybriddesign.ops.geometry import unnamed
+    kinds = curve_kind(unnamed(owner.Shape).getElement("Edge%d" % found[0])), row.get("kind")
+    return found if kinds[0] == kinds[1] or "Line" not in kinds else []
 
 
 def _strings(hasher):
@@ -678,9 +741,9 @@ def _find_within(owner, row, face):
     same = [i for i, edge in enumerate(edges, 1) if any(_hits_edge(edge, p, t) for p, t in points)]
     if not same and row.get("kind") == "Circle" and len(points) >= 4:
         centre = _circle([p for p, _t in points]).Center
-        same = [i for i, edge in enumerate(edges, 1) if edge.Curve.__class__.__name__ == "Circle"
+        same = [i for i, edge in enumerate(edges, 1) if curve_kind(edge) == "Circle"
                 and (edge.Curve.Center - centre).Length <= ON_TOL * 10]
-    if not same and len(edges) == row.get("edges") and edges[number - 1].Curve.__class__.__name__ == row.get("kind"):
+    if not same and len(edges) == row.get("edges") and curve_kind(edges[number - 1]) == row.get("kind"):
         same = [number]
     return ("Edge%d" % (number if number in same else same[0]), "") if same else (
         None, "no round edge of %s of %s lies there any more" % (face, owner.Label))
@@ -779,6 +842,13 @@ def _find(owner, row, pieces, prop=""):
     if len(covered) == 1:
         return "%s%d" % (elem, next(iter(covered))), ""
     plural = {"Face": "faces", "Edge": "edges", "Vertex": "vertices"}[elem]
+    if not covered and elem == "Edge":
+        try:
+            covered = dict.fromkeys(_between(owner, row))
+        except Exception as exc:
+            log("%s: the faces beside an edge were not read (%s)" % (getattr(owner, "Label", "?"), exc))
+        if covered:
+            return "Edge%d" % next(iter(covered)), ""
     if not covered:
         return None, "no %s of %s lies there any more" % (elem.lower(), owner.Label)
     if pieces:
@@ -857,7 +927,7 @@ def _left_of_edge(edges, row, points):
     out = []
     for i, edge in enumerate(edges, 1):
         try:
-            if edge.Curve.__class__.__name__ != row["kind"]:
+            if curve_kind(edge) != row["kind"]:
                 continue
             a, b = edge.ParameterRange
             spots = [place(edge.valueAt(a + (b - a) * k / 4.0)) for k in range(5)]

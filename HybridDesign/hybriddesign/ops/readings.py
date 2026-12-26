@@ -105,6 +105,10 @@ class Measured(object):
         return min(max(one), max(two)) - max(min(one), min(two)) > TOL
 
 
+def moves(feature):
+    return feature.TypeId == "PartDesign::Draft" and not getattr(feature, "Suppressed", False) or face_moves._is_step(feature)
+
+
 def _apart(a, b, tol=1e-7):
     return refs._placement_differs(a, b, tol)
 
@@ -294,10 +298,34 @@ class _Lines(_Names):
         if kinds != now and any(kinds + now):
             self.user.ExternalTypes = kinds
 
+    def _worked_with(self):
+        held = {-geo - 1 for c in self.user.Constraints for geo in (c.First, c.Second, c.Third) if -2000 < geo < -2}
+        return {line.Id for i, line in enumerate(self._lines()) if i in held}
+
+    def _on_face(self, element, count, lines):
+        names = element.now(LYING) if count == EXACT and element.its.sort[0] == "Face" and element.its.line else []
+        if len(names) == 1:
+            edges = Part.Compound(element.owner.Shape.getElement(names[0]).Edges)
+            place = self.user.Placement
+            for line in lines:
+                curve = line.Geometry
+                middle = place.multVec(curve.value((curve.FirstParameter + curve.LastParameter) / 2.0))
+                if edges.distToShape(Part.Vertex(middle))[0] > 1e-5:
+                    return []
+        return names
+
     def put_back(self, lose, counts):
-        right, gone = {}, []
+        right, gone, held, faces = {}, [], None, {}
         for number, (_ref, element) in self.of.items():
-            names = element.now(counts(self.user, self.prop, element.its))
+            count = counts(self.user, self.prop, element.its)
+            names = element.now(count)
+            if not names and count == EXACT and element.its.sort[0] == "Face":
+                if held is None:
+                    held = self._worked_with()
+                if element not in faces:
+                    faces[element] = self._on_face(element, count, [
+                        line for line in self._lines() if line.Id in held and self.of.get(line.Id, (None, None))[1] is element])
+                names = faces[element]
             right[number] = self._ref(element.owner, names[0]) if names else None
             if not names:
                 gone.append((element.owner, element.name))
@@ -656,7 +684,7 @@ def _there(obj):
 class Readings(object):
     def __init__(self, users, gone=(), counts=None):
         frames, self.elements, self.parts, self.counts, self.lost = {}, {}, {}, counts, set()
-        self.built, self.moved = {_key(user) for user in users}, any(map(face_moves._is_step, gone))
+        self.built, self.moved = {_key(user) for user in users}, any(map(moves, gone))
         self.all = {_key(user): made for user, made in ((user, _of(user, gone, frames)) for user in users) if made}
         self.said = None
 

@@ -159,10 +159,7 @@ def _diameter(profile, s):
 
 
 def thread_words(thread):
-    size = thread["size"].replace(".", ",")
-    if thread.get("fine") and thread.get("pitch"):
-        size += "×" + number(thread["pitch"])
-    return size + "-" + (thread.get("cls") or "6H")
+    return thread["size"].replace(".", ",") + ("×" + number(thread["pitch"]) if thread["fine"] else "") + ("-" + thread["cls"] if thread["cls"] else "")
 
 
 class _Stop:
@@ -245,6 +242,14 @@ def _stops(part, small):
                     add(e[0], e[1], 0, s["faces"])
                 elif e[1] <= NEAR and not s["inner"]:
                     add(e[0], 0.0, 0, s["faces"])
+    ends = sorted(s.x for s in out)
+    for s in profile:
+        own = turned.borders(s.get("thread"), s["p"][0], s["q"][0])
+        for x, n in own:
+            start = s["thread"]["x"][1 - n] if len(own) > 1 else next(
+                (e for e in (ends[::-1] if n else ends) if (e - s["pq"[1 - n]][0]) * (1 if n else -1) < NEAR), x)
+            add(x, s["thread"]["nominal"] / 2 if s["inner"] else s["p"][1], 0, [])
+            next(o for o in out if abs(o.x - x) < 1e-3).marks[-1]["thread"] = start
     return sorted(out, key=lambda s: s.x)
 
 
@@ -263,7 +268,9 @@ def _weight(profile, a, b, length, beside):
         for m in a.of(zone):
             for n in b.of(zone):
                 ways = (m["way"], n["way"])
-                if ways == (1, -1):
+                if "thread" in m or "thread" in n:
+                    w = 0.1 if abs(m.get("thread", -1.0) - b.x) < NEAR or abs(n.get("thread", -1.0) - a.x) < NEAR else 2.5
+                elif ways == (1, -1):
                     w = 0.2 if d < max(8.0, 0.2 * length) else 1.0
                 elif ways == (-1, 1) and not (first and last) and _thick(profile, a, b, m, n) and (
                         d <= min(m["r"], n["r"]) or zone == "outer" and (first or last)):
@@ -337,16 +344,12 @@ def _often(rows, least):
 
 def _hole_chamfers(group):
     out = []
-    bores = [s for s in group["segs"] if s["kind"] == "cyl"]
-    for s in group["segs"]:
-        if s["kind"] != "cone" or min(s["p"][1], s["q"][1]) < NEAR or not bores:
-            continue
-        leg, angle = legs(s)
-        rise = abs(s["q"][1] - s["p"][1])
-        d = 2 * min(b["p"][1] for b in bores)
-        end = s is group["segs"][0] or s is group["segs"][-1]
-        if end and rise <= max(0.5, 0.1 * d) + 1e-6 and leg <= max(0.5, 0.2 * d) + 1e-6:
-            out.append((s, (leg, angle)))
+    for s in {id(s): s for s in (group["segs"][0], group["segs"][-1])}.values():
+        d = 2 * min(s["p"][1], s["q"][1])
+        if s["kind"] == "cone" and d > NEAR:
+            leg, angle = legs(s)
+            if abs(s["q"][1] - s["p"][1]) <= max(0.5, 0.25 * d) + 1e-6 and leg <= max(0.5, 0.5 * d) + 1e-6:
+                out.append((s, (leg, angle)))
     return out
 
 
@@ -391,53 +394,48 @@ def _radii(part):
     return items, tt, [i for s in rows for i in s["faces"]]
 
 
-def hole_words(group, common=None):
-    segs = group["segs"]
-    bores = [s for s in segs if s["kind"] == "cyl"]
-    d = 2 * min(s["p"][1] for s in bores)
-    core = [s for s in bores if abs(2 * s["p"][1] - d) < 1e-3]
-    depth = sum(s["q"][0] - s["p"][0] for s in core)
-    through = all(group["open"])
-    wide = [max(s["p"][1], s["q"][1]) for s in (segs[0], segs[-1])]
-    entry = (0 if wide[0] >= wide[1] else 1) if through else (0 if group["open"][0] else 1)
-    order = segs if entry == 0 else segs[::-1]
+def hole_words(group, common=None, side=None):
+    segs, common = group["segs"], tuple(common) if common else None
+    side = side or next(iter(turned.made_from(segs, group["open"], group.get("thread"))), -1)
+
+    rows = [(s, s["p"], s["q"]) for s in segs] if side < 0 else [(s, s["q"], s["p"]) for s in segs[::-1]]
+    r = min(s["p"][1] for s in segs if s["kind"] == "cyl")
+    core = [n for n, (s, a, _b) in enumerate(rows) if s["kind"] == "cyl" and abs(a[1] - r) < 5e-4]
+    mouth, back, through = rows[0][1][0], rows[-1][2][0], all(group["open"])
+    depth = abs(rows[core[-1]][2][0] - mouth)
     small = {id(s): k for s, k in _hole_chamfers(group)}
 
-    mouth = {id(s): abs(b["q"][0] - b["p"][0]) for b, s in zip(order, order[1:]) if id(b) in small and s["kind"] == "cyl"}
-    far = {id(s): abs(b["q"][0] - b["p"][0]) for s, b in zip(order, order[1:]) if id(b) in small and s["kind"] == "cyl"}
-    depth += next((mouth.get(id(s), 0.0) for s in order if s in core), 0.0)
+    def steps(rows, face):
+        out = []
+        for (s, a, b), (_s, begin, _b) in zip(rows, rows[1:]):
+            if s["kind"] == "cyl":
+                out.append("Ø%s×%s" % (number(2 * a[1]), number(max(abs(b[0] - face), abs(begin[0] - face)))))
+            elif id(s) in small:
+                out += [chamfer_words(small[id(s)])] if small[id(s)] != common else []
+            else:
+                true = 2 * _slope(s)
+                if abs(_half(true) - true) > 0.02:
+                    _instead(degrees(_half(true)), num(true, 2) + "°")
+                out.append("Ø%s×%s" % (number(2 * max(a[1], b[1])), degrees(_half(true))))
+        return out
+    near = steps(rows[:core[0] + 1], mouth)
+    far = steps([(s, b, a) for s, a, b in rows[:core[-1] - 1 if core[-1] else None:-1]], back) if through else []
     thread, notes = group.get("thread"), []
     if thread and not thread.get("inferred"):
-        words = thread_words(thread)
-        length = thread.get("length")
-        if length and length < depth - 1e-3:
-            words += "×%s-%s" % (number(length), number(depth))
+        words, reach = thread_words(thread), depth
+        if thread.get("x"):
+            reach = min(depth, abs(thread["x"][1 if side < 0 else 0] - mouth))
+        if reach < depth - 1e-3:
+            words += "×%s-%s" % (number(reach), number(depth))
         elif not through:
             words += "×" + number(depth)
     else:
-        words = "Ø" + number(d) + ("" if through else "×" + number(depth))
+        words = "Ø" + number(2 * r) + ("" if through else "×" + number(depth))
         if thread:
-            notes.append("Отверстия Ø%s: сверло под резьбу %s, но в модели резьба не задана." % (number(d), thread["size"].replace(".", ",")))
-    behind = False
-    for s in order:
-        if s in core:
-            behind = True
-            continue
-        if min(s["p"][1], s["q"][1]) < NEAR:
-            continue
-        if s["kind"] == "cyl":
-            more = "Ø%s×%s" % (number(2 * s["p"][1]), number(s["q"][0] - s["p"][0] + (far if behind else mouth).get(id(s), 0.0)))
-        elif id(s) in small:
-            if small[id(s)] == common or behind:
-                continue
-            more = chamfer_words(small[id(s)])
-        else:
-            true = 2 * _slope(s)
-            more = "Ø%s×%s" % (number(2 * max(s["p"][1], s["q"][1])), degrees(_half(true)))
-            if abs(_half(true) - true) > 0.02:
-                _instead(degrees(_half(true)), num(true, 2) + "°")
-        words += "/" + more
-    return words, notes
+            notes.append("Отверстия Ø%s: сверло под резьбу %s, но в модели резьба не задана." % (number(2 * r), thread["size"].replace(".", ",")))
+    if near and near == far:
+        return "/".join([words, *near]) + " с двух сторон", notes
+    return "/".join([words, *near]) + (", с обратной стороны " + "/".join(far) if far else ""), notes
 
 
 def _holes(part, common):

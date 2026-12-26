@@ -43,6 +43,17 @@ def _text(x, y, words, size, angle):
     return (x, y, words, size, angle), box
 
 
+def _pieces(text, step=3.0):
+    x, y, words, size, angle = text
+    w, low, high, _over = _ink(say(words), size)
+    c, s, n = math.cos(math.radians(angle)), math.sin(math.radians(angle)), max(1, math.ceil(w / step))
+    out = []
+    for k in range(n):
+        pts = [(x + u * c - v * s, y + u * s + v * c) for u in (w * k / n, w * (k + 1) / n) for v in (-low, high)]
+        out.append((min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)))
+    return out
+
+
 def _made(out, name, **how):
     out["make"] = [name, how, 0.0, 0.0]
     return out
@@ -128,12 +139,21 @@ def leader(tip, knee, words, way=None, arrow=True, size=SIZE, more=(), dot=False
     return _made(out, "leader", **how)
 
 
-def region(x, y, r, deg, reach, letter, size=5.0):
+def region(x, y, r, deg, reach, letter, size=5.0, under=None):
     c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
     out = leader((x + r * c, y + r * s), (x + (r + reach) * c, y + (r + reach) * s), letter, None, False, size)
+    if under:
+        (x0, y0, x1, _y), w = out["lines"][1], width(under)
+        way = 1 if x0 >= x - 1e-9 else -1
+        more = max(0.0, w + 2 - (x1 - x0))
+        x0, x1 = (x0, x1 + more) if way > 0 else (x0 - more, x1)
+        out["lines"][1] = (x0, y0, x1, y0)
+        text, box = _text(x0 + 1, y0 - 1 - top(under), under, SIZE, 0)
+        out["texts"].append(text)
+        out["boxes"].append(box)
     pts = [(x + r * math.cos(math.radians(a)), y + r * math.sin(math.radians(a))) for a in range(0, 361, 15)]
     out.update(arcs=[(x, y, r, 0, 360)], chords=[(*p, *q) for p, q in zip(pts, pts[1:])])
-    return _made(out, "region", x=x, y=y, r=r, deg=deg, reach=reach, letter=letter, size=size)
+    return _made(out, "region", x=x, y=y, r=r, deg=deg, reach=reach, letter=letter, size=size, under=under)
 
 
 def across(r, deg, reach, words, way=None, size=SIZE):
@@ -144,8 +164,8 @@ def across(r, deg, reach, words, way=None, size=SIZE):
     return _made(out, "across", r=r, deg=deg, reach=reach, words=words, way=way, size=size)
 
 
-def angular(r, a, b, words, size=SIZE, ends=(None, None), share=0.5):
-    room, w = math.radians(b - a) * r, width(words, size)
+def angular(r, a, b, words, size=SIZE, ends=(None, None), share=0.5, under=None):
+    room, w = math.radians(b - a) * r, max(width(words, size), width(under, size) if under else 0.0)
     inward = room >= 2 * ARROW + 1
     more = math.degrees((ARROW + 2) / r)
     half = math.degrees(ARROW / 2 / r)
@@ -154,32 +174,46 @@ def angular(r, a, b, words, size=SIZE, ends=(None, None), share=0.5):
         c, s = math.cos(math.radians(t)), math.sin(math.radians(t))
         lo, hi = (r - OVER, r + OVER) if end is None else (min(end, r - OVER if end >= r else r), max(end, r + OVER if end <= r else r))
         lines.append((lo * c, lo * s, hi * c, hi * s))
-    if inward and min(share, 1 - share) * room >= w / 2 + ARROW + 1:
+    half_w = math.degrees((w / 2 + 0.5) / r)
+
+    def over(t):
+        t = (t + 180) % 360 - 180
+        return 1 if 1 < t < 179 or abs(t) > 179 else -1
+    bent = lambda words: r - math.sqrt(max(r * r - width(words, size) ** 2 / 4, 0.0))
+
+    def fits(t):
+        near = r - _base(words, size) - bent(words) - top(words, size) if over(t) < 0 else r - 1 - bent(under) - 2 * top(under, size) if under else r
+        return near > 1 and math.degrees(math.atan2(w / 2 + 0.7, near)) <= min(t - a, b - t)
+    if inward and min(share, 1 - share) * room >= w / 2 + ARROW + 1 and fits(a + (b - a) * share):
         mid, span = a + (b - a) * share, (a, b)
-    elif inward and room >= w + 2 * ARROW + 1:
-        mid, span = (a + b) / 2, (a, b)
-    elif room >= w + 1:
+    elif 0 <= share <= 1 and room >= w + 1 and fits((a + b) / 2):
         mid, span = (a + b) / 2, (a, b) if inward else (a - more, b + more)
+    elif share < 0:
+        mid = a - more - half_w
+        span = (mid - half_w, b if inward else b + more)
     else:
-        mid = b + more + math.degrees((w / 2 + 0.5) / r)
-        span = (a if inward else a - more, mid + math.degrees((w / 2 + 0.5) / r))
+        mid = b + more + half_w
+        span = (a if inward else a - more, mid + half_w)
     arrows = []
     for t, way in ((a, -1), (b, 1)):
         turn = way if inward else -way
         x, y = r * math.cos(math.radians(t)), r * math.sin(math.radians(t))
         arrows.append((x, y, t - turn * half + 90 * turn))
-    up = math.sin(math.radians(mid)) >= 0
-    base = shelf_base(say(words), size)
-    rr = r + base if up else r + base + size
-    turn = mid - 90 if up else mid + 90
-    x, y = rr * math.cos(math.radians(mid)), rr * math.sin(math.radians(mid))
-    x, y = x - w / 2 * math.cos(math.radians(turn)), y - w / 2 * math.sin(math.radians(turn))
-    text, box = _text(x, y, words, size, turn)
+    up = over(mid)
+    turn = mid - 90 * up
+
+    def text(words, over):
+        half, rr = width(words, size) / 2, r + up * over
+        return _text(rr * math.cos(math.radians(mid)) - half * math.cos(math.radians(turn)),
+                     rr * math.sin(math.radians(mid)) - half * math.sin(math.radians(turn)), words, size, turn)
+    rows = [text(words, _base(words, size) + (bent(words) if up < 0 else 0.0))]
+    if under:
+        rows.append(text(under, -1 - top(under, size) - (bent(under) if up > 0 else 0.0)))
     n = max(1, math.ceil((span[1] - span[0]) / 6), math.ceil(math.radians(span[1] - span[0]) * r / 12))
     pts = [(r * math.cos(t), r * math.sin(t)) for t in (math.radians(span[0] + (span[1] - span[0]) * m / n) for m in range(n + 1))]
-    return _made({"lines": lines, "ext": 2, "arrows": arrows, "arcs": [(0.0, 0.0, r, span[0], span[1] - span[0])], "texts": [text],
-                  "boxes": [box], "words": words, "from": a, "to": b, "chords": [(*p, *q) for p, q in zip(pts, pts[1:])]},
-                 "angular", r=r, a=a, b=b, words=words, size=size, ends=ends, share=share)
+    return _made({"lines": lines, "ext": 2, "arrows": arrows, "arcs": [(0.0, 0.0, r, span[0], span[1] - span[0])], "texts": [t[0] for t in rows],
+                  "boxes": [b for t in rows for b in _pieces(t[0])], "words": words, "from": a, "to": b, "chords": [(*p, *q) for p, q in zip(pts, pts[1:])]},
+                 "angular", r=r, a=a, b=b, words=words, size=size, ends=ends, share=share, under=under)
 
 
 def gap(p, q, reach, words, way=None, under=None, size=SIZE):
@@ -234,12 +268,66 @@ def cut_line(at, lo, hi, letter, upright=True, tail=9.0, size=5.0):
     return _made(out, "cut_line", **how)
 
 
-def title(words, x, y, size=5.0):
-    text, box = _text(x - width(words, size) / 2, y, words, size, 0)
-    return _made({"lines": [], "ext": 0, "arrows": [], "arcs": [], "texts": [text], "boxes": [box], "words": words}, "title", words=words, x=x, y=y, size=size)
+def title(words, x, y, size=5.0, turned=False):
+    w, r, lines, arcs = width(words, size), 0.6 * size, [], []
+    left = x - (w + (2 * r + 2.0 if turned else 0.0)) / 2
+    text, box = _text(left, y, words, size, 0)
+    if turned:
+        u, v = left + w + 2.0 + r, y + size / 2
+        arcs.append((u, v, r, 100.0, 290.0))
+        end = math.radians(30.0)
+        tip = (u + r * math.cos(end), v + r * math.sin(end))
+        for a in (30.0 - 90 - 5, 30.0 - 90 + 42):
+            lines.append((*tip, tip[0] + 0.42 * size * math.cos(math.radians(a)), tip[1] + 0.42 * size * math.sin(math.radians(a))))
+    return _made({"lines": lines, "ext": 0, "arrows": [], "arcs": arcs, "texts": [text], "boxes": [box], "words": words}, "title",
+                 words=words, x=x, y=y, size=size, turned=turned)
 
 
-MAKERS = {f.__name__: f for f in (linear, running, leader, region, across, angular, gap, cutting, cut_line, title)}
+def rough(tip, value="", how="", more="", turn=0.0, foot=None, knee=None, way=None, dot=False, size=SIZE):
+    given = dict(tip=tip, value=value, how=how, more=more, turn=turn, foot=foot, knee=knee, way=way, dot=dot, size=size)
+    (low, high), k, rows, ext = (size * v for v in current().rough), 1 / math.tan(math.radians(60)), [s for s in (value, more) if s], 0
+    shelf = max(width(s, size) for s in rows) + 1.5 if rows else 0.0
+    wide, lines, out = (low + high) * k + shelf, [], {"arrows": [], "arcs": [], "texts": [], "boxes": [], "words": value or more or "√"}
+    if knee:
+        way = way or (1 if tip is None or knee[0] >= tip[0] else -1)
+        x0 = knee[0] if way > 0 else knee[0] - wide - 2
+        lines += ([(*tip, *knee)] if tip else []) + [(x0, knee[1], x0 + wide + 2, knee[1])]
+        (x, y), turn = (x0 + 1 + low * k, knee[1]), 0.0
+        if tip:
+            out.update(tip=tuple(tip), knee=tuple(knee), **{"dots": [tuple(tip)]} if dot else {})
+            out["arrows"] += [] if dot else [(*tip, math.degrees(math.atan2(tip[1] - knee[1], tip[0] - knee[0])))]
+    else:
+        (x, y) = tip
+        if foot:
+            far = math.dist(foot, tip)
+            lines.append((*foot, *(t + (t - f) / far * OVER for t, f in zip(tip, foot))))
+            ext = 1
+    c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+    at = lambda u, v: (x + u * c - v * s, y + u * s + v * c)
+    piece = lambda *p: lines.append((*at(*p[:2]), *at(*p[2:])))
+    piece(-low * k, low, 0.0, 0.0)
+    piece(0.0, 0.0, high * k, high)
+    if how == "cut":
+        piece(-low * k, low, low * k, low)
+    elif how == "kept":
+        out["arcs"].append((*at(0.0, 2 * low / 3), low / 3, 0, 360))
+    if rows:
+        piece(high * k, high, high * k + shelf, high)
+    for words, base in ((value, high - 1 - top(value, size) if value else 0.0), (more, high + _base(more, size) if more else 0.0)):
+        if words:
+            text, box = _text(*at(high * k + 0.8, base), words, size, turn)
+            out["texts"].append(text)
+            out["boxes"] += [box] if turn % 90 == 0 else _pieces(text)
+    return _made(dict(out, lines=lines, ext=ext), "rough", **given)
+
+
+def text(x, y, rows, size=SIZE):
+    made = [_text(x, y - n * (size + 2.0), s, size, 0) for n, s in enumerate(rows)]
+    return _made({"lines": [], "ext": 0, "arrows": [], "arcs": [], "texts": [t[0] for t in made], "boxes": [t[1] for t in made], "words": rows[0]},
+                 "text", x=x, y=y, rows=rows, size=size)
+
+
+MAKERS = {f.__name__: f for f in (linear, running, leader, region, across, angular, gap, cutting, cut_line, title, rough, text)}
 
 
 def every(mark):

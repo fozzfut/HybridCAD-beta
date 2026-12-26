@@ -3,11 +3,14 @@
 from PySide import QtCore, QtGui, QtWidgets
 
 from hybriddesign.drawdocs import materials, standards, store
-from hybriddesign.drawdocs.eskd.eskd_pdf import SCALES, scale_text
+from hybriddesign.drawdocs.eskd.eskd_pdf import scale_text
+from hybriddesign.gui.drawdocs_own import Own
+from hybriddesign.gui.drawdocs_size import Size
 
 PAUSE_MS = 700
 WIDTH = 310
 AUTO = "Automatic"
+SELECTED = {None: "SELECTED SIZE", "rough": "ROUGHNESS", "note": "NOTE"}
 VIEWS = ((AUTO, "auto"), ("Front", "front"), ("Back", "back"), ("Right", "right"), ("Left", "left"), ("Top", "top"),
          ("Bottom", "bottom"), ("As in the 3D view", "camera"))
 TURNS = (("As it is", 0), ("90°", 1), ("180°", 2), ("270°", 3))
@@ -49,11 +52,60 @@ class _Part(QtWidgets.QWidget):
         self.body.setVisible(on)
 
 
+class Findings(QtWidgets.QTextEdit):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.setObjectName("HDSheetFindings")
+        self.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setStyleSheet("#HDSheetFindings{background:transparent;border:none;padding:0}")
+        self.viewport().setAutoFillBackground(False)
+        self.document().setDocumentMargin(0)
+
+    def show_rows(self, rows):
+        if rows == self.rows:
+            return
+        self.rows = rows
+        self.clear()
+        self.setVisible(bool(rows))
+        cursor, block, plain = QtGui.QTextCursor(self.document()), QtGui.QTextBlockFormat(), self.palette().color(QtGui.QPalette.WindowText)
+        block.setBottomMargin(5)
+        cursor.beginEditBlock()
+        for n, (colour, text, _all) in enumerate(rows):
+            letters = QtGui.QTextCharFormat()
+            letters.setForeground(QtGui.QColor(colour) if colour else plain)
+            cursor.setBlockFormat(block) if not n else cursor.insertBlock(block)
+            cursor.insertText(" ".join(text.splitlines()), letters)
+        cursor.endEditBlock()
+
+    def fit(self, width):
+        self.document().setTextWidth(width)
+        self.setFixedHeight(int(self.document().size().height()) + 1)
+
+    def all_of(self, pos):
+        n = self.cursorForPosition(pos).blockNumber()
+        return self.rows[n][2] if n < len(self.rows) else ""
+
+    def viewportEvent(self, event):
+        if event.type() == QtCore.QEvent.ToolTip:
+            QtWidgets.QToolTip.showText(event.globalPos(), self.all_of(event.pos()), self.viewport())
+            return True
+        return super().viewportEvent(event)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class Panel(QtWidgets.QScrollArea):
     card_edited = QtCore.Signal()
     options_edited = QtCore.Signal()
     update_asked = QtCore.Signal()
+    follow_asked = QtCore.Signal(bool)
     standard_picked = QtCore.Signal(str)
+    hand_asked = QtCore.Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -71,6 +123,7 @@ class Panel(QtWidgets.QScrollArea):
         self.lay.setContentsMargins(8, 8, 8, 8)
         self.lay.setSpacing(6)
         self._state_row()
+        self._selected()
         self._standard_row()
         self._title_block()
         self._requirements()
@@ -89,8 +142,11 @@ class Panel(QtWidgets.QScrollArea):
     def _fit(self):
         page = self.widget()
         if page is not None:
+            wide = self.viewport().width()
+            sides = [lay.contentsMargins() for lay in (self.lay, self.check.rows)]
+            self.found.fit(wide - sum(m.left() + m.right() for m in sides))
             self.lay.invalidate()
-            page.setMinimumHeight(max(0, self.lay.totalHeightForWidth(self.viewport().width())))
+            page.setMinimumHeight(max(0, self.lay.totalHeightForWidth(wide)))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -110,13 +166,46 @@ class Panel(QtWidgets.QScrollArea):
         self.update_button.setToolTip("Draw the sheet again from the part as it is now")
         self.update_button.clicked.connect(self.update_asked.emit)
         self.update_button.setVisible(False)
+        self.follow = QtWidgets.QCheckBox("Update automatically")
+        self.follow.setToolTip("The sheet in front is drawn again by itself when its part has changed. What was changed by hand stays "
+                               "on it, and it can be worked on meanwhile")
+        self.follow.clicked.connect(lambda *_a: self.follow_asked.emit(self.follow.isChecked()))
         self.verdict = QtWidgets.QLabel()
         self.verdict.setWordWrap(True)
         self.verdict.setTextFormat(QtCore.Qt.RichText)
         self.verdict.linkActivated.connect(self._to_check)
+        self.by_hand = QtWidgets.QLabel()
+        self.by_hand.setWordWrap(True)
+        self.by_hand.setTextFormat(QtCore.Qt.RichText)
+        self.by_hand.linkActivated.connect(self.hand_asked.emit)
+        self.by_hand.setVisible(False)
         self.lay.addWidget(self.state)
         self.lay.addWidget(self.update_button)
+        self.lay.addWidget(self.follow)
         self.lay.addWidget(self.verdict)
+        self.lay.addWidget(self.by_hand)
+
+    def _selected(self):
+        self.selected = _Part(SELECTED[None], lines=True)
+        self.sized, self.own = Size(), Own()
+        for fields in (self.sized, self.own):
+            fields.grown.connect(lambda: QtCore.QTimer.singleShot(0, self, self._fit))
+            self.selected.rows.addWidget(fields)
+        self.own.setVisible(False)
+        self.lay.addWidget(self.selected)
+
+    def show_own(self, kind, fields, hint):
+        self.selected.head.setText(SELECTED[kind])
+        self.selected.head.setChecked(True)
+        self.sized.setVisible(False)
+        self.own.show_fields(kind, fields, hint)
+        self.own.setVisible(True)
+        return self.own.fields()
+
+    def show_sized(self):
+        self.selected.head.setText(SELECTED[None])
+        self.own.setVisible(False)
+        self.sized.setVisible(True)
 
     def _standard_row(self):
         self.standard = QtWidgets.QComboBox()
@@ -202,8 +291,7 @@ class Panel(QtWidgets.QScrollArea):
         self.turn = self._combo(part, "Turned by", TURNS, "The main view turned on the sheet")
         self.format = self._combo(part, "Format", [(AUTO, None)] + [(f, f) for f in ("A4", "A3", "A2", "A1")],
                                   "Automatic: the smallest one the part fits on")
-        self.scale = self._combo(part, "Scale", [(AUTO, None)] + [(scale_text(s), list(s)) for s in SCALES],
-                                 "Automatic: the largest one that fits")
+        self.scale = self._combo(part, "Scale", [(AUTO, None)], "Automatic: the largest one that fits. The list has those of the standard")
         self.iso, self._iso = QtWidgets.QCheckBox("Axonometric view"), None
         self.iso.setToolTip("Drawn where the sheet has room for it")
         part.rows.addRow(self.iso)
@@ -220,7 +308,8 @@ class Panel(QtWidgets.QScrollArea):
         self.lay.addWidget(part)
 
     def _check(self):
-        self.check = _Part("CHECK", lines=True)
+        self.check, self.found = _Part("CHECK", lines=True), Findings()
+        self.check.rows.addWidget(self.found)
         self.lay.addWidget(self.check)
 
     def _card_touched(self, *_args):
@@ -249,6 +338,8 @@ class Panel(QtWidgets.QScrollArea):
         self._card_now()
 
     def flush(self):
+        self.sized.finish()
+        self.own.finish()
         for timer in (self._card_timer, self._options_timer):
             if timer.isActive():
                 timer.stop()
@@ -265,6 +356,12 @@ class Panel(QtWidgets.QScrollArea):
         self.material.clear()
         for name, density in materials.offered(std.key):
             self.material.addItem(name, density)
+        asked = self.scale.currentData()
+        self.scale.clear()
+        self.scale.addItem(AUTO, None)
+        for sc in std.scales:
+            self.scale.addItem(scale_text(sc), list(sc))
+        self._pick(self.scale, asked)
         self._quiet = False
         QtCore.QTimer.singleShot(0, self, self._fit)
 
@@ -334,23 +431,32 @@ class Panel(QtWidgets.QScrollArea):
         self.update_button.setVisible(update)
         self.standard.setEnabled(enabled)
         for part in self.widget().findChildren(_Part):
-            if part is not self.check:
+            if part not in (self.check, self.selected):
                 part.body.setEnabled(enabled)
+        self._fit()
 
     def set_mass(self, mass):
         self.mass.setText("-" if mass is None else ("%.3f kg" if mass < 1 else "%.2f kg") % mass)
 
+    def set_by_hand(self, edits):
+        marks, own = list((edits.get("marks") or {}).values()), [t["kind"] for t in (edits.get("own") or {}).values()]
+        moved = sum(bool(m.get("move")) and not m.get("hide") for m in marks) + len(edits.get("views") or {})
+        kinds = ((moved, "moved", "move", "put back"), (sum(bool(m.get("hide")) for m in marks), "taken off", "hide", "show"),
+                 (sum(len(m.get("tol") or ()) for m in marks), "with a tolerance", "tol", "remove"),
+                 (own.count("rough"), "sign%s" % "s"[:own.count("rough") != 1], "rough", "remove"),
+                 (own.count("note"), "note%s" % "s"[:own.count("note") != 1], "note", "remove"))
+        said = ['%d %s (<a href="%s">%s</a>)' % (n, words, kind, back) for n, words, kind, back in kinds if n]
+        self.by_hand.setText("By hand: %s" % ", ".join(said) if said else "")
+        self.by_hand.setVisible(bool(said))
+        self._fit()
+
     def set_report(self, report, options=None):
         from hybriddesign.gui import theme
         red, amber, green = (RED_DARK, AMBER_DARK, GREEN_DARK) if theme.is_dark() else (RED, AMBER, GREEN)
-        rows = self.check.rows
-        while rows.count():
-            widget = rows.takeAt(0).widget()
-            if widget is not None:
-                widget.deleteLater()
-        self.verdict.setText("")
         self.verdict.setVisible(bool(report))
         if not report:
+            self.verdict.setText("")
+            self.found.show_rows([])
             return
         if self._iso is None:
             self.iso.setChecked(bool(report.get("iso")))
@@ -360,11 +466,11 @@ class Panel(QtWidgets.QScrollArea):
         if asked and scale_text(asked) != report["scale"]:
             warnings.insert(0, "%s does not fit on %s: drawn %s" % (scale_text(asked), report["format"], report["scale"]))
         found = [(red, t) for t in errors] + [(amber, t) for t in warnings] + [(None, t) for t in report.get("notes") or []]
+        rows = [(colour, *_short(text)) for colour, text in found]
         if report.get("checked"):
-            self._finding(green, "%d numbers of the sheet measured on the part" % report["checked"],
-                          "Every number printed on the sheet was measured again on the solid")
-        for colour, text in found:
-            self._finding(colour, *_short(text))
+            rows.insert(0, (green, "%d numbers of the sheet measured on the part" % report["checked"],
+                            "Every number printed on the sheet was measured again on the solid"))
+        self.found.show_rows(rows)
         if errors:
             colour, words = red, "%d to put right on this sheet" % len(errors)
         elif warnings:
@@ -378,17 +484,6 @@ class Panel(QtWidgets.QScrollArea):
         self.check.head.setChecked(True)
         self.ensureWidgetVisible(self.check, 0, 0)
         self.verticalScrollBar().setValue(min(self.verticalScrollBar().maximum(), self.check.y()))
-
-    def _finding(self, colour, text, tip):
-        label = QtWidgets.QLabel()
-        label.setTextFormat(QtCore.Qt.PlainText)
-        label.setText(text)
-        label.setWordWrap(True)
-        label.setToolTip(tip)
-        label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        if colour:
-            label.setStyleSheet("QLabel{color:%s}" % colour)
-        self.check.rows.addWidget(label)
 
 
 def _short(text):

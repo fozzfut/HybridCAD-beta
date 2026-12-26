@@ -394,7 +394,7 @@ def traced(base, name, kind, pieces=False):
                 break
 
 
-_CHANGED = re.compile(r";:M\d*;[A-Z]+;:H[^;]*")
+_CHANGED = re.compile(r";:(?:M\d*;[A-Z]+|G\d*;DFT);:H[^;]*")
 _TURN = re.compile(r";:G\d+(?=#)")
 _LENGTH = re.compile(r"(;:H-?[0-9a-f]*):[0-9a-f]+(?=,[A-Z])")
 _LEAD = re.compile(r"#([0-9a-f]+)(:[0-9a-f]+)?")

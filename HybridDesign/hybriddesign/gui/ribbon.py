@@ -1060,6 +1060,7 @@ class Ribbon(object):
             "row": row, "caption_button": caption_button, "indicator": indicator,
             "entries": dict((entry.name, entry) for entry in entries),
             "default": list(names), "order": order, "hidden": hidden, "pinned": pinned,
+            "kept": ribbon_plan.merge_kept(order, self._saved.get(key)),
             "shown": [],
         }
         return panel, entries
@@ -1197,7 +1198,9 @@ class Ribbon(object):
         state = {}
         for key, panel in self._panel_state.items():
             if panel["order"] != panel["default"] or panel["hidden"] or panel["pinned"]:
-                state[key] = (panel["order"], panel["hidden"], panel["pinned"])
+                state[key] = (panel["order"], panel["hidden"], panel["pinned"], panel["kept"])
+            elif panel["kept"]:
+                state[key] = ([], [], [], panel["kept"])
         group = App.ParamGet(self.layout_param)
         if state:
             group.SetString(self.layout_key, ribbon_plan.dumps(state))
@@ -1338,19 +1341,25 @@ class Ribbon(object):
         return True
 
     def _plan_tab(self, tab, override=None, width=None, size=None):
-        rows, forced = [], set(self._keyed)
+        rows, forced, kept = [], set(self._keyed), {}
         for key in self._tab_panels.get(tab, []):
             panel = self._panel_state[key]
             order, hidden, pinned = panel["order"], panel["hidden"], panel["pinned"]
             if override is not None and override[0] == key:
                 order, hidden, pinned = override[1], override[2], override[3]
             forced.update(pinned)
+            kept[key] = panel["kept"]
             rows.append((key, order, hidden, panel.get("fixed", PANEL_FIXED),
                          self._caption_width(key, self.tab_size(tab) if size is None else size)))
         available = self.available_width() if width is None else width
         widths = self._widths_for(self.tab_size(tab) if size is None else size)
         return ribbon_plan.plan(rows, widths, available, keyed=forced,
-                                spacing=ROW_SPACING, base=PAGE_MARGINS)
+                                spacing=ROW_SPACING, base=PAGE_MARGINS,
+                                kept=kept if any(kept.values()) else None)
+
+    def _keep(self, tab, kept=None):
+        for key in self._tab_panels.get(tab, []):
+            self._panel_state[key]["kept"] = list((kept or {}).get(key, []))
 
     def _shown_for(self, key, order, hidden, pinned=()):
         panel = self._panel_state[key]
@@ -1431,6 +1440,7 @@ class Ribbon(object):
             return False
         panel["order"], panel["hidden"] = order, hidden
         panel["pinned"] = [n for n in panel["pinned"] if n != name]
+        self._keep(panel["tab"])
         self._store_layout()
         self.replan(force=True)
         return True
@@ -1441,6 +1451,14 @@ class Ribbon(object):
             return False
         position = ribbon_plan.position_for_drop(panel["order"], panel["shown"], slot, name)
         order, hidden = ribbon_plan.to_row(panel["order"], panel["hidden"], name, position)
+        if name in panel["shown"]:
+            if order != panel["order"]:
+                self._keep(panel["tab"], {k: self._panel_state[k]["shown"] for k in self._tab_panels[panel["tab"]]})
+                panel["order"], panel["hidden"] = order, hidden
+                self._store_layout()
+                self.replan(force=True)
+            return True
+        self._keep(panel["tab"])
         pinned = [n for n in panel["pinned"] if n != name]
         order, hidden = ribbon_plan.pull_into_view(
             order, hidden, name, lambda o, h: self._shown_for(key, o, h, pinned), self._keyed)
@@ -1461,6 +1479,7 @@ class Ribbon(object):
             panel["order"], panel["hidden"] = ribbon_plan.merge_panel(
                 panel["default"], None, self._keyed)
             panel["pinned"] = []
+            panel["kept"] = []
         self.replan(force=True)
         return True
 

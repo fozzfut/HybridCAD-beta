@@ -8,7 +8,7 @@ import traceback
 import FreeCAD as App
 import Part
 
-from . import progress, standards
+from . import coils, progress, standards, threads
 
 V = App.Vector
 
@@ -19,6 +19,7 @@ FORMATS = ("A4", "A3", "A2", "A1")
 SEARCH_S = 30
 DRAFT = 40
 GENERAL = 150
+RECORD = 6
 
 
 def _unit(v):
@@ -120,10 +121,15 @@ def _best_frame(shape, stacks):
 
 
 def signature(shape):
-    c = shape.CenterOfGravity if shape.Solids else V()
-    points = [v.Point for v in shape.Vertexes]
-    return [len(shape.Faces), len(shape.Edges), len(points)] + [round(x, 4) for x in (
-        shape.Volume, shape.Area, c.x, c.y, c.z, sum(p.x for p in points), sum(p.y for p in points), sum(p.z for p in points))]
+    faces, points = shape.Faces, [v.Point for v in shape.Vertexes]
+    plain = [f for f in faces if isinstance(f.Surface, coils.PLAIN)]
+    if len(plain) == len(faces):
+        c = shape.CenterOfGravity if shape.Solids else V()
+        sizes = shape.Volume, shape.Area, c.x, c.y, c.z
+    else:
+        sizes = *(sum(getattr(p, k) ** 2 for p in points) for k in "xyz"), sum(f.Area for f in plain), len(plain)
+    return [len(faces), len(shape.Edges), len(points)] + [round(x, 4) for x in (
+        *sizes, sum(p.x for p in points), sum(p.y for p in points), sum(p.z for p in points))]
 
 
 def same_model(a, b):
@@ -145,20 +151,72 @@ def settings(card, options, mass):
     return cfg
 
 
-def read(source, options=None, general=None):
+def read(source, options=None, general=None, first=None):
     from hybriddesign.drawdocs.eskd import fc_export
-    options = options or {}
-    record, why = (None, general) if general else _planned(source, options)
+    options, solid = options or {}, source["shape"]
+    source = _uncoiled(source)
+
+    def begun(own):
+        try:
+            first({"label": source["label"], "volume": solid.Volume, "frame": own["frame"], "milled": own, "model": signature(solid)})
+        except Exception:
+            _log("the first look at %s" % source["label"])
+    record, why = (None, general) if general else _planned(source, options, begun if first and len(solid.Faces) > DRAFT else None)
     if record is None:
         frame = main_frame(source["shape"], options.get("side") or "auto", options.get("turn") or 0)
         record = fc_export.part_record(source, frame)
         record["frame"] = [[v.x, v.y, v.z] for v in frame]
         record["general"] = why
-    record["model"] = signature(source["shape"])
+    record.update(model=signature(solid), volume=solid.Volume, told=source["told"])
+    own, names = planned(record), source.get("origins") or ()
+    if own and source["shape"] is solid and len(own["faces"]) == len(names):
+        for f, came in zip(own["faces"], names):
+            f["from"] = came
     return record
 
 
-def _planned(source, options):
+def _uncoiled(source):
+    shape, found = coils.smooth(source["shape"])
+    holes, studs, turns = [dict(o) for o in source["holes"]], [], []
+    told = [(True, "резьба отверстия «%s» из истории модели не прочитана: напишите её сами" % label) for label in source.get("unread") or ()]
+    for th in found:
+        named, a, c = threads.of_coils(th, th["starts"]), V(*th["a"]), V(*th["c"])
+
+        th["turns"] = next((t for t in turns if t[1] == th["starts"] and abs(t[0] - th["pitch"]) < 0.01 * th["pitch"]), None)
+        if th["turns"] is None:
+            th["turns"] = [round(th["pitch"], 4), th["starts"]]
+            turns.append(th["turns"])
+        start, length = c.dot(a) + th["span"][0], th["span"][1] - th["span"][0]
+        own = [o for o in holes if o["threaded"] and th["inner"] and abs(o["d"] / 2 - th["crest"]) < 0.5 * th["pitch"] and any(
+            abs(V(*ax).dot(a)) > 1 - 1e-6 and (V(*p) - c).cross(a).Length < 0.01 for ax, p, _t in o["axes"])]
+        for o in own:
+            o.update(d=2 * th["crest"], turns=th["turns"])
+        if not th["sure"]:
+            told.append((True, "шаг резьбы %s по виткам модели не определён надёжно: проверьте обозначение" % named["size"].replace(".", ",")))
+        words = named["size"].replace(".", ",") + ("×%s" % ("%g" % named["pitch"]).replace(".", ",") if named["fine"] else "")
+        if not named["name"]:
+            told.append((True, "резьба %s с шагом %s не стандартная: покажите её профиль и размеры сами" % (words, ("%.4g" % th["pitch"]).replace(".", ","))))
+        elif not own:
+            told.append((False, "Резьба %s узнана по виткам модели, поле допуска взято обычное: проверьте обозначение." % words))
+        if own:
+            continue
+        row = {"named": {k: named[k] for k in ("size", "pitch", "fine", "cls")}, "nominal": named["nominal"], "turns": th["turns"]}
+        if th["inner"]:
+            holes.append(dict(row, name="", label="", d=2 * th["crest"], axes=[[list(a), list(c), start]], threaded=True, type="", tapered=False, left=th["left"],
+                              size=named["size"], depth=length, thread_depth_type="Dimension", depth_type="", cosmetic=False, model_thread=True, drill_point="",
+                              drill_angle=None))
+            holes[-1]["class"] = named["cls"]
+        else:
+            studs.append(dict(row["named"], nominal=named["nominal"], inferred=False, turns=th["turns"], a=list(a), c=list(c), r=th["crest"], root=th["root"],
+                              span=th["span"]))
+    odd = {o["class"]: o["size"].partition("x")[0] for o in source["holes"] if o["threaded"] and re.match(r"^M\d", o["size"])
+           and o["class"] not in (None, "", "None", *threads.CLASSES)}
+    told += [(None, "Поле допуска резьбы %s в модели %s: FreeCAD ставит его сам, в ГОСТ 16093 такого нет. На листе %s." % (
+        size, cls, threads.class_of(size, cls))) for cls, size in odd.items()]
+    return dict(source, shape=shape, holes=holes, studs=studs, told=told)
+
+
+def _planned(source, options, begun=None):
     from hybriddesign.drawdocs.auto import milled, turned
     from hybriddesign.drawdocs.eskd import fc_export
     shape, side, turn = source["shape"], options.get("side") or "auto", options.get("turn") or 0
@@ -168,8 +226,8 @@ def _planned(source, options):
     fc_export.add_threads(stacks, source["holes"])
     if isinstance(side, str) and side != "auto":
         side = SIDES[side]
-    ask = {"turned": lambda whole: turned.read(shape, stacks, side, turn, whole),
-           "milled": lambda whole: milled.read(shape, stacks, main_frame(shape, side, turn, stacks), whole)}
+    ask = {"turned": lambda whole: turned.read(shape, stacks, side, turn, whole, source.get("studs", ())),
+           "milled": lambda whole: milled.read(shape, stacks, main_frame(shape, side, turn, stacks), whole, source.get("studs", ()), begun)}
     kinds = ["milled"] if turned.axis_line(shape) is None else ["turned", "milled"]
     rows, why = [], ""
     for whole in (False, True):
@@ -210,44 +268,74 @@ def _plain(text):
     return text
 
 
-def compose(record, card, options=None, look=None):
+def planned(record):
+    return record and (record.get("turned") or record.get("milled"))
+
+
+def compose(record, card, options=None, look=None, layout=None, edits=None, was=None):
     options = options or {}
     with standards.active(options.get("standard")) as standard, progress.search(SEARCH_S):
-        return _compose(record, card, options, standard, look)
+        return _compose(record, card, options, standard, look, layout, edits, was)
 
 
-def _compose(record, card, options, standard, look):
+def _compose(record, card, options, standard, look, layout, edits, was):
     from hybriddesign.drawdocs.eskd import part_sheet
     start = time.time()
     mass = record["volume"] * card["density"] / 1e6 if card.get("density") else None
+    own = planned(record)
     title = {k: card.get(k) or "" for k in ("designation", "name", "material", "date", "lit", "org", "ver", "tolerances")}
     title["material"] = title["material"].replace(" / ", "\n")
     title["signs"] = card.get("signs") or {}
     author = title["signs"].get("Разраб.", "")
 
-    def answer(report, doc):
-        keep = ("format", "formats", "scale", "pages", "release_ok", "errors", "warnings", "notes", "tt", "completeness")
-        said = dict({k: report.get(k) for k in keep}, print=list(doc.warnings), checked=report["oracle"]["checked"], iso=bool(report.get("iso")))
+    def answer(report, doc, edits=None):
+        keep = ("format", "formats", "scale", "pages", "release_ok", "errors", "warnings", "notes", "tt", "completeness", "inner", "anew")
+        said = dict({k: report.get(k) for k in keep}, print=list(report.get("print", doc.warnings)), checked=report["oracle"]["checked"],
+                    iso=bool(report.get("iso")))
         for k in ("errors", "warnings", "notes"):
             said[k] = [standard.finding(_plain(t)) for t in said[k] or []]
         for words, printed in standard.false(doc.said):
             said["errors"].append("надпись «%s» напечатана как «%s»: числа или знаки не те" % (words, printed))
             said["release_ok"] = False
         said["warnings"] += ["по-русски осталось: «%s»" % t for t in standard.left(doc.sheets)]
+        for wrong, words in record.get("told", ()):
+            said["errors" if wrong else "notes" if wrong is None else "warnings"].insert(0, standard.finding(words))
+            said["release_ok"] = said["release_ok"] and not wrong
         if record.get("general"):
             said["notes"].append("Начерчено общим планировщиком, размеры в таблицах. Причина: %s." % record["general"])
-        return {"pages": doc.sheets, "report": said,
-                "frame": record["frame"], "model": record["model"], "mass": mass, "seconds": round(time.time() - start, 2)}
-    own = record.get("turned") or record.get("milled")
+        by = "general" if not own else "planner" if report.get("layout") else "draft"
+        return {"pages": doc.sheets, "report": said, "by": by, "layout": report.get("layout"),
+                "frame": record["frame"], "model": record["model"], "mass": mass, "edits": edits, "seconds": round(time.time() - start, 2)}
     if not own:
         return answer(*part_sheet.draw(record, lambda: settings(card, options, mass), title, author))
     from hybriddesign.drawdocs.auto import sheet
+    made = lambda how, edits: sheet.again(own, settings(card, options, mass), title, author, how, edits)
+    if layout is not None:
+        if edits and was is not None:
+            from hybriddesign.drawdocs.auto import edit
+            edits = edit.fitting(layout, edits, own, was)[0]
+        drawn = made(layout, edits)
+        return drawn and answer(*drawn, edits)
+    draft = lambda: sheet.draft(own, settings(card, options, mass), title, author)
     if options.get("draft"):
-        report, doc = sheet.draft(own, settings(card, options, mass), title, author)
+        report, doc = draft()
         return answer(dict(report, errors=[options["draft"]] + report["errors"]), doc)
-    if look and len(own["faces"]) > DRAFT:
-        look(answer(*sheet.draft(own, settings(card, options, mass), title, author)))
-    return answer(*sheet.draw(own, settings(card, options, mass), title, author))
+    show = (lambda: look(answer(*draft()))) if look else lambda: None
+    if len(own["faces"]) > DRAFT:
+        show()
+        show = lambda: None
+    with progress.meanwhile(show):
+        report, doc = sheet.draw(own, settings(card, options, mass), title, author, edits, was)
+    if edits:
+        from hybriddesign.drawdocs.auto import edit
+        try:
+            edits, told = edit.fitting(report["layout"], edits, own, was)
+            report, doc = made(report["layout"], edits)
+            report["warnings"] = told + report["warnings"]
+        except Exception as e:
+            App.Console.PrintLog("[HD] drawing: the changes by hand did not go on the new sheet: %s\n" % traceback.format_exc())
+            report["warnings"].insert(0, "правки вручную на новый лист не перенесены: %s" % e)
+    return answer(report, doc, edits)
 
 
 def draw(source, card, options=None):
@@ -257,7 +345,7 @@ def draw(source, card, options=None):
     return answer
 
 
-def request(source, options, card):
+def request(source, options, card, edits=None, was=None):
     shapes = {"part": source["shape"]}
     blends = []
     for n, blend in enumerate(source["blends"]):
@@ -265,7 +353,8 @@ def request(source, options, card):
         if blend["faces"].Faces:
             shapes[name] = blend["faces"]
             blends.append(dict({k: v for k, v in blend.items() if k != "faces"}, faces=name))
-    return shapes, {"label": source["label"], "holes": source["holes"], "blends": blends, "options": options, "card": card}
+    return shapes, {"label": source["label"], "holes": source["holes"], "blends": blends, "origins": source.get("origins"),
+                    "unread": source.get("unread"), "options": options, "card": card, "edits": edits, "was": was}
 
 
 def job(shapes, request, tell=None):
@@ -274,16 +363,17 @@ def job(shapes, request, tell=None):
 
 
 def _job(shapes, request):
-    record, options, card = request.get("record"), request["options"], request["card"]
+    record, options, card, by_hand = request.get("record"), request["options"], request["card"], {k: request.get(k) for k in ("edits", "was")}
     if record is not None:
-        return dict(compose(record, card, options), record=record)
-    source = {"label": request["label"], "shape": shapes["part"], "holes": request["holes"],
+        return dict(compose(record, card, options, **by_hand), record=record)
+    source = {"label": request["label"], "shape": shapes["part"], "holes": request["holes"], "origins": request.get("origins"), "unread": request.get("unread"),
               "blends": [dict(b, faces=shapes[b["faces"]]) for b in request["blends"]]}
     progress.tell("Reading the part: %d faces..." % len(source["shape"].Faces))
-    record = read(source, options)
     look = (lambda answer: progress.tell("Placing the sizes...", answer)) if progress.waited() else None
+    record = read(source, options, first=look and (lambda begun: progress.tell("Drawing the views of the part...", compose(
+        begun, card, dict(options, draft="деталь ещё читается: на листе только главный вид", iso=False)))))
     try:
-        return dict(compose(record, card, options, look), record=record)
+        return dict(compose(record, card, options, look, **by_hand), record=record)
     except Exception as e:
         if "general" in record:
             raise

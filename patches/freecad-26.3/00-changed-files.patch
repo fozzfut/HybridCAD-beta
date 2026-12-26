@@ -6,16 +6,16 @@ Subject: [PATCH] HybridCAD: list of the changed files
 - Every changed file carries a notice on its first lines (LGPL 2.1,
   section 2b); the notice refers to this list.
 ---
- CHANGES-HybridCAD.txt | 181 ++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 181 insertions(+)
+ CHANGES-HybridCAD.txt | 182 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 182 insertions(+)
  create mode 100644 CHANGES-HybridCAD.txt
 
 diff --git a/CHANGES-HybridCAD.txt b/CHANGES-HybridCAD.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..a25f885a2003b5af66ca745433e074f1ee4b6ffd
+index 0000000000000000000000000000000000000000..f8977638e4e33df02bbcc924ea5de5576de38d87
 --- /dev/null
 +++ b/CHANGES-HybridCAD.txt
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,182 @@
 +Changes of HybridCAD in FreeCAD, https://github.com/FreeCAD/FreeCAD, commit 019f5c50a945743b89cabf422ac5f5f1e297d890
 +
 +Every changed file carries a notice on its first lines. A = added, M = changed, D = removed.
@@ -195,5 +195,6 @@ index 0000000000000000000000000000000000000000..a25f885a2003b5af66ca745433e074f1
 +M   src/Mod/Spreadsheet/App/Cell.cpp
 +M   src/Mod/Spreadsheet/App/Cell.h
 +M   src/Mod/Spreadsheet/App/PropertySheet.cpp
++M   src/Mod/TechDraw/TechDrawTools/TaskHoleShaftFit.py
 +M   src/Mod/Test/GuiDocument.py
 +M   tests/src/App/VRMLObject.cpp

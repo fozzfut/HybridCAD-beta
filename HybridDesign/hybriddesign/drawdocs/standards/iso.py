@@ -23,6 +23,10 @@ class Standard(eskd.Standard):
     head = 0
     spaced = False
     origin = "ring"
+    zero = True
+    rough = (10 / 7, 3.0)
+
+    scales = ((50, 1), (20, 1), (10, 1), (5, 1), (2, 1), (1, 1), (1, 2), (1, 5), (1, 10), (1, 20), (1, 50), (1, 100), (1, 200), (1, 500), (1, 1000))
     absent = ("lit", "Т. контр.", "Н. контр.")
     _blocks = {"drawing": (180, 42), "text1": (180, 42), "text2": (180, 19)}
 

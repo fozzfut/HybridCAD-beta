@@ -1,15 +1,18 @@
 # HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
-"""What a section shows too small at the scale of the sheet is drawn once more, larger (GOST 2.305-2008, a detail: its place in a circle with a letter, over the larger image the letter and its scale)."""
+"""What a view shows too small at the scale of the sheet is drawn once more, larger (GOST 2.305-2008, a detail: its place in a circle with a letter, over the larger image the letter and its scale)."""
 import math
 
-from ..eskd.eskd_pdf import SCALES, scale_text
+from ..eskd.eskd_pdf import scale_text
+from ..standards import current as standard
 from . import milled, place
-from .plan import LETTERS
+from .plan import LETTERS, _times
 
 SEEN = 3.0
 WIDE, HIGH = 80.0, 55.0
 NEAR_BY = 12.0
 MOST = 3
+ROOM = 8.0
+LONG = 85.0
 
 
 def _spots(it, n, reach):
@@ -57,7 +60,7 @@ def _drawn(part, said, name, k):
     if not small or not any(i["size"] * k < 0.7 * SEEN if i["kind"] == "size" else thick * k < 4 * SEEN for i in small):
         return []
     best = None
-    for sc in SCALES:
+    for sc in standard().scales:
         larger = sc[0] / sc[1]
         if larger < 1.9 * k or larger > 10:
             continue
@@ -109,23 +112,69 @@ def _walls(lines, n):
     return out
 
 
-def split(part, said, k):
-    details, items = [], list(said["items"])
-    letters = [i["words"] for i in items if i["kind"] == "section"]
-    free = [c for c in LETTERS if c not in letters]
-    for name in said["names"]:
-        if not name.startswith("cut") or milled.level(name, 2) is None:
+def _own(said, cell):
+    return [i for i in said["items"] if i.get("group") == cell["group"] and i["view"] == cell["view"] and not i.get("all")]
+
+
+def _groups(part, said, k):
+    out = []
+    for cell in said["cells"]:
+        own, (x0, y0, x1, y1), best = _own(said, cell), cell["box"], None
+        if not own:
             continue
-        for box, sc, own in _drawn(part, said, name, k):
-            if len(details) == MOST:
-                break
-            n, letter = len(details), free[len(details)]
-            details.append({"view": name, "box": box, "scale": sc, "letter": letter})
+        g = part["groups"][cell["group"]]
+        own += [i for i in said["items"] if i["kind"] == "depth" and i["view"] == cell["view"] and set(i["faces"]) & set(milled.of_one(g))]
+        gaps = [2 * i["r"] for i in own if i["kind"] == "holes"]
+        for level in (True, False):
+            at = sorted({round(e["c"], 3) for i in own if i["kind"] == "size" and i["level"] == level for e in i["ends"]})
+            gaps += [b - a for a, b in zip(at, at[1:])]
+        wide, high, least, room = x1 - x0, y1 - y0, min(gaps, default=math.inf), ROOM * len(own)
+        if not cell["turn"] and least * k >= SEEN and min(wide, high) * k >= room:
+            continue
+        for sc in standard().scales:
+            larger = sc[0] / sc[1]
+            if larger < (0.999 if cell["turn"] else 1.9) * k or larger > max(10, k):
+                continue
+            w, h = wide * larger, high * larger
+            cost = 3 * max(0.0, 1 - least * larger / SEEN) + 2 * max(0.0, 1 - min(w, h) / room) + w * h / 6000 + 4 * max(0.0, max(w, h) / LONG - 1)
+            if best is None or cost < best[0]:
+                best = (cost, sc)
+        if best:
+            sc = best[1]
+            more = max(4.0 * sc[1] / sc[0], 0.06 * max(wide, high))
+            out.append(({"view": cell["view"], "box": [x0 - more, y0 - more, x1 + more, y1 + more], "scale": sc, "group": cell["group"], "c": cell["c"],
+                         "turn": cell["turn"], "middle": cell["middle"], "times": cell["times"]}, own))
+    return out
+
+
+def ways(part, said, k):
+    letters = [i["words"] for i in said["items"] if i["kind"] == "section"]
+    free = [c for c in LETTERS if c not in letters]
+    places = lambda n: "%d %s" % (n, _times(n, "место", "места", "мест"))
+
+    def shown(rows):
+        details, items = [], list(said["items"])
+        for (row, own), letter in zip(rows, free):
+            n, about = len(details), {i: row[i] for i in ("c", "turn", "times") if i in row}
+            details.append(dict(row, letter=letter))
             for i in own:
                 items[next(m for m, o in enumerate(items) if o is i)] = dict(i, detail=n)
-            items.append({"id": "region:" + letter, "kind": "region", "view": name, "words": letter, "box": box, "faces": []})
-            items.append({"id": "title:" + letter, "kind": "title", "view": name, "detail": n, "words": "%s (%s)" % (letter, scale_text(sc)), "faces": []})
-    return dict(said, items=items, details=details) if details else None
+            items.append({"id": "region:" + letter, "kind": "region", "view": row["view"], "words": letter, "box": row["box"], **about, "faces": [],
+                          "under": places(row["times"]) if "times" in row else None})
+            items.append({"id": "title:" + letter, "kind": "title", "view": row["view"], "detail": n, "words": "%s (%s)" % (letter, scale_text(row["scale"])),
+                          "turned": bool(row.get("turn")), "faces": []})
+        for cell in said["cells"]:
+            own = [i for i in _own(dict(said, items=items), cell) if "detail" not in i and i["kind"] == "size"]
+            if own:
+                largest = max(own, key=lambda i: i["size"])
+                items[next(m for m, o in enumerate(items) if o is largest)] = dict(largest, under=places(cell["times"]))
+        return dict(said, items=items, **{"details": details} if details else {})
+    around, along = _groups(part, said, k), []
+    for name in said["names"]:
+        if name.startswith("cut") and milled.level(name, 2) is not None:
+            along += [({"view": name, "box": box, "scale": sc}, own) for box, sc, own in _drawn(part, said, name, k)]
+    out = [] if any(c["turn"] and _own(said, c) for c in said["cells"]) else [shown([])]
+    return out + [shown(around + along[:MOST])] if around or along else out
 
 
 def _cut(p, q, box):
@@ -141,6 +190,11 @@ def _cut(p, q, box):
     if t1 - t0 < 1e-9:
         return None
     return [(p[0] + d[0] * t - box[0], p[1] + d[1] * t - box[1]) for t in (t0, t1)]
+
+
+def unbroken(lines, box):
+    over = lambda x, y, r: min(x - box[0], y - box[1], box[2] - x, box[3] - y) < r
+    return [line for line in lines if not (line[0] == "A" and abs(line[5]) > 359.9 and over(*line[1:4]))]
 
 
 def piece(lines, box):
@@ -196,17 +250,39 @@ def edges(lines, box):
     return out
 
 
-def moved(item, box):
-    out = dict(item, item=item)
+def turned(p, detail, back=False):
+    deg, (x, y) = math.radians(-detail["turn"] if back else detail["turn"]) if detail.get("turn") else 0.0, p
+    if not deg:
+        return x, y
+    (u, v), c, s = detail["c"], math.cos(deg), math.sin(deg)
+    return u + (x - u) * c - (y - v) * s, v + (x - u) * s + (y - v) * c
+
+
+def moved(item, detail):
+    out, box, own = dict(item, item=item), detail["box"], "group" in item
+    near = lambda p: box[0] - 1e-6 < p[0] < box[2] + 1e-6 and box[1] - 1e-6 < p[1] < box[3] + 1e-6
+    turn = tuple if own else lambda p: turned(p, detail)
+    put = lambda p: (p[0] - box[0], p[1] - box[1])
     if item["kind"] == "size":
         n = 0 if item["level"] else 1
         low, far = box[1 - n], box[3 - n]
-        out["ends"] = [{"c": e["c"] - box[n], "at": [[max(a, low) - low, min(b, far) - low, pad] for a, b, pad in e["at"] if a < far + 1e-6 and b > low - 1e-6]}
-                       for e in item["ends"]]
-        out["field"] = None
+        clip = lambda v: min(max(v, low), far) - low
+        out["ends"] = [{"c": e["c"] - box[n], "at": [[clip(a), clip(b), pad] for a, b, pad in e["at"] if a < far + 1e-6 and b > low - 1e-6]
+                        or [[clip(a), clip(b), pad] for a, b, pad in e["at"][:1]]} for e in item["ends"]]
+        out["field"] = [v - low for v in item["field"]] if own and item["field"] else None
     elif item["kind"] == "chamfer":
-        near = lambda p: box[0] - 1e-6 < p[0] < box[2] + 1e-6 and box[1] - 1e-6 < p[1] < box[3] + 1e-6
-        out["places"] = [{e: (s[e][0] - box[0], s[e][1] - box[1]) for e in "pq"} for s in item["places"] if near(s["p"]) and near(s["q"])]
+        places = [{e: turn(s[e]) for e in "pq"} for s in item["places"]]
+        out["places"] = [{e: put(s[e]) for e in "pq"} for s in places if near(s["p"]) and near(s["q"])]
+    elif item["kind"] == "depth":
+        out["at"] = [row for row in ([put(p) for p in map(turn, spots) if near(p)] for spots in item["at"]) if row]
+    elif item["kind"] == "holes":
+        out.update(at=[put(p) for p in item["at"]], links=[[*put(row[:2]), *put(row[2:])] for row in item["links"]])
+    elif item["kind"] == "radius":
+        out["places"] = [dict(s, c=put(s["c"])) for s in item["places"]]
+    elif item["kind"] == "width":
+        out["places"] = [dict(s, c=[put(c) for c in s["c"]]) for s in item["places"]]
+    elif item["kind"] in ("circle", "angle", "bow"):
+        out.update(c=put(item["c"]), also=[dict(o, c=put(o["c"])) for o in item.get("also", ())])
     return out
 
 

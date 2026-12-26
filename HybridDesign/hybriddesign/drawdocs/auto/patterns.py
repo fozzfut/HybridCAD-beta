@@ -16,6 +16,11 @@ def askew(deg):
     return (deg + 45) % 90 - 45
 
 
+def rough(deg):
+    aside = abs(askew(deg))
+    return 0 if aside < EVEN else next((n for n, step in enumerate((5.0, 1.0, 0.5), 1) if abs(aside / step - round(aside / step)) < 2 * EVEN), 4), aside
+
+
 def runs(angles, least=LEAST):
     n = len(angles)
     if n < least:
@@ -37,6 +42,18 @@ def runs(angles, least=LEAST):
         else:
             k += 1
     return out
+
+
+def clusters(angles):
+    a, n = sorted(t % 360 for t in angles), len(angles)
+    gaps = [(q - p) % 360 for p, q in zip(a, a[1:] + a[:1])]
+    first = max(range(n), key=lambda k: gaps[k]) + 1
+    a, gaps = a[first:] + [t + 360 for t in a[:first]], gaps[first:] + gaps[:first]
+    for m in range(2, n // 2 + 1):
+        whole = all(abs(gaps[k] - gaps[(k + m) % n]) < EVEN for k in range(n))
+        if n % m == 0 and max(gaps[:m - 1]) < gaps[m - 1] - EVEN and (whole or all(abs(p - q) < EVEN for p, q in zip(gaps[:-1], gaps[m:-1]))):
+            return [a[k:k + m] for k in range(0, n, m)], 360.0 * m / n if whole else a[m] - a[0], whole
+    return None
 
 
 class _Walls:

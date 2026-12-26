@@ -729,6 +729,23 @@ def _update_drawing():
     drawdocs.update_drawing()
 
 
+def _sheet_roughness():
+    from hybriddesign.gui import drawdocs
+    drawdocs.tool("rough")
+
+
+def _sheet_note():
+    from hybriddesign.gui import drawdocs
+    drawdocs.tool("note")
+
+
+def _sheet_by_hand(what):
+    def run():
+        from hybriddesign.gui import drawdocs
+        drawdocs.by_hand(what)
+    return run
+
+
 def _drawing_as_pdf():
     from hybriddesign.gui import drawdocs
     drawdocs.save_as("PDF")
@@ -3142,6 +3159,15 @@ def register_all():
 
     reg(Utility("HD_NewDrawing", "New Drawing", _new_drawing, "New Drawing: the sheet of the selected part - views, dimensions, title block by ESKD - in a tab beside the 3D view; opens the one the project has in its folder DrawDocs", needs_doc=True))
     reg(Utility("HD_UpdateDrawing", "Update Drawing", _update_drawing, "Update Drawing: draw the sheet in front again from the part as it is now", needs_doc=True))
+    reg(Utility("HD_SheetMove", "Move on the Sheet", _sheet_by_hand("move"), "Move on the Sheet: the mouse drags what stands on the sheet in front - a size, a callout, a view by one of its lines - and lays any other tool down", needs_doc=True))
+    reg(Utility("HD_SheetTolerance", "Tolerance of a Size", _sheet_by_hand("tolerance"), "Tolerance of a Size: type it for the size that is taken on the sheet - H7, \u00b10,1, +0,2/0; a double click on the size does the same", needs_doc=True))
+    reg(Utility("HD_SheetHide", "Take Off the Sheet", _sheet_by_hand("hide"), "Take Off the Sheet: the sizes, callouts and notes that are taken (Delete); Show All brings them back", needs_doc=True))
+    reg(Utility("HD_SheetShowAll", "Show All Taken Off", _sheet_by_hand("show"), "Show All Taken Off: all that was taken off the sheet in front stands on it again", needs_doc=True))
+    reg(Utility("HD_SheetPutBack", "Put Back", _sheet_by_hand("back"), "Put Back: what is taken goes where the program had placed it, all that was moved by hand when nothing is taken", needs_doc=True))
+    reg(Utility("HD_SheetUndo", "Undo on the Sheet", _sheet_by_hand("undo"), "Undo on the Sheet: take back the last change by hand on the sheet in front (Ctrl+Z on the sheet); the model stays as it is", needs_doc=True))
+    reg(Utility("HD_SheetRedo", "Redo on the Sheet", _sheet_by_hand("redo"), "Redo on the Sheet: do the change by hand again that was taken back last (Ctrl+Y on the sheet)", needs_doc=True))
+    reg(Utility("HD_SheetRoughness", "Surface Roughness", _sheet_roughness, "Surface Roughness: a sign on a surface of the sheet in front - click a line of the part, an extension line or a callout; Esc ends", needs_doc=True))
+    reg(Utility("HD_SheetNote", "Note on the Sheet", _sheet_note, "Note on the Sheet: words on a leader from a surface, or by themselves beside the part", needs_doc=True))
     reg(Utility("HD_ExportDrawingPDF", "Save Drawing as PDF", _drawing_as_pdf, "Save Drawing as PDF: the sheet in front, in its true size", needs_doc=True))
     reg(Utility("HD_ExportDrawingDXF", "Save Drawing as DXF", _drawing_as_dxf, "Save Drawing as DXF: the sheet in front for another CAD or a shop, 1 unit = 1 mm of the paper", needs_doc=True))
     _step_back(takeovers)
@@ -3185,7 +3211,9 @@ TOOLBARS = [
                     "HD_ConvertImports"]),
 
     ("HD Support Project", SUPPORT_COMMANDS),
-    ("HD DrawDocs", ["HD_NewDrawing", "HD_UpdateDrawing", "Separator", "HD_ExportDrawingPDF", "HD_ExportDrawingDXF"]),
+    ("HD DrawDocs", ["HD_NewDrawing", "HD_UpdateDrawing", "Separator", "HD_SheetMove", "HD_SheetTolerance", "HD_SheetHide", "HD_SheetShowAll",
+                     "HD_SheetPutBack", "HD_SheetUndo", "HD_SheetRedo", "Separator", "HD_SheetRoughness", "HD_SheetNote", "Separator",
+                     "HD_ExportDrawingPDF", "HD_ExportDrawingDXF"]),
     ("HD Sketch", ["HD_Sketch_Line", "HD_Sketch_Rectangle", "HD_Sketch_RectangleCenter", "HD_Sketch_RectangleThreePoint",
                    "HD_Sketch_Circle", "HD_Sketch_CircleThreePoint", "HD_Sketch_Arc", "HD_Sketch_ArcCenter",
                    "HD_Sketch_ArcTangent", "HD_Sketch_Polygon", "HD_Sketch_Ellipse", "HD_Sketch_Slot", "HD_Sketch_Spline",
@@ -3258,6 +3286,15 @@ RIBBON_SHORT_LABELS = {
     "HD_DriveJoints": QT_TRANSLATE_NOOP("HybridDesign", "Drive Joints"),
     "HD_ExplodedView": QT_TRANSLATE_NOOP("HybridDesign", "Exploded View"),
     "HD_UpdateDrawing": QT_TRANSLATE_NOOP("HybridDesign", "Update"),
+    "HD_SheetMove": QT_TRANSLATE_NOOP("HybridDesign", "Move"),
+    "HD_SheetTolerance": QT_TRANSLATE_NOOP("HybridDesign", "Tolerance"),
+    "HD_SheetHide": QT_TRANSLATE_NOOP("HybridDesign", "Take Off"),
+    "HD_SheetShowAll": QT_TRANSLATE_NOOP("HybridDesign", "Show All"),
+    "HD_SheetPutBack": QT_TRANSLATE_NOOP("HybridDesign", "Put Back"),
+    "HD_SheetUndo": QT_TRANSLATE_NOOP("HybridDesign", "Undo"),
+    "HD_SheetRedo": QT_TRANSLATE_NOOP("HybridDesign", "Redo"),
+    "HD_SheetRoughness": QT_TRANSLATE_NOOP("HybridDesign", "Roughness"),
+    "HD_SheetNote": QT_TRANSLATE_NOOP("HybridDesign", "Note"),
     "HD_ExportDrawingPDF": QT_TRANSLATE_NOOP("HybridDesign", "PDF"),
     "HD_ExportDrawingDXF": QT_TRANSLATE_NOOP("HybridDesign", "DXF"),
 }
@@ -3330,6 +3367,8 @@ RIBBON = [
 
     (RIBBON_DRAWDOCS_TAB, [
         ("DRAWING", ["HD_NewDrawing", "HD_UpdateDrawing"], []),
+        ("EDIT", ["HD_SheetMove", "HD_SheetTolerance", "HD_SheetHide", "HD_SheetShowAll", "HD_SheetPutBack", "HD_SheetUndo", "HD_SheetRedo"], []),
+        ("ANNOTATE", ["HD_SheetRoughness", "HD_SheetNote"], []),
         ("OUTPUT", ["HD_ExportDrawingPDF", "HD_ExportDrawingDXF"], []),
     ]),
     (RIBBON_SUPPORT_TAB, [

@@ -14,6 +14,8 @@ NEAR = 5 * VANISH
 LOOSE = 0.01
 
 SPOTS = 9
+PATCHES = ("BSplineSurface", "BezierSurface")
+PATCH_SPOTS = (0.02, 0.35, 0.65, 0.98)
 KINDS = ("Plane", "Cylinder", "Cone", "Sphere", "Toroid")
 
 
@@ -42,8 +44,23 @@ def _left(base, removed, value):
     return out
 
 
+def _patch_used_up(face, value):
+    side = 1.0 if (face.Orientation == "Reversed") == (value < 0) else -1.0
+    u0, u1, v0, v1 = face.ParameterRange
+    for u in PATCH_SPOTS:
+        for v in PATCH_SPOTS:
+            bent = max(side * k for k in face.curvatureAt(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v))
+            if bent * (abs(value) + VANISH) < 1.0:
+                return False
+    return True
+
+
 def vanishing(base, removed, value):
-    return [face for face, _least, largest, side in _left(base, removed, value) if largest + side * value <= VANISH]
+    out = [face for face, _least, largest, side in _left(base, removed, value) if largest + side * value <= VANISH]
+    if out:
+        out += [face for face in base.Faces if face.Surface.TypeId[10:] in PATCHES and not any(face.isSame(other) for other in removed)
+                and _patch_used_up(face, value)]
+    return out
 
 
 def half_used(base, removed, value):
@@ -424,7 +441,7 @@ def _with_ends(base, faces, value):
     out = set(used)
     for start in sorted(used):
         key = found.keys[start]
-        if key[0] not in ("Cylinder", "Cone") or turn[key] < 2 * math.pi - 1e-6:
+        if key is None or key[0] not in ("Cylinder", "Cone") or turn[key] < 2 * math.pi - 1e-6:
             continue
         point, axis = _axis(found.faces[start])
         ends, todo = {start}, [start]

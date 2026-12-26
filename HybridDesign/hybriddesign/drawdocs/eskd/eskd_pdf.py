@@ -2,7 +2,7 @@
 """ESKD sheets: frames, title blocks GOST 2.104 (forms 1, 2, 2a), specification GOST 2.106 (form 1/1a), text documents, drawing primitives (views, dimensions, leaders, tables, roughness sign)."""
 import math
 
-from .. import font as _font, standards
+from .. import fits, font as _font, standards
 from ..page import MM as mm, Canvas
 from ..standards import say
 
@@ -20,11 +20,12 @@ CAP = _font.cap()
 
 
 def ink_below(s, size=3.5):
-    return max((-min(b[1], 0.0) for b in map(_font.bounds, say(s)) if b), default=0.0) / CAP * size
+    low = lambda words: max((-min(b[1], 0.0) for b in map(_font.bounds, words) if b), default=0.0) / CAP
+    return max((low(words) * h - y for _x, y, words, h in _font.runs(say(s), size)[0]), default=0.0)
 
 
 def ink_above(s, size=3.5):
-    return max((_ink_top(ch) for ch in say(s)), default=0.0) * size
+    return max((y + _ink_top(ch) * h for _x, y, words, h in _font.runs(say(s), size)[0] for ch in words), default=0.0)
 
 
 def _ink_top(ch):
@@ -456,26 +457,37 @@ class Sheet:
         x0, y0, x1, y1 = box
         if x0 < -PAGE_TOL or y0 < -PAGE_TOL or x1 > self.w + PAGE_TOL or y1 > self.h + PAGE_TOL:
             shown = s if len(s) <= 40 else s[:37] + "…"
+            if self.doc.lenient:
+                self.doc.warnings.append("печать: надпись «%s» выходит за край листа" % shown)
+                return
             raise ContentRuleError("надпись «%s» выходит за край листа %s×%s мм (x %s…%s, y %s…%s мм) — текст был бы "
                                    "потерян за краем" % (shown, num(self.w, 1), num(self.h, 1), num(x0, 1), num(x1, 1),
                                                          num(y0, 1), num(y1, 1)))
 
     def text(self, x, y, s, size=3.5, align="left", angle=0, maxw=None, hscale=100, least=80):
-        c = self.c
-        words, s = s, say(s)
-        if s != words: self.doc.said[words] = s
+        words, s = fits.bare(s), say(s)
+        if say(words) != words: self.doc.said[words] = say(words)
         s = s.replace(SHY, "")
         size, hscale, w = self.layout(s, size, maxw, hscale, least)
         if maxw and w > maxw + 0.05:
-            self.doc.warnings.append("text does not fit (%.1f mm > %s mm): %s" % (w, maxw, s))
+            self.doc.warnings.append("печать: не помещается надпись «%s»: %s мм, а места %s мм" % (s, num(w, 1), num(maxw, 1)))
         if s.strip():
             self.on_page(self.extent(x, y, s, size, align, angle, hscale), s)
         miss = missing_glyphs(s)
         if miss:
             self.doc.warnings.append("печать: в шрифте нет знаков %s — напечатаются пустыми: %s" % (" ".join(miss), s))
-        pt = size * mm / CAP
+        if _font.UP in s:
+            a, start = math.radians(angle), {"center": -w / 2, "right": -w}.get(align, 0.0)
+            for dx, dy, piece, h in _font.runs(s, size)[0]:
+                dx = start + dx * hscale / 100.0
+                self._put(x + dx * math.cos(a) - dy * math.sin(a), y + dx * math.sin(a) + dy * math.cos(a), piece, h, "left", angle, hscale)
+        else:
+            self._put(x, y, s, size, align, angle, hscale)
+
+    def _put(self, x, y, s, size, align, angle, hscale):
+        c = self.c
         c.saveState()
-        c.setFont(FONT, pt)
+        c.setFont(FONT, size * mm / CAP)
         c.translate(x * mm, y * mm)
         if angle: c.rotate(angle)
         if hscale != 100: c.scale(hscale / 100.0, 1)
@@ -1029,9 +1041,9 @@ class Sheet:
     def _lit(self):
         lit = self.tb.get("lit", "")
         if len(lit) > LIT_CELLS:
-            raise ContentRuleError("литера «%s» длиннее %d знаков — в графе 4 основной надписи %d клетки по одному знаку "
-                                   "(ГОСТ Р 2.104-2023); сократите литеру" % (lit, LIT_CELLS, LIT_CELLS))
-        return lit
+            self.doc.warnings.append("печать: литера «%s» длиннее %d знаков, в графе 4 основной надписи для неё %d клетки (ГОСТ Р 2.104-2023)" % (
+                lit, LIT_CELLS, LIT_CELLS))
+        return lit[:LIT_CELLS]
 
     def _name(self, R, y0, h):
         name = self.tb.get("name", "")
@@ -1043,9 +1055,9 @@ class Sheet:
         for p_ in parts: lines += self.wrap(p_, 67, 3.5)
         if len(lines) > NAME_LINES:
             shown = name.replace("\n", " / ")
-            raise ContentRuleError("наименование в графе 1 основной надписи «%s» занимает %d строк, а в графе помещаются "
-                                   "%d (ГОСТ Р 2.104-2023: графа 1, 25 мм) — сократите наименование документа" % (
-                                       shown if len(shown) <= 60 else shown[:57] + "…", len(lines), NAME_LINES))
+            self.doc.warnings.append("печать: наименование «%s» занимает %d строк, а в графе 1 основной надписи помещаются %d "
+                                     "(ГОСТ Р 2.104-2023)" % (shown if len(shown) <= 60 else shown[:57] + "…", len(lines), NAME_LINES))
+            lines = lines[:NAME_LINES]
         top = y0 + h / 2 + (len(lines) - 1) * 3 - 1.75
         for i, ln in enumerate(lines):
             self.text(R + 35, top - i * 6, ln, 3.5, "center", maxw=68)
@@ -1067,6 +1079,7 @@ class Doc:
         self.sizes = []
         self.said = {}
         self.sheet_counts = []
+        self.lenient = False
 
     def new(self, *a, **k):
         if self.pages: self.c.showPage()

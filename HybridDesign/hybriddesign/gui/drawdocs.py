@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import time
+import traceback
 
 import FreeCAD as App
 import FreeCADGui as Gui
@@ -10,19 +12,34 @@ from PySide import QtCore, QtGui, QtWidgets
 
 from hybriddesign import HDError, main_thread
 from hybriddesign.drawdocs import part as part_mod, standards, store
+from hybriddesign.gui.drawdocs_edit import Hand
+from hybriddesign.gui.drawdocs_own import FIRST
 from hybriddesign.gui.drawdocs_panel import Panel, WIDTH
 from hybriddesign.gui.drawdocs_paper import Paper
+from hybriddesign.gui.drawdocs_strip import Strip
 
 TAB = "DRAWDOCS"
 LIMIT_S = 1800
 AT_ONCE = 10
 PREF = "User parameter:BaseApp/Preferences/Mod/HybridDesign/DrawDocs"
 COMPOSE, READ = 1, 2
+KEEP_MS = 1000
+LOOK_MS = 300
+REST_MS = 1200
+UNDO = 100
+CRAMPED = "A tolerance has little room where its size stands. Update looks for the places anew."
+
+DRAWING = "The sheet is being drawn: it can be changed by hand when it is ready"
+FIXED = {"draft": "This is a draft: press Update to place the sizes, then they can be moved",
+         "general": "The sizes of this sheet stand in tables: they cannot be moved by hand",
+         None: "This sheet was made by an older version: press Update, then it can be changed by hand"}
 
 _tabs = []
 _projects = {}
 _area = [None]
 _watch = [None]
+_look_timer = [None]
+_changed = [0.0]
 _ribbon_before = [None]
 
 
@@ -126,7 +143,19 @@ def project_of(main_file):
 
 
 def update_drawing():
-    _in_front().draw(READ)
+    _in_front().update_sheet()
+
+
+def tool(kind):
+    tab = _in_front()
+    tab.finish()
+    tab.hand.begin_tool(kind)
+
+
+def by_hand(what):
+    tab = _in_front()
+    tab.finish()
+    tab.hand.asked(what)
 
 
 def save_as(kind):
@@ -185,7 +214,10 @@ def _activated(window):
 
 class _Watch(object):
     def slotRecomputedDocument(self, _doc):
+        _changed[0] = time.monotonic()
         _look_later()
+
+    slotUndoDocument = slotRedoDocument = slotRecomputedDocument
 
     def copy_restored(self, _doc):
         _look_later()
@@ -198,13 +230,18 @@ class _Watch(object):
 
 
 def _look_later():
-    if _tabs:
-        QtCore.QTimer.singleShot(300, _look)
+    if not _tabs:
+        return
+    if _look_timer[0] is None:
+        _look_timer[0] = QtCore.QTimer()
+        _look_timer[0].setSingleShot(True)
+        _look_timer[0].setInterval(LOOK_MS)
+        _look_timer[0].timeout.connect(_look)
+    _look_timer[0].start()
 
 
 def _look():
-    tab = front()
-    if tab is not None:
+    for tab in [t for t in _tabs if t.seen()]:
         tab.look()
 
 
@@ -220,16 +257,34 @@ class SheetTab(QtWidgets.QWidget):
         self.standard = project.standard
         self.pages, self.report, self.model, self.mass = [], None, None, None
         self.record = self.record_view = None
+        self.by, self.layout, self.edits = None, None, {}
+        self.past, self.future = [], []
         self.drawn = None
         self._job = self._running = self._next = 0
         self._asked = None
         self._draft = None
         self._held = False
+        self._sent = self._planned = None
+        self._rest = QtCore.QTimer(self)
+        self._rest.setSingleShot(True)
+        self._rest.timeout.connect(self._rested)
+        self._now = self._tried = None
         self._after = None
+        self._keeping = QtCore.QTimer(self)
+        self._keeping.setSingleShot(True)
+        self._keeping.setInterval(KEEP_MS)
+        self._keeping.timeout.connect(self._keep_sheet)
         self.setObjectName("HDSheet")
-        self.paper, self.panel = Paper(), Panel()
+        self.paper, self.panel, self.strip = Paper(), Panel(), Strip()
+        self.hand = Hand(self)
+        board = QtWidgets.QWidget()
+        rows = QtWidgets.QVBoxLayout(board)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(0)
+        rows.addWidget(self.paper, 1)
+        rows.addWidget(self.strip)
         split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
-        split.addWidget(self.paper)
+        split.addWidget(board)
         split.addWidget(self.panel)
         split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 0)
@@ -241,7 +296,18 @@ class SheetTab(QtWidgets.QWidget):
         self.panel.card_edited.connect(self._card_edited)
         self.panel.options_edited.connect(lambda: self.draw(COMPOSE))
         self.panel.standard_picked.connect(self._standard_picked)
-        self.panel.update_asked.connect(lambda: self.draw(READ))
+        self.panel.update_asked.connect(self.update_sheet)
+        self.strip.update_asked.connect(self.update_sheet)
+        self.panel.follow_asked.connect(self._follow)
+        self.panel.hand_asked.connect(self.hand.without)
+        self.panel.sized.given.connect(self.hand.tolerance)
+        self.panel.sized.done.connect(self.paper.setFocus)
+        self.panel.sized.preferred = App.ParamGet(PREF).GetBool("Deviations", True)
+        self.panel.sized.beside_picked.connect(lambda on: App.ParamGet(PREF).SetBool("Deviations", on))
+        self.panel.own.told.connect(self._own_told)
+        self.panel.own.done.connect(self.hand.written)
+        self.panel.own.words.left.connect(self.hand.words_left)
+        self.panel.own.given_up.connect(self.hand.given_up)
         self.paper.menu_asked.connect(self._menu)
         self.paper.cancel_asked.connect(self.cancel)
         self._entitle()
@@ -256,6 +322,7 @@ class SheetTab(QtWidgets.QWidget):
         return None
 
     def begin(self):
+        self.panel.follow.setChecked(App.ParamGet(PREF).GetBool("Follow", True))
         sheet = self.project.load_sheet(self.file, self.name, self.standard)
         self.panel.set_standard(self.standard)
         self.panel.set_card(self.card_kept())
@@ -264,6 +331,11 @@ class SheetTab(QtWidgets.QWidget):
             self.panel.set_options((sheet or {}).get("options") or {})
         if sheet is not None:
             self.drawn = {"card": sheet.get("card"), "options": sheet.get("options")}
+            self.edits, self.past, self.future = sheet.get("edits") or {}, [], []
+            if sheet.get("form") == part_mod.RECORD and sheet.get("record"):
+                self.record, self.record_view = sheet["record"], [self.drawn["options"]["side"], self.drawn["options"]["turn"]]
+            else:
+                sheet = dict(sheet, by=sheet.get("by") if sheet.get("form") == part_mod.RECORD else None, layout=None)
             self._take(sheet)
             self.look()
             return
@@ -274,7 +346,7 @@ class SheetTab(QtWidgets.QWidget):
         self.draw(COMPOSE)
 
     def _standard_picked(self, key):
-        self.panel.flush()
+        self.finish()
         App.ParamGet(PREF).SetString("Standard", key)
         try:
             self.project.set_standard(key)
@@ -337,6 +409,14 @@ class SheetTab(QtWidgets.QWidget):
         up = max((s for s in sides if abs(s.dot(toward)) < 0.5), key=up.dot)
         return [list(up.cross(toward)), list(up), list(toward)]
 
+    def finish(self):
+        self.panel.flush()
+        self.hand.settle()
+
+    def update_sheet(self):
+        self.finish()
+        self.draw(READ)
+
     def draw(self, what):
         if self._running:
             self._next = max(self._next, what)
@@ -345,23 +425,99 @@ class SheetTab(QtWidgets.QWidget):
         from hybriddesign.gui import compute_pool
         card, options = self.panel.card(), self.panel.options(self._camera_frame)
         view = [options["side"], options["turn"]]
+        if what == COMPOSE and self.drawn and options == self.drawn["options"] and self._at_once(card, self.edits):
+            return
+        self._keep_now()
         if what == READ or self.record is None or view != self.record_view:
             obj = self.part()
             if obj is None or not _has_solid(obj):
                 self.look()
                 return
             what = READ
-            shapes, request = part_mod.request(fc_export.part_source(obj), options, card)
+            self._rest.stop()
+            shapes, request = part_mod.request(fc_export.part_source(obj), options, card, self.edits, self._said())
         else:
-            shapes, request = {}, {"record": self.record, "options": options, "card": card}
+            shapes, request = {}, {"record": self.record, "options": options, "card": card, "edits": self.edits, "was": self._said()}
         request["waited"] = True
         self._job += 1
-        self._running, self._held = what, False
+        self._running, self._held, self._sent = what, False, self.edits
         number, asked = self._job, {"card": card, "options": options}
         self.paper.busy("Reading the part and drawing its sheet..." if what == READ else "Drawing the sheet...")
+        self.hand.stand()
         self._asked = compute_pool.submit("drawing", shapes, request, limit=LIMIT_S,
                                           callback=lambda answer: self._answered(number, asked, answer),
                                           progress=lambda said: self._heard(number, asked, said))
+
+    @property
+    def last_sign(self):
+        return json.loads(App.ParamGet(PREF).GetString("Roughness", "") or "null") or FIRST
+
+    def _own_told(self):
+        if self.panel.own.kind == "rough":
+            App.ParamGet(PREF).SetString("Roughness", json.dumps(self.panel.own.fields()))
+        self.hand.own_told()
+
+    def why_not(self):
+        if self.layout and self.record:
+            return ""
+        return DRAWING if self._running else FIXED.get(self.by, FIXED[None]) if self.pages else "There is no sheet yet"
+
+    def change(self, edits):
+        if edits == self.edits:
+            return False
+        before = self.edits
+        if self.why_not() or not self._at_once(self.drawn["card"], edits):
+            return False
+        self.past, self.future = (self.past + [before])[-UNDO:], []
+        return True
+
+    def undo(self):
+        self._go(self.past, self.future, "There is no change by hand to take back on this sheet")
+
+    def redo(self):
+        self._go(self.future, self.past, "There is no change by hand to do again on this sheet")
+
+    def _go(self, back, forth, nothing):
+        why = self.why_not() or ("" if back else nothing)
+        if why:
+            self.strip.say(why)
+            return
+        now = self.edits
+        if self._at_once(self.drawn["card"], back[-1]):
+            back.pop()
+            forth.append(now)
+
+    def _said(self):
+        if not self.layout or not (self.edits or self.past or self.future):
+            return {}
+        from hybriddesign.drawdocs.auto import edit
+        return edit.things(self.layout, part_mod.planned(self.record))
+
+    def _at_once(self, card, edits, was=None):
+        if not self.layout or not self.record:
+            return False
+        try:
+            answer = part_mod.compose(self.record, card, self.drawn["options"], layout=self.layout, edits=edits, was=was)
+        except Exception:
+            App.Console.PrintLog("[HD] drawing: not drawn from its layout\n%s\n" % traceback.format_exc())
+            return False
+        if answer is None:
+            return False
+        self.drawn, self.edits = dict(self.drawn, card=card), answer["edits"]
+        self._take(answer)
+        self._offer()
+        self._keeping.start()
+        return True
+
+    def _offer(self):
+        cramped = bool((self.report or {}).get("anew")) and self.edits != self._planned
+        if cramped != (self.panel.state.text() == CRAMPED) and self.panel.state.text() in ("", CRAMPED):
+            self.panel.set_state(CRAMPED if cramped else "", update=cramped)
+
+    def _keep_now(self):
+        if self._keeping.isActive():
+            self._keeping.stop()
+            self._keep_sheet()
 
     def _heard(self, number, asked, said):
         if self not in _tabs or number != self._job:
@@ -389,6 +545,7 @@ class SheetTab(QtWidgets.QWidget):
         self.paper.busy("")
         drafted = self._settle(draft)
         self.paper.message("" if self.pages else "The sheet was not made: cancelled")
+        self.hand.stand()
         self.panel.set_state("Cancelled: %s." % ("the views are drawn, the sizes are not" if drafted else
                                                  "this is the sheet as it was before" if self.pages else "there is no sheet yet"), update=True)
 
@@ -400,15 +557,26 @@ class SheetTab(QtWidgets.QWidget):
         self._running = self._next = 0
         self._asked = self._after = self._draft = None
 
-    def _answered(self, number, asked, answer):
+    def _answered(self, number, asked, answer, waits=300):
         if self not in _tabs or number != self._job:
             return
+        if waits and self.hand.busy():
+            QtCore.QTimer.singleShot(100, lambda: self._answered(number, asked, answer, waits - 1))
+            return
         self._running = 0
+        meanwhile = self.edits if self.edits is not self._sent else None
         draft, self._draft = self._draft, None
         if answer.get("ok"):
+            was = self._said()
             self.record, self.record_view = answer["record"], [asked["options"]["side"], asked["options"]["turn"]]
             self.drawn = asked
+            if answer.get("layout"):
+                from hybriddesign.drawdocs.auto import edit
+                self.edits = self._planned = answer["edits"] or {}
+                self.past, self.future = (edit.carried(answer["layout"], rows, part_mod.planned(self.record), was) for rows in (self.past, self.future))
             self._take(answer)
+            if meanwhile is not None:
+                self._at_once(asked["card"], meanwhile, was)
             self._keep_sheet()
         elif not self._next:
             self._failed(answer.get("error") or "", draft)
@@ -426,13 +594,17 @@ class SheetTab(QtWidgets.QWidget):
     def _take(self, answer):
         self.pages, self.report = answer["pages"], answer["report"]
         self.model, self.mass = answer["model"], answer.get("mass")
+        self.by, self.layout = answer.get("by"), answer.get("layout")
         self.paper.set_pages(self.pages)
+        self.hand.renew()
         faults = len(set(self.report.get("errors") or []) | set(self.report.get("print") or []))
         self.paper.warn("" if not faults and self.report.get("release_ok", True) else
                         "Draft, not for production: %s" % ("%d thing%s to put right, listed in Check" % (faults, "" if faults == 1 else "s")
                                                            if faults else "the sizes are not placed"))
         self.panel.set_mass(self.mass)
         self.panel.set_report(self.report, (self.drawn or {}).get("options"))
+        self.panel.set_by_hand(self.edits if self.layout else {})
+        self.hand.tell_panel()
 
     def _failed(self, error, draft):
         self._after = None
@@ -441,15 +613,18 @@ class SheetTab(QtWidgets.QWidget):
         what = "The sizes were not placed" if self._settle(draft) else "The sheet was not made"
         App.Console.PrintError("[HD] The drawing of %s: %s: %s\n" % (self.label, what[0].lower() + what[1:], error.strip()))
         self.paper.message("%s: %s" % (what, reason))
+        self.hand.stand()
         self.panel.set_state("%s: %s" % (what, reason), update=True)
 
     def _keep_sheet(self):
         from hybriddesign import build_info
+        self._keeping.stop()
         try:
             self._keep_card(self.drawn["card"])
             self.project.save_sheet(self.file, self.name, {
                 "part": {"uid": self.uid, "label": self.label}, "made": getattr(build_info, "VERSION", ""), "card": self.drawn["card"],
-                "options": self.drawn["options"], "model": self.model, "mass": self.mass, "report": self.report, "pages": self.pages})
+                "options": self.drawn["options"], "model": self.model, "mass": self.mass, "report": self.report, "pages": self.pages,
+                "form": part_mod.RECORD, "by": self.by, "edits": self.edits, "layout": self.layout, "record": self.record if self.layout else None})
         except OSError as exc:
             self._not_kept(exc)
 
@@ -458,9 +633,12 @@ class SheetTab(QtWidgets.QWidget):
         commands.report_error(HDError("The drawing was not saved: %s" % exc, "Check the folder %s" % self.project.folder))
 
     def look(self):
+        follow = App.ParamGet(PREF).GetBool("Follow", True)
+        self.panel.follow.setChecked(follow)
         if self._running:
             return
         if self.standard != self.project.standard:
+            self._keep_now()
             self.standard = self.project.standard
             self.begin()
             return
@@ -480,16 +658,51 @@ class SheetTab(QtWidgets.QWidget):
             self.panel.set_card(card)
             self._entitle()
             self.draw(COMPOSE)
+            if self._running:
+                return
+        self._now = part_mod.signature(_bare(obj.Shape))
+        changed = self.model is not None and not part_mod.same_model(self.model, self._now)
+        tried = self._tried is not None and part_mod.same_model(self._tried, self._now)
+        if self.pages and not self.layout and self.by is None and (follow or not changed) and not tried:
+            self._tried = self._now
+            self.draw(READ)
             return
-        changed = self.model is not None and not part_mod.same_model(self.model, part_mod.signature(_bare(obj.Shape)))
-        self.panel.set_state("The part has changed since this sheet was made." if changed else "", update=changed)
+        follow = follow and changed and not tried
+        if follow:
+            self._rest.start(max(0, REST_MS - round(1000 * (time.monotonic() - _changed[0]))))
+        self.panel.set_state("The part has changed since this sheet was made." if changed and not follow else "", update=changed and not follow)
+        self._offer()
+
+    def seen(self):
+        rest, before = QtGui.QRegion(), False
+        for w in area().subWindowList(QtWidgets.QMdiArea.StackingOrder):
+            if w is self.window_of:
+                rest, before = QtGui.QRegion(w.geometry()) if w.isVisible() and not w.isMinimized() else QtGui.QRegion(), True
+            elif before and w.isVisible() and not w.isMinimized():
+                rest -= QtGui.QRegion(w.geometry())
+        return not rest.isEmpty()
+
+    def _rested(self):
+        if self not in _tabs or self._running or self._held or not self.seen():
+            return
+        if self.hand.busy():
+            self._rest.start(REST_MS)
+            return
+        self._tried = self._now
+        self.draw(READ)
+
+    def _follow(self, on):
+        App.ParamGet(PREF).SetBool("Follow", on)
+        self._rest.stop()
+        self._tried = None
+        self._held = self._held and not on
+        self.look()
 
     def save_as(self, kind):
-        self.panel.flush()
+        self.finish()
         if self._running:
-            from hybriddesign.gui import status
             self._after = lambda: self.save_as(kind)
-            status.show("The sheet is being drawn: the %s is saved when it is ready" % kind)
+            self.strip.say("The sheet is being drawn: the %s is saved when it is ready" % kind)
             return
         if not self.pages:
             raise HDError("There is no sheet to save")
@@ -528,17 +741,24 @@ class SheetTab(QtWidgets.QWidget):
 
     def _menu(self, pos):
         from hybriddesign.gui import commands
+        if self.hand.tool:
+            self.finish()
+            self.hand.end_tool()
+            return
         menu = QtWidgets.QMenu(self)
 
-        def add(text, runner):
-            menu.addAction(text).triggered.connect(lambda *_a: _run(runner))
+        def add(text, runner, rows=menu):
+            action = rows.addAction(text)
+            action.triggered.connect(lambda *_a: _run(runner))
+            return action
 
         def _run(runner):
             try:
                 runner()
             except Exception as exc:
                 commands.report_error(exc)
-        add("Update", lambda: self.draw(READ))
+        self.hand.menu(menu, add, self.paper.mapFromGlobal(pos))
+        add("Update", self.update_sheet)
         add("Save as PDF...", lambda: self.save_as("PDF"))
         add("Save as DXF...", lambda: self.save_as("DXF"))
         menu.addSeparator()
@@ -556,13 +776,17 @@ class SheetTab(QtWidgets.QWidget):
             self.paper.fit()
         if event.key() == QtCore.Qt.Key_Escape and self._running:
             self.cancel()
+        elif self.hand.key(event):
+            event.accept()
+            return
         if _for_the_model(event):
             event.accept()
         else:
             super().keyPressEvent(event)
 
     def closeEvent(self, event):
-        self.panel.flush()
+        self.finish()
+        self._keep_now()
         self._drop()
         if self in _tabs:
             _tabs.remove(self)

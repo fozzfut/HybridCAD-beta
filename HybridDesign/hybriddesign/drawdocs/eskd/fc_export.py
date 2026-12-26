@@ -2,7 +2,7 @@
 """The model side of a drawing: what the generator needs to know about a part, read from its solid."""
 import math, time, re, traceback
 import FreeCAD as App, Part
-from .. import view
+from .. import threads, view
 from ..solid import skin
 V = App.Vector
 
@@ -62,7 +62,7 @@ def project(shape, rut, defl=0.02, hidden=True):
 
 
 def _round_all_over(items):
-    out, left = [], []
+    out, left, few = [], [], []
     for ax, c, f, su, sweep in items:
         if sweep >= math.pi * 1.5:
             out.append((ax, c, [f], su))
@@ -85,9 +85,25 @@ def _round_all_over(items):
             return min(ts) < max(along) - 1e-4 and max(ts) > min(along) + 1e-4
         own = [o for o in left if o is left[0] or same(o)]
         left = [o for o in left if not any(o is x for x in own)]
-        if sum(o[4] for o in own) >= math.pi * 1.5:
-            out.append((ax, c, [o[2] for o in own], su))
+        (out if sum(o[4] for o in own) >= math.pi * 1.5 else few).append((ax, c, [o[2] for o in own], su))
+    walls = [(ax, _rims(faces, ax)) for ax, _c, faces, su in out if isinstance(su, Part.Cylinder)] if few else []
+    for ax, c, faces, su in few:
+        if isinstance(su, Part.Cone):
+            rims = _rims(faces, ax)
+            if len({r for _p, r in rims}) > 1 and any(abs(abs(a.dot(ax)) - 1) < 1e-7 and any(
+                    abs(r - s) < 1e-4 and (p - q).Length < 1e-4 for p, r in rims for q, s in own) for a, own in walls):
+                out.append((ax, c, faces, su))
     return out
+
+
+def _rims(faces, axis):
+    out = {}
+    for f in faces:
+        for e in f.Edges:
+            cu = e.Curve
+            if isinstance(cu, Part.Circle) and abs(abs(cu.Axis.dot(axis)) - 1) < 1e-7:
+                out[tuple(round(v, 4) for v in (*cu.Center, cu.Radius))] = (V(cu.Center), cu.Radius)
+    return list(out.values())
 
 
 def hole_stacks(shape):
@@ -135,10 +151,32 @@ def hole_stacks(shape):
             stacks.append({"a": a, "foot": foot, "segs": [seg]})
         else:
             hit["segs"].append(seg)
+    for f in shape.Faces if stacks else ():
+        su = f.Surface
+        for s in stacks if isinstance(su, Part.Toroid) else ():
+            a, c = s["a"], V(su.Center)
+            way = V(su.Axis).normalize().dot(a)
+            if abs(abs(way) - 1) > 1e-7 or (c - a * c.dot(a) - s["foot"]).Length > 0.01:
+                continue
+            rows = [(c.dot(a) + way * su.MinorRadius * math.sin(v), su.MajorRadius + su.MinorRadius * math.cos(v)) for v in f.ParameterRange[2:]]
+            for (t, r), (to, other) in (rows, rows[::-1]):
+                for x in s["segs"] if (su.MajorRadius - r) * (other - r) > 1e-6 else ():
+                    end = "t1" if to > t else "t0"
+                    if x["kind"] == "cyl" and abs(x["d"] / 2 - r) < 1e-3 and abs(x[end] - t) < 1e-3:
+                        x[end] = round(to, 4)
     own = skin(shape) if stacks else None
 
-    def outside(s, t):
-        return not own.inside(s["foot"] + s["a"] * t, sorted(range(3), key=lambda k: abs(s["a"][k])))
+    def outside(s, t, r=0.0):
+        order = sorted(range(3), key=lambda k: abs(s["a"][k]))
+        e1 = s["a"].cross(V(*(1.0 if k == order[0] else 0.0 for k in range(3)))).normalize()
+        e2 = s["a"].cross(e1)
+        beside = [e1 * (c * r) + e2 * (d * r) for c, d in ((0.8, 0.6), (-0.6, 0.8), (-0.8, -0.6), (0.6, -0.8))] if r else []
+        return not any(own.inside(s["foot"] + s["a"] * t + w, order) for w in [V(), *beside])
+
+    def ends(s, segs, t, step):
+        r = max((x["d"] / 2 if x["kind"] == "cyl" else next(d for at, d in x["ends"] if abs(at - t) < 1e-3) / 2
+                 for x in segs if abs(x["t0" if step < 0 else "t1"] - t) < 1e-3 and (x["kind"] == "cyl" or any(abs(at - t) < 1e-3 for at, _d in x["ends"]))), default=0.0)
+        return outside(s, t + step, 0.7 * r)
 
     apart = []
     for s in stacks:
@@ -157,7 +195,7 @@ def hole_stacks(shape):
         tmax = max(x["t1"] for x in segs)
         out.append({"a": [round(x, 7) for x in s["a"]], "foot": [round(x, 4) for x in s["foot"]], "segs": segs,
                     "tmin": round(tmin, 4), "tmax": round(tmax, 4),
-                    "open0": outside(s, tmin - 0.02), "open1": outside(s, tmax + 0.02)})
+                    "open0": ends(s, segs, tmin, -0.02), "open1": ends(s, segs, tmax, 0.02)})
     return out
 
 
@@ -172,7 +210,6 @@ def planar_levels(shape):
 
 
 TAP_DRILL = {1.6: "M2", 2.05: "M2.5", 2.5: "M3", 3.3: "M4", 4.2: "M5", 5.0: "M6", 6.8: "M8", 8.5: "M10", 10.2: "M12"}
-COARSE = {"M2": 0.4, "M2.5": 0.45, "M3": 0.5, "M4": 0.7, "M5": 0.8, "M6": 1.0, "M8": 1.25, "M10": 1.5, "M12": 1.75}
 
 
 def _q(x):
@@ -190,30 +227,39 @@ def _stack_core(st):
     return d, round(sum(s["t1"] - s["t0"] for s in cyl if abs(s["d"] - d) < 1e-3), 4)
 
 
-def hole_features(body):
+def hole_features(body, unread=None):
     out = []
     for o in getattr(body, "Group", []):
         if o.TypeId != "PartDesign::Hole" or getattr(o, "Suppressed", False):
             continue
-        d = _q(o.Diameter)
-        axes = []
         try:
-            tool = o.AddSubShape.copy()
-            tool.transformShape(o.Placement.toMatrix(), True)
-            for f in tool.Faces:
-                su = f.Surface
-                if isinstance(su, Part.Cylinder) and abs(2 * su.Radius - d) < 1e-4:
-                    a = V(su.Axis); a.normalize()
-                    ts = [v.Point.dot(a) for v in f.Vertexes] or [V(su.Center).dot(a)]
-                    axes.append([list(a), list(V(su.Center)), min(ts)])
+            out.append(_hole_feature(o))
         except Exception:
-            continue
-        out.append({"name": o.Name, "label": o.Label, "d": d, "axes": axes, "threaded": bool(getattr(o, "Threaded", False)),
-                    "size": str(o.ThreadSize), "class": str(o.ThreadClass), "depth": _q(o.ThreadDepth),
-                    "thread_depth_type": str(o.ThreadDepthType), "depth_type": str(o.DepthType),
-                    "cosmetic": bool(getattr(o, "CosmeticThread", False)), "model_thread": bool(getattr(o, "ModelThread", False)),
-                    "drill_point": str(o.DrillPoint), "drill_angle": _q(o.DrillPointAngle)})
+            App.Console.PrintLog("[HD] drawing: %s was not read\n%s\n" % (o.Label, traceback.format_exc()))
+            if unread is not None and getattr(o, "Threaded", False):
+                unread.append(o.Label)
     return out
+
+
+def _hole_feature(o):
+    d = _q(o.Diameter)
+    lines = {}
+    place = o.Placement
+    for f in o.AddSubShape.Faces:
+        su = f.Surface
+        if isinstance(su, Part.Cylinder) and abs(2 * su.Radius - d) < 1e-4:
+            a, c = place.Rotation.multVec(V(su.Axis)).normalize(), place.multVec(V(su.Center))
+            foot = c - a * c.dot(a)
+            row = lines.setdefault(tuple(round(v, 4) + 0.0 for v in (*a, *foot)), [list(a), list(c), math.inf])
+            row[2] = min([row[2]] + ([place.multVec(v.Point).dot(a) for v in f.Vertexes] or [c.dot(a)]))
+    axes = list(lines.values())
+    return {"name": o.Name, "label": o.Label, "d": d, "axes": axes, "threaded": bool(getattr(o, "Threaded", False)),
+            "type": str(o.ThreadType), "nominal": _q(o.ThreadDiameter), "tapered": bool(getattr(o, "Tapered", False)),
+            "left": str(getattr(o, "ThreadDirection", "Right")) == "Left",
+            "size": str(o.ThreadSize), "class": str(o.ThreadClass), "depth": _q(o.ThreadDepth),
+            "thread_depth_type": str(o.ThreadDepthType), "depth_type": str(o.DepthType),
+            "cosmetic": bool(getattr(o, "CosmeticThread", False)), "model_thread": bool(getattr(o, "ModelThread", False)),
+            "drill_point": str(o.DrillPoint), "drill_angle": _q(o.DrillPointAngle)}
 
 
 def add_threads(stacks, features):
@@ -239,10 +285,8 @@ def add_threads(stacks, features):
         for hit, hit_ax in hits:
             if not hit["threaded"]:
                 continue
-            m = re.match(r"(M[\d.]+)(?:x([\d.]+))?", hit["size"])
-            size = m.group(1) if m else hit["size"]
-            pitch = float(m.group(2)) if (m and m.group(2)) else COARSE.get(size)
-            tdt = hit["thread_depth_type"]
+            named = hit.get("named") or threads.called(hit.get("type"), hit["size"], hit["class"], hit.get("tapered"), hit.get("left"))
+            size, tdt = named["size"], hit["thread_depth_type"]
             span = None
             if tdt == "Hole Depth":
                 length = core
@@ -258,9 +302,8 @@ def add_threads(stacks, features):
                         length += max(0.0, min(hi, x["t1"]) - max(lo, x["t0"]))
                 length = round(length, 4)
                 span = [round(lo, 4), round(hi, 4)]
-            t = {"size": size, "pitch": pitch, "fine": bool(pitch and COARSE.get(size) and abs(pitch - COARSE[size]) > 1e-6),
-                 "cls": None if hit["class"] in ("None", "") else hit["class"],
-                 "length": length, "drill_depth": core, "through": through, "feature": hit["name"], "label": hit["label"],
+            t = {**named, "nominal": hit.get("nominal") or float(size[1:]), "length": length, "drill_depth": core, "through": through,
+                 "feature": hit["name"], "label": hit["label"], "turns": hit.get("turns"),
                  "cosmetic": hit["cosmetic"], "model_thread": hit["model_thread"],
                  "depth_type": hit["depth_type"], "thread_depth_type": tdt, "drill_point": hit["drill_point"],
                  "drill_angle": hit["drill_angle"], "inferred": False}
@@ -295,7 +338,7 @@ def add_threads(stacks, features):
                     size = v
             if size:
                 hit = hits[0][0] if hits else None
-                th = {"size": size, "pitch": COARSE.get(size), "fine": False, "cls": None, "length": None,
+                th = {**threads.called(None, size), "nominal": float(size[1:]), "length": None,
                       "drill_depth": core, "through": through, "feature": hit["name"] if hit is not None else None,
                       "features": [o["name"] for o, _ in hits], "label": hit["label"] if hit is not None else None, "inferred": True}
         if th:
@@ -837,30 +880,39 @@ def blend_features(body):
         hybrid = o.TypeId == "PartDesign::FeaturePython" and str(getattr(o, "HDKind", "")) in ("HDFillet", "HDChamfer")
         if not (o.TypeId in ("PartDesign::Fillet", "PartDesign::Chamfer") or hybrid) or getattr(o, "Suppressed", False):
             continue
-        kind = "chamfer" if ("Chamfer" in o.TypeId or str(getattr(o, "HDKind", "")) == "HDChamfer") else "fillet"
-        rec = {"feature": o.Name, "label": o.Label, "kind": kind, "hybrid": hybrid}
-        if kind == "fillet":
-            rec["r"] = _q(o.Radius)
-        else:
-            rec["size"] = _q(o.Size)
-            rec["chamfer_type"] = str(getattr(o, "ChamferType", ""))
-            if rec["chamfer_type"] == "Two distances": rec["size2"] = _q(o.Size2)
-            if rec["chamfer_type"] == "Distance and Angle": rec["angle"] = _q(o.Angle)
-        if hybrid:
-            rec["edges"] = [str(x) for x in getattr(o, "EdgeNames", [])]
-        else:
-            try:
-                rec["edges"] = list(o.Base[1])
-            except Exception:
-                rec["edges"] = []
-        rec["n_edges"] = len(rec["edges"])
-        base = o.BaseFeature
-        before = {f.hashCode(): f for f in base.Shape.Faces} if base is not None else {}
-        after = {f.hashCode(): f for f in o.Shape.Faces}
-        gone = set(_surf_key(f) for h, f in before.items() if h not in after)
-        rec["faces"] = Part.makeCompound([f for h, f in after.items() if h not in before and _surf_key(f) not in gone])
-        out.append(rec)
+        try:
+            out.append(_blend_feature(o, hybrid))
+        except Exception:
+            App.Console.PrintLog("[HD] drawing: %s was not read\n%s\n" % (o.Label, traceback.format_exc()))
     return out
+
+
+def _blend_feature(o, hybrid):
+    kind = "chamfer" if ("Chamfer" in o.TypeId or str(getattr(o, "HDKind", "")) == "HDChamfer") else "fillet"
+    rec = {"feature": o.Name, "label": o.Label, "kind": kind, "hybrid": hybrid}
+    if kind == "fillet":
+        rec["r"] = _q(o.Radius)
+    elif hybrid:
+        rec["size"], rec["chamfer_type"] = _q(o.Radius), "Equal distance"
+    else:
+        rec["size"] = _q(o.Size)
+        rec["chamfer_type"] = str(getattr(o, "ChamferType", ""))
+        if rec["chamfer_type"] == "Two distances": rec["size2"] = _q(o.Size2)
+        if rec["chamfer_type"] == "Distance and Angle": rec["angle"] = _q(o.Angle)
+    if hybrid:
+        rec["edges"] = [str(x) for x in getattr(o, "EdgeNames", [])]
+    else:
+        try:
+            rec["edges"] = list(o.Base[1])
+        except Exception:
+            rec["edges"] = []
+    rec["n_edges"] = len(rec["edges"])
+    base = o.BaseFeature
+    before = {f.hashCode(): f for f in base.Shape.Faces} if base is not None else {}
+    after = {f.hashCode(): f for f in o.Shape.Faces}
+    gone = set(_surf_key(f) for h, f in before.items() if h not in after)
+    rec["faces"] = Part.makeCompound([f for h, f in after.items() if h not in before and _surf_key(f) not in gone])
+    return rec
 
 
 def edges_blends(features, shape, rut):
@@ -1239,10 +1291,20 @@ def surfaces(shape):
     out = []
     for i, f in enumerate(shape.Faces):
         u0, u1, v0, v1 = f.ParameterRange
-        rec = dict({"name": "Face%d" % (i + 1)}, **_surface_rec(f, (u0 + u1) / 2, (v0 + v1) / 2))
+        u, v = (u0 + u1) / 2, (v0 + v1) / 2
+        rec = dict({"name": "Face%d" % (i + 1)}, **_surface_rec(f, u, v))
         rec["urange"], rec["vrange"] = [round(u0, 9), round(u1, 9)], [round(v0, 9), round(v1, 9)]
         rec["circles"] = [[_vec(V(e.Curve.Center), 6), _vec(V(e.Curve.Axis)), round(e.Curve.Radius, 7)]
                           for e in f.Edges if not e.Degenerated and isinstance(e.Curve, Part.Circle)]
+        if "r" in rec:
+            out_of = f.valueAt(u, v) - V(*rec["c"])
+            if rec["surf"] == "Sphere":
+                rec["axis"] = _vec(V(f.Surface.Axis))
+            else:
+                out_of -= V(*rec["axis"]) * out_of.dot(V(*rec["axis"]))
+            rec["inner"] = f.normalAt(u, v).dot(out_of) < 0
+        if rec["surf"] in ("Plane", "Cone"):
+            rec["corners"] = [_vec(v.Point, 5) for v in f.Vertexes]
         out.append(rec)
     return out
 
@@ -1388,9 +1450,17 @@ def brep_part(sh, main, membership_n=None):
 
 
 def part_source(body):
+    from hybriddesign.ops import edge_id
     shape = body.Shape.copy()
     shape.Placement = App.Placement()
-    return {"label": body.Label, "shape": shape, "holes": hole_features(body), "blends": blend_features(body)}
+    unread = []
+    try:
+        names = {n: came for came, own in edge_id.origins(body.Shape, "Face", loose=True).items() for n in own}
+    except Exception:
+        App.Console.PrintLog("[HD] drawing: where the faces of %s come from was not read\n%s\n" % (body.Label, traceback.format_exc()))
+        names = {}
+    return {"label": body.Label, "shape": shape, "holes": hole_features(body, unread), "blends": blend_features(body),
+            "origins": [names.get(n + 1, "") for n in range(len(shape.Faces))], "unread": unread}
 
 
 def part_record(source, main=None, views=("main", "below", "left"), sections="auto"):

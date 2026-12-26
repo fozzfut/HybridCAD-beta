@@ -132,7 +132,7 @@ def turned(shape, edges):
     out = []
     for edge, size in work:
         middle = Part.Vertex(edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0))
-        there = [i for i, e in enumerate(body.Edges, 1) if e.Curve.TypeId == edge.Curve.TypeId and abs(e.Length - edge.Length) < 1e-5
+        there = [i for i, e in enumerate(body.Edges, 1) if geometry.curve_kind(e) == geometry.curve_kind(edge) and abs(e.Length - edge.Length) < 1e-5
                  and e.distToShape(middle)[0] < 1e-6]
         if len(there) != 1:
             return None

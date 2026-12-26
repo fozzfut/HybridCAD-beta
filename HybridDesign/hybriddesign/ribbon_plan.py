@@ -2,7 +2,7 @@
 """Which ribbon commands get a button: the ribbon's layout decisions as plain data."""
 import json
 
-SAVED_LISTS = ("order", "hidden", "pinned")
+SAVED_LISTS = ("order", "hidden", "pinned", "kept")
 
 
 def _names(value):
@@ -33,13 +33,28 @@ def merge_pinned(order, saved=None, hidden=()):
     return [n for n in order if n in wanted and n not in hidden]
 
 
+def merge_kept(order, saved=None):
+    wanted = set(_names(saved.get("kept"))) if isinstance(saved, dict) else set()
+    return [n for n in order if n in wanted]
+
+
 def panel_width(names, widths, fixed, caption, spacing):
     content = sum(widths.get(n, 0) for n in names) + spacing * max(0, len(names) - 1)
     return fixed + max(caption, content)
 
 
-def plan(panels, widths, available, keyed=(), spacing=3, base=0):
+def plan(panels, widths, available, keyed=(), spacing=3, base=0, kept=None):
     keyed = set(keyed)
+    if kept:
+        more = set()
+        for key, order, hidden, _fixed, _caption in panels:
+            mine = [n for n in order if n in kept.get(key, ()) and n not in hidden]
+            if mine or not any(n in keyed for n in order):
+                more.update(mine or [n for n in order if n not in hidden][:1])
+        rows = [(key, order, [n for n in order if n in hidden or not (n in keyed or n in more)], fixed, caption)
+                for key, order, hidden, fixed, caption in panels]
+        if plan(rows, widths, available, keyed | more, spacing, base)[1] <= available:
+            keyed |= more
     shown, queue, geometry = {}, {}, {}
     used = base
     for key, order, hidden, fixed, caption in panels:
@@ -116,9 +131,13 @@ def pull_into_view(order, hidden, name, shown_of, keyed=()):
 
 
 def dumps(state):
-    return json.dumps({key: {"order": list(panel[0]), "hidden": list(panel[1]),
-                             "pinned": list(panel[2]) if len(panel) > 2 else []}
-                       for key, panel in state.items()}, sort_keys=True)
+    out = {}
+    for key, panel in state.items():
+        out[key] = {"order": list(panel[0]), "hidden": list(panel[1]),
+                    "pinned": list(panel[2]) if len(panel) > 2 else []}
+        if len(panel) > 3 and panel[3]:
+            out[key]["kept"] = list(panel[3])
+    return json.dumps(out, sort_keys=True)
 
 
 def loads(text):

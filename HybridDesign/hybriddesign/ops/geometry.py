@@ -147,6 +147,13 @@ def is_planar(face):
     return isinstance(face.Surface, Part.Plane)
 
 
+def curve_kind(edge):
+    try:
+        return type(edge.Curve).__name__
+    except Exception:
+        return None
+
+
 def is_straight(edge):
     return isinstance(edge.Curve, (Part.Line, Part.LineSegment))
 

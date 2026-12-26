@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TechDraw: the n6 field for every range of sizes
+
+- Two of the 25 values of n6 were missing, 52 for 160 to 180 mm and 60
+  for 225 to 250. Every size over 160 mm read the value of a larger one,
+  sizes over 400 mm had none (ISO 286-1).
+---
+ src/Mod/TechDraw/TechDrawTools/TaskHoleShaftFit.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/Mod/TechDraw/TechDrawTools/TaskHoleShaftFit.py b/src/Mod/TechDraw/TechDrawTools/TaskHoleShaftFit.py
+index 7a057e1ab729e972532f10b0681ab6406a20eec4..9564e4ca7c2dda76afef0e46a5a3b58b9a91d789 100644
+--- a/src/Mod/TechDraw/TechDrawTools/TaskHoleShaftFit.py
++++ b/src/Mod/TechDraw/TechDrawTools/TaskHoleShaftFit.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ # ***************************************************************************
+ # *   Copyright (c) 2023 edi <edi271@a1.net>                                *
+@@ -538,6 +539,8 @@ class ISO286:
+             45,
+             52,
+             52,
++            52,
++            60,
+             60,
+             60,
+             66,

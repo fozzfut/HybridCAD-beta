@@ -1,5 +1,5 @@
 # HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
-"""Where a face, an edge or a vertex has gone when a feature MOVED it: Scale and Offset Face."""
+"""Where a face, an edge or a vertex has gone when a feature MOVED it: Scale, Offset Face and the wall of a Shell."""
 import itertools
 import math
 
@@ -8,6 +8,8 @@ import FreeCAD as App
 TOL = 1e-9
 
 ASKED = 3
+
+SPOTS = 6
 
 
 def _source(owner):
@@ -25,6 +27,11 @@ def _is_step(obj):
     return kind in (scale.KIND, offset_face.KIND) and not getattr(obj, "Suppressed", False)
 
 
+def _is_wall(obj):
+    from hybriddesign.ops import shell
+    return shell.is_hd_shell(obj) and not getattr(obj, "Suppressed", False)
+
+
 def steps(owner):
     obj = _source(owner)
     if getattr(obj, "TypeId", "") == "PartDesign::Body":
@@ -32,7 +39,7 @@ def steps(owner):
     out, seen = [], set()
     while obj is not None and obj.Name not in seen:
         seen.add(obj.Name)
-        if _is_step(obj):
+        if _is_step(obj) or _is_wall(obj):
             out.append(obj)
         obj = getattr(obj, "BaseFeature", None)
     out.reverse()
@@ -41,6 +48,8 @@ def steps(owner):
 
 def _state(step):
     from hybriddesign.ops import scale
+    if _is_wall(step):
+        return [step.Name, "shell", float(step.Inside.Value), float(step.Outside.Value)]
     if step.HDKind == scale.KIND:
         return [step.Name, "scale"] + [float(v) for v in scale.current_factors(step)] + [float(v) for v in step.Center]
     return [step.Name, "offset", float(step.Distance.Value), [float(v) for v in step.FaceDistances], list(step.Faces),
@@ -147,6 +156,61 @@ def _offset_back(step, moved, elem, point, direction):
     return None
 
 
+INNER, OUTER = "inner", "outer"
+
+
+def _wall_side(step, number, sides):
+    if number not in sides:
+        from hybriddesign.ops import face_follow, shell_corners
+        base, inside, outside = step.BaseFeature.Shape, float(step.Inside.Value), float(step.Outside.Value)
+        sides[number] = None, 0.0
+
+        for point, normal in shell_corners._spots(step.Shape.getElement("Face%d" % number), SPOTS):
+            for side, off, way in ((OUTER, outside, 1.0), (INNER, inside, -1.0)):
+                if any(n.getAngle(normal * way) <= face_follow.ANGLE_TOL for _i, n in _faces_at(base, point - normal * off)):
+                    sides[number] = side, off
+                    return sides[number]
+    return sides[number]
+
+
+def _off_wall(step, elem, points):
+    from hybriddesign.ops import face_follow
+    sides, shape = {}, step.Shape
+    if elem == "Face":
+        at = [i for i, n in _faces_at(shape, points[0][0]) if n.getAngle(points[0][1]) <= face_follow.ANGLE_TOL]
+        if not at:
+            return None
+        side, off = _wall_side(step, at[0], sides)
+        if side is None or side == OUTER and off <= TOL:
+            return points, None
+        return [(p - d * off, d if side == OUTER else d * -1.0) for p, d in points], ["wall", step.Name, side, off]
+    back, walls = [], []
+    for p, d in points:
+        at = [(n,) + _wall_side(step, i, sides) for i, n in _faces_at(shape, p)]
+        way = _way([n for n, _side, _off in at], [off for _n, _side, off in at]) if at else None
+        if way is None:
+            return None
+        back.append((p - way, d))
+        walls.append([[[float(v) for v in n], side, off] for n, side, off in at])
+    if all(off <= TOL for wall in walls for _n, _side, off in wall):
+        return points, None
+    return back, ["walls", step.Name, walls]
+
+
+def _on_wall(step, move, points):
+    now = {INNER: float(step.Inside.Value), OUTER: float(step.Outside.Value), None: 0.0}
+    if move[0] == "wall":
+        way = 1.0 if move[2] == OUTER else -1.0
+        return [(p + d * (way * now[move[2]]), d * way) for p, d in points]
+    out = []
+    for (p, d), wall in zip(points, move[2]):
+        way = _way([App.Vector(*n) for n, _side, _off in wall], [now[side] for _n, side, _off in wall])
+        if way is None:
+            return None
+        out.append((p + way, d))
+    return out
+
+
 def remember(owner, row):
     found = steps(owner)
     if not found:
@@ -156,6 +220,14 @@ def remember(owner, row):
     points = [(App.Vector(*p), App.Vector(*d)) for p, d in row["samples"]]
     moves = []
     for step in reversed(found):
+        if _is_wall(step):
+            off = _off_wall(step, elem, points)
+            if off is None:
+                break
+            points, move = off
+            if move is not None:
+                moves.append(move)
+            continue
         if step.HDKind == scale.KIND:
             if not _on(step.Shape, elem, *points[0]):
                 break
@@ -199,8 +271,19 @@ def carried(owner, row):
     def uniform(factors):
         return math.isclose(factors[0], factors[1]) and math.isclose(factors[1], factors[2])
 
+    walls, there = {}, set(step.Name for step in steps(owner))
     for move in row.get("moves") or []:
-        if move[0] == "scale":
+        if move[0] in ("wall", "walls"):
+            if move[1] not in there:
+                return None
+            walls[move[1]] = move
+            if move[0] == "wall":
+                way = 1.0 if move[2] == OUTER else -1.0
+                points = [(p - d * move[3], d * way) for p, d in points]
+            else:
+                points = [(p - _way([App.Vector(*n) for n, _side, _off in wall], [off for _n, _side, off in wall]), d)
+                          for (p, d), wall in zip(points, move[2])]
+        elif move[0] == "scale":
             points = [_scaled(move[1], move[2], elem, p, d, back=True) for p, d in points]
             same = same and uniform(move[1])
         elif move[0] == "face":
@@ -210,6 +293,19 @@ def carried(owner, row):
     for step in steps(owner):
         base = getattr(step.BaseFeature, "Shape", None)
         if base is None or base.isNull():
+            continue
+        if _is_wall(step):
+            if step.Name in walls:
+                points = _on_wall(step, walls[step.Name], points)
+                if points is None:
+                    return None
+                continue
+            if float(step.Outside.Value) <= TOL:
+                continue
+            opened = set(step.Faces[1]) if step.Faces else set()
+            moved = dict((i, float(step.Outside.Value)) for i in range(1, len(base.Faces) + 1) if "Face%d" % i not in opened)
+            ways = [_offset_way(base, moved, elem, p, d) for p, d in points]
+            points = [(p + (w or App.Vector()), d) for (p, d), w in zip(points, ways)]
             continue
         if step.HDKind == scale.KIND:
             if _on(base, elem, *points[0]):

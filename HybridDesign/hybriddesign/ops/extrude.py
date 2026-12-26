@@ -1694,6 +1694,8 @@ def _apply_extents(feature, params, resolved_to, reversed_, offset):
         feature.Type = "ThroughAll" if is_pocket else "UpToLast"
         if direction == "two":
             feature.Type2 = "ThroughAll" if is_pocket else "UpToLast"
+        elif direction == "symmetric" and is_pocket and not params["taper"]:
+            feature.SideType, feature.Type2 = "Two sides", "ThroughAll"
     elif extent == "to_object":
         feature.Type = "UpToFace"
         feature.UpToFace = resolved_to.as_link()

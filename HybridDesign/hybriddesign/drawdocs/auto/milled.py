@@ -9,7 +9,7 @@ import Part
 
 from .. import progress, solid
 from ..eskd import fc_export
-from . import patterns, turned
+from . import groups, patterns, turned
 
 V = App.Vector
 NEAR = 1e-3
@@ -33,7 +33,7 @@ def level(view, axis):
 
 class Lines:
     def __init__(self, lines, cut=None):
-        self.cut = cut
+        self.cut, self.lines, self.turned = cut, lines, {}
         self.straight = ({}, {})
         self.arcs, self.ends = [], set()
         for line in lines:
@@ -54,6 +54,9 @@ class Lines:
                 if abs(a - c) < 2 * NEAR and q - p > 0.02:
                     out.append([p, q])
         return sorted(out)
+
+    def end(self, u, v):
+        return any((a, b) in self.ends for a in {round(u - 0.004, 2), round(u + 0.004, 2)} for b in {round(v - 0.004, 2), round(v + 0.004, 2)})
 
     def circle(self, u, v, r=None, least=60):
         found = {}
@@ -108,11 +111,8 @@ def _holes(stacks, frame, start):
             parts[-1].append(s)
         for own in parts:
             ways = [bool(ends[0]) if own is parts[0] else True, bool(ends[1]) if own is parts[-1] else True]
-            wide = [max(own[0][e][1] for e in "pq"), max(own[-1][e][1] for e in "pq")]
-            sides = [w for w, is_open in zip((-1, 1), ways) if is_open]
-            if len(sides) == 2 and abs(wide[0] - wide[1]) > NEAR:
-                sides = [-1 if wide[0] > wide[1] else 1]
-            out.append(dict({"axis": k, "c": c, "segs": own, "open": ways, "ways": sides, "faces": [], "twin": None}, **thread))
+            out.append(dict({"axis": k, "c": c, "segs": own, "open": ways, "ways": turned.made_from(own, ways, thread.get("thread")), "faces": [],
+                             "twin": None}, **thread))
     return out
 
 
@@ -143,8 +143,9 @@ def _of_hole(f, su, at, h):
     lo, hi = h["segs"][0]["p"][0], h["segs"][-1]["q"][0]
     about = lambda p: all(abs(p[a] - h["c"][a]) < NEAR for a in range(3) if a != k)
     if isinstance(su, Part.Plane):
+        wide = max((s[e][1] for s in h["segs"] for e in "pq" if s["p"][0] - 5 < at < s["q"][0] + 5), default=0.0) + NEAR
         if not lo - NEAR < at < hi + NEAR or _axis(f.normalAt(0, 0)) != k or \
-                not all(isinstance(e.Curve, Part.Circle) and about(e.Curve.Center) for e in f.OuterWire.Edges):
+                not all(isinstance(e.Curve, Part.Circle) and about(e.Curve.Center) and e.Curve.Radius < wide for e in f.OuterWire.Edges):
             return False
         return lo + NEAR < at < hi - NEAR or not h["open"][0] and abs(at - lo) < NEAR or not h["open"][1] and abs(at - hi) < NEAR
     if not isinstance(su, (Part.Cylinder, Part.Cone)) or _axis(su.Axis) != k:
@@ -299,13 +300,20 @@ def _rounds(near, left):
             if size > NEAR:
                 way = 1 if row["sweep"] < 180 else -1
                 mid = [None if n == k else c[n] + way * half[n] * row["r"] / size for n in range(3)]
-        row.update(ends=borders, mid=mid)
-        row["kind"] = "boss" if row["sweep"] > 359.9 else "arc" if len(borders) != 2 or not all(smooth) else \
+        row.update(ends=borders, mid=mid, smooth=len(borders) == 2 and all(smooth))
+        row["kind"] = "boss" if row["sweep"] > 359.9 else "arc" if not row["smooth"] else \
             "end" if abs(row["sweep"] - 180) < 0.01 else "fillet" if row["sweep"] < 180 else "arc"
         if row["kind"] == "fillet" and any(m in rows and rows[m]["axis"] == k and rows[m]["r"] < row["r"] - NEAR for m in beside):
             row["kind"] = "arc"
         out.append(row)
     return out, rest
+
+
+def _bevel(legs):
+    angle = math.degrees(math.atan2(min(legs), max(legs)))
+    if abs(angle - 45) > 1e-3 and (max(legs) > 5 or abs(angle * 2 - round(angle * 2)) > 1e-3):
+        return None
+    return [round(max(legs) if abs(angle - 45) > 1e-3 else legs[0], 4), round(angle, 3)]
 
 
 def _slants(near, left):
@@ -322,8 +330,6 @@ def _slants(near, left):
         p, q = _spot(pts[0]), _spot(pts[-1])
         ks = [v.Point[k] for v in f.Vertexes]
         p[k] = q[k] = None
-        legs = [abs(p[a] - q[a]) for a in range(3) if a != k]
-        angle = math.degrees(math.atan2(min(legs), max(legs)))
         square = True
         for e in f.Edges:
             j = near.across(i, e)
@@ -331,9 +337,7 @@ def _slants(near, left):
                 d = e.Vertexes[-1].Point - e.Vertexes[0].Point
                 if abs(d[k]) > 0.999 * d.Length and _axis(near.faces[j].normalAt(0, 0) if isinstance(near.faces[j].Surface, Part.Plane) else d) is None:
                     square = False
-        chamfer = None
-        if square and (abs(angle - 45) < 1e-3 or max(legs) <= 5 and abs(angle * 2 - round(angle * 2)) < 1e-3):
-            chamfer = [round(max(legs) if abs(angle - 45) > 1e-3 else legs[0], 4), round(angle, 3)]
+        chamfer = _bevel([abs(p[a] - q[a]) for a in range(3) if a != k]) if square else None
         out.append({"axis": k, "p": p, "q": q, "n": [round(v, 9) + 0.0 for v in n], "chamfer": chamfer, "span": [round(min(ks), 4), round(max(ks), 4)],
                     "faces": [i]})
     return out, rest
@@ -372,6 +376,67 @@ def _loops(near, slants):
                 old = other["loop"]
                 for q in rows:
                     q["loop"] = o["loop"] if q["loop"] == old else q["loop"]
+
+
+def _collars(near, left, rounds, slants):
+    cones, rest = {}, set(left)
+    for i in left:
+        f, su = near.faces[i], near.faces[i].Surface
+        k = _axis(su.Axis) if isinstance(su, Part.Cone) else None
+        ends = sorted({(round(e.Curve.Center[k], 4) + 0.0, round(e.Curve.Radius, 4)) for e in f.Edges if isinstance(e.Curve, Part.Circle)}) \
+            if k is not None else ()
+        boss = next((r for r in rounds if r["axis"] == k and r["kind"] == "boss" and not r["inner"] and all(
+            n == k or abs(v - su.Apex[n]) < NEAR for n, v in enumerate(r["c"])) and any(
+                abs(x - at) < NEAR and abs(e - r["r"]) < NEAR for x in r["span"] for at, e in ends)), None) if len(ends) == 2 else None
+        if boss:
+            cones.setdefault((k, tuple(ends), *(round(v, 2) for v in boss["c"] if v is not None)), []).append(
+                (i, boss, math.degrees(f.ParameterRange[1] - f.ParameterRange[0])))
+    loop = max((o["loop"] for o in slants if o["chamfer"]), default=-1)
+    for (k, ends, *_c), own in cones.items():
+        (a, r), (b, s) = ends
+        chamfer, boss = _bevel([b - a, abs(r - s)]), own[0][1]
+        if not chamfer or sum(sweep for _i, _boss, sweep in own) < 359.9:
+            continue
+        loop, c = loop + 1, boss["c"]
+        boss.setdefault("rims", []).append(s if abs(r - boss["r"]) < NEAR else r)
+        faces = sorted(i for i, _boss, _sweep in own)
+        rest -= set(faces)
+        for t, j, side in ((t, 3 - t - k, side) for t in range(3) if t != k for side in (-1, 1)):
+            n = [0.0] * 3
+            n[k], n[j] = (r - s) / math.hypot(b - a, r - s), side * (b - a) / math.hypot(b - a, r - s)
+            run = V(*[1.0 if e == t else 0.0 for e in range(3)]).cross(V(*n))
+            p, q = ([None if e == t else at if e == k else round(c[j] + side * v, 5) for e in range(3)] for at, v in ends)
+            if sum((e - d) * run[m] for m, (d, e) in enumerate(zip(p, q)) if m != t) < 0:
+                p, q = q, p
+            slants.append({"axis": t, "p": p, "q": q, "n": [round(v, 9) + 0.0 for v in n], "chamfer": chamfer, "span": [c[t], c[t]], "faces": faces,
+                           "loop": loop, "round": k})
+    return [i for i in left if i in rest]
+
+
+def _tori(near, left):
+    rows, rest = {}, []
+    for i in left:
+        f, su = near.faces[i], near.faces[i].Surface
+        k = _axis(su.Axis) if isinstance(su, Part.Toroid) else None
+        if k is None:
+            rest.append(i)
+            continue
+        u0, u1, v0, v1 = f.ParameterRange
+        u, v, c = (u0 + u1) / 2, (v0 + v1) / 2, _spot(su.Center)
+        m, n = patterns.plane(k)
+        out = f.valueAt(u, v) - su.Center
+        middle = math.degrees(math.atan2(out[n], out[m]))
+        out[k] = 0.0
+        tube = su.Center + out.normalize() * su.MajorRadius * (1 if su.MajorRadius + su.MinorRadius * math.cos(v) > 0 else -1)
+        way = 1 if V(su.Axis)[k] > 0 else -1
+        arc = sorted(round(math.degrees(way * t), 3) + 0.0 for t in (v0, v1))
+        inner = f.normalAt(u, v).dot(f.valueAt(u, v) - tube) < 0
+        half = math.degrees(u1 - u0) / 2
+        row = rows.setdefault((k, *(round(x, 2) for x in c), round(su.MajorRadius, 3), round(su.MinorRadius, 3), *(round(t % 360, 1) for t in arc), inner), {
+            "axis": k, "c": c, "ring": round(su.MajorRadius, 5), "r": round(su.MinorRadius, 5), "a": arc, "inner": inner, "turns": [], "faces": []})
+        row["turns"].append([round(middle - half, 3), round(middle + half, 3)])
+        row["faces"].append(i)
+    return list(rows.values()), rest
 
 
 def _outlines(near, planes, holes):
@@ -447,6 +512,198 @@ def _slots(rounds, planes, slants):
     return out
 
 
+def _meet(a, n, b, m):
+    det = n[0] * m[1] - n[1] * m[0]
+    if abs(det) < 1e-3:
+        return None
+    p, q = a[0] * n[0] + a[1] * n[1], b[0] * m[0] + b[1] * m[1]
+    return [(p * m[1] - q * n[1]) / det, (n[0] * q - m[0] * p) / det]
+
+
+def _crossed(c, r, b, m, near):
+    d = (b[0] - c[0]) * m[0] + (b[1] - c[1]) * m[1]
+    if abs(d) >= r:
+        return None
+    h = math.sqrt(r * r - d * d)
+    return min(([c[0] + d * m[0] - s * h * m[1], c[1] + d * m[1] + s * h * m[0]] for s in (1, -1)), key=lambda p: math.dist(p, near))
+
+
+class _Contour:
+    def __init__(self, part, axis):
+        self.part, self.axis, (self.i, self.j) = part, axis, patterns.plane(axis)
+        of_fans = {kind: {n for f in part["fans"] for n in f[kind]} for kind in ("slants", "arcs")}
+        self.rounds = [(n, r) for n, r in enumerate(part["rounds"]) if r["axis"] == axis and len(r["ends"]) == 2 and n not in of_fans["arcs"]]
+        self.slants = [s for n, s in enumerate(part["slants"]) if s["axis"] == axis and not s["chamfer"] and n not in of_fans["slants"]]
+        self.real = {id(s): [s["p"], s["q"]] for s in self.slants}
+        self.marks = [(p["at"], None) if p["axis"] == self.i else (None, p["at"]) for p in part["planes"] if p["axis"] != axis]
+        self.marks += [self.flat(o["c"]) for o in [h for h in part["holes"] if h["axis"] == axis] + [r for _n, r in self.rounds if r["kind"] in ("arc", "end")]]
+        self.marks += [self.flat(p) for s in self.slants for p in self.real[id(s)] if self.round_at(s, p)[1] is None]
+
+    @staticmethod
+    def even(p, others):
+        off = lambda d: abs(2 * d - round(2 * d))
+        return all(x is None or any(o[n] is not None and off(x - o[n]) < NEAR for o in others) for n, x in enumerate(p))
+
+    def flat(self, p):
+        return p[self.i], p[self.j]
+
+    def spot(self, p):
+        out = [None] * 3
+        out[self.i], out[self.j] = (round(v, 5) + 0.0 for v in p)
+        return out
+
+    def one(self, p, q):
+        return math.dist(self.flat(p), self.flat(q)) < 2 * NEAR
+
+    @staticmethod
+    def level(a, b):
+        return min(a["span"][1], b["span"][1]) - max(a["span"][0], b["span"][0]) > NEAR
+
+    def round_at(self, side, p):
+        return next(((n, r) for n, r in self.rounds if r is not side and self.level(r, side) and any(self.one(p, e) for e in r["ends"])), (None, None))
+
+    def straight_at(self, r, p):
+        for s in self.slants:
+            if self.level(s, r) and any(self.one(p, e) for e in self.real[id(s)]):
+                return self.flat(self.real[id(s)][0]), (s["n"][self.i], s["n"][self.j]), s
+        (x, y), (u, v) = self.flat(p), self.flat(r["c"])
+        for q in self.part["planes"]:
+            if q["axis"] not in (self.i, self.j) or min(q["box"][self.axis][1], r["span"][1]) - max(q["box"][self.axis][0], r["span"][0]) < NEAR:
+                continue
+            at, along, m, n = (x, y, (1.0, 0.0), self.j) if q["axis"] == self.i else (y, x, (0.0, 1.0), self.i)
+            if abs(at - q["at"]) < 2 * NEAR and q["box"][n][0] - 2 * NEAR < along < q["box"][n][1] + 2 * NEAR:
+                return (q["at"], y) if q["axis"] == self.i else (x, q["at"]), m, None
+        return None
+
+    def touches(self, r, p, side):
+        (x, y), (u, v) = self.flat(p), self.flat(r["c"])
+        return abs((x - u) * side[1][1] - (y - v) * side[1][0]) < 1e-3 * r["r"]
+
+    def beyond(self, r, p):
+        end = next((e for e in r["ends"] if not self.one(p, e)), None)
+        side = end and self.round_at(r, end)[1] is None and self.straight_at(r, end)
+        return (side, end) if side and self.touches(r, end, side) else None
+
+    def kinds(self):
+        about, rows = lambda r: any(h["axis"] == self.axis and self.one(h["c"], r["c"]) for h in self.part["holes"]), []
+        for _n, r in self.rounds:
+            sides = [self.straight_at(r, e) for e in r["ends"] if self.round_at(r, e)[1] is None] if r["kind"] == "fillet" else ()
+            if r["kind"] != "fillet" or len(sides) == 2 and all(s and not s[2] for s in sides):
+                continue
+            if about(r) and not r["inner"]:
+                r["kind"] = "arc"
+            elif len(sides) == 2 and all(sides):
+                rows.append((r, self.flat(r["c"]), _meet(*sides[0][:2], *sides[1][:2])))
+        for r, c, at in rows:
+            how = lambda p, n, r=r: 2 if self.even(p, self.marks) else int(self.even(p, self.marks + [o[n] for o in rows if o[0] is not r and o[n]]))
+            far = max(6 * r["r"], 0.4 * max(self.part["size"][self.i], self.part["size"][self.j]))
+            corner, centre = how(at, 2) if at and math.dist(at, c) < far else 0, how(c, 1)
+            if not at or centre > corner or centre == corner and r["sweep"] > 140:
+                r["kind"] = "arc"
+        for _n, r in self.rounds:
+            if r["kind"] == "arc" and r["smooth"] and r["sweep"] < 180 - 0.01 and not about(r):
+                beside = [self.round_at(r, e)[1] for e in r["ends"]]
+                if any(beside) and all(o is None or o["kind"] != "fillet" for o in beside):
+                    r["kind"] = "fillet"
+        for _n, r in self.rounds:
+            if r["kind"] != "fillet" and not r["inner"] and about(r):
+                r["about"] = True
+
+    def bows(self):
+        for b in self.part["bows"]:
+            if b["axis"] == self.axis and all(-NEAR < v < self.part["size"][n] + NEAR for n, v in zip((self.i, self.j), self.flat(b["c"]))) and (
+                    self.even(self.flat(b["c"]), self.marks) or not all(self.even(self.flat(p), self.marks) for p in b["ends"])):
+                del b["ends"]
+
+    def ends(self):
+        for s in self.slants:
+            for e, p in zip("pq", self.real[id(s)]):
+                line = self.flat(p), (s["n"][self.i], s["n"][self.j])
+                n, r = self.round_at(s, p)
+                if r is None or not self.touches(r, p, line):
+                    continue
+                if r["kind"] != "fillet":
+                    s.setdefault("touch", {})[e] = n
+                    continue
+                next_one = self.beyond(r, p)
+                at = next_one and _meet(*line, *next_one[0][:2])
+                if at:
+                    s.setdefault("cut", {})[e] = [p, next_one[1]]
+                    s[e] = self.spot(at)
+
+    def far(self, size):
+        i, j = self.i, self.j
+        for _n, r in self.rounds:
+            if r["kind"] != "arc" or r["sweep"] > 170 or r.get("about"):
+                continue
+            c, plain = self.flat(r["c"]), abs(10 * r["r"] - round(10 * r["r"])) < 10 * NEAR
+            marks, beyond = [m for m in self.marks if m != c], max(max(-r["c"][a], r["c"][a] - size[a]) for a in (i, j)) > 0.25 * max(size[i], size[j])
+            if not beyond and self.even(c, marks):
+                continue
+            corners = [self.corner(r, e) for e in r["ends"]]
+            ends = [self.flat(p["at"]) for p in corners if "touch" not in p]
+            exact = bool(ends) and all(self.even(p, marks + [q for q in ends if q is not p]) for p in ends)
+            middle = math.degrees(math.atan2(r["mid"][j] - r["c"][j], r["mid"][i] - r["c"][i]))
+            how = {"far": []} if ends and (beyond or exact and plain) else None
+            for a, turn, side in ((i, 0.0, 1), (i, 180.0, -1), (j, 90.0, 1), (j, -90.0, -1)):
+                if abs((turn - middle + 180) % 360 - 180) < 0.4 * r["sweep"]:
+                    crest = self.flat(top(dict(r, far=[a, side])))
+                    if exact and not plain and self.even((crest[0], None) if a == i else (None, crest[1]), marks + ends):
+                        how = {"far": [a, side], "arrow": True}
+                    elif plain and self.even(crest, marks + ends) or beyond and not exact:
+                        how = {"far": [a, side]}
+            if how:
+                r.update(how, corners=corners)
+
+    def corner(self, r, p):
+        side = self.straight_at(r, p)
+        if side and self.touches(r, p, side):
+            return {"at": p, "touch": True}
+        _n, o = self.round_at(r, p)
+        next_one = o and o["kind"] == "fillet" and self.beyond(o, p)
+        at = next_one and _crossed(self.flat(r["c"]), r["r"], *next_one[0][:2], self.flat(p))
+        if at:
+            return {"at": self.spot(at), "cut": [p, next_one[1]]}
+        return {"at": p}
+
+
+def _contours(part):
+    for axis in range(3):
+        c = _Contour(part, axis)
+        c.bows()
+        c.kinds()
+        c.ends()
+        c.far(part["size"])
+
+
+def _bows(rounds):
+    ends, out = [r for r in rounds if r["kind"] == "end" and r["inner"]], []
+    at = lambda p, q: all(a is None or abs(a - b) < NEAR for a, b in zip(p, q))
+
+    def goes_on(a, inner):
+        return [(r, *(e for e in r["ends"] if not any(at(e, o) for o in a["ends"]))) for r in rounds
+                if r is not a and r["axis"] == a["axis"] and r["inner"] == inner and r["kind"] in ("arc", "fillet") and len(r["ends"]) == 2
+                and r["span"] == a["span"] and any(at(e, o) for e in r["ends"] for o in a["ends"])]
+    while ends:
+        a = ends.pop(0)
+        k, (i, j) = a["axis"], patterns.plane(a["axis"])
+        for (far, *p), (near, *q) in itertools.product(goes_on(a, True), goes_on(a, False)):
+            c = far["c"]
+            b = next((b for b in ends if len(p) == len(q) == 1 and b["axis"] == k and b["span"] == a["span"] and all(any(at(e, o) for o in b["ends"]) for e in p + q)), None)
+            if b is None or not at(c, near["c"]) or abs(far["r"] - near["r"] - 2 * a["r"]) > NEAR or abs(a["r"] - b["r"]) > NEAR:
+                continue
+            turn = lambda p: math.degrees(math.atan2(p[j] - c[j], p[i] - c[i])) % 360
+            first, last = sorted((a["c"], b["c"]), key=lambda p: abs((turn(p) + far["sweep"] / 2 - turn(far["mid"]) + 180) % 360 - 180))
+            start = round(turn(first), 4) % 360
+            out.append({"axis": k, "c": c, "R": round((far["r"] + near["r"]) / 2, 5), "r": a["r"], "a": [start, start + far["sweep"]], "span": a["span"],
+                        "ends": [first, last], "faces": sorted(a["faces"] + b["faces"] + far["faces"] + near["faces"])})
+            ends.remove(b)
+            for r in (a, b, far, near):
+                rounds.remove(r)
+            break
+    return out
+
+
 def _inner(face):
     c = face.CenterOfMass
     rows = [c] + [c + (e.valueAt((e.FirstParameter + e.LastParameter) / 2) - c) * t for t in (0.5, 0.85) for e in face.OuterWire.Edges[:6]]
@@ -512,6 +769,11 @@ def places(part):
     for n, f in enumerate(fans):
         for a in patterns.plane(f["axis"]):
             add(a, f["c"][a], ("fan", n))
+    for kind, rows in (("group", part["groups"]), ("bow", part["bows"])):
+        for n, g in enumerate(rows):
+            for a in patterns.plane(g["axis"]):
+                for mark, c in [((kind, n), g["c"])] if "ends" not in g else [((kind, n, e), p) for e, p in enumerate(g["ends"])]:
+                    add(a, c[a], mark)
     for n, h in enumerate(part["holes"]):
         for a in range(3):
             if a != h["axis"]:
@@ -522,29 +784,87 @@ def places(part):
                 if a != s["axis"]:
                     add(a, c[a], ("slot", n, e))
     for n, r in enumerate(part["rounds"]):
+        for t, e in turned.borders(r.get("thread"), *r["span"]):
+            add(r["axis"], t, ("thread", n, e))
         if r["kind"] == "fillet":
             continue
+        far = r.get("far")
         for a in range(3):
             if a != r["axis"]:
-                if n not in of_fans["arcs"]:
+                if far == [] or "arrow" in r:
+                    for e, p in enumerate(r["corners"]):
+                        if "touch" not in p:
+                            add(a, p["at"][a], ("corner", n, e))
+                elif n not in of_fans["arcs"] and not (far and far[0] == a):
                     add(a, r["c"][a], ("round", n))
                 for side in (-1, 1):
                     at = r["c"][a] + side * r["r"]
-                    if min(abs(at), abs(at - part["size"][a])) < NEAR:
+                    if min(abs(at), abs(at - part["size"][a])) < NEAR or far == [a, side]:
                         add(a, round(at, 5) + 0.0, ("tip", n, side))
     for n, s in enumerate(part["slants"]):
         if not s["chamfer"] and n not in of_fans["slants"]:
             for a in range(3):
                 if a != s["axis"]:
                     for e in "pq":
-                        add(a, s[e][a], ("slant", n, e))
+                        if e not in s.get("touch", ()):
+                            add(a, s[e][a], ("slant", n, e))
+    for n, r in enumerate(part["rounds"]):
+        for a in range(3) if r["kind"] == "fillet" and n not in of_fans["arcs"] else ():
+            for side in (-1, 1) if a != r["axis"] else ():
+                at = r["c"][a] + side * r["r"]
+                if min(abs(at), abs(at - part["size"][a])) < NEAR and not any(abs(row["at"] - at) < NEAR for row in out[a]) and reaches(r, a, side):
+                    add(a, round(at, 5) + 0.0, ("tip", n, side))
     for rows in out:
         rows.sort(key=lambda r: r["at"])
     return out
 
 
+def stud_seen(part, view, lines, r):
+    along = level(view, r["axis"])
+    at = lambda t: uv(view, [t if a == r["axis"] else c for a, c in enumerate(r["c"])], part["size"])
+    ends, c = sorted(at(t)[along] for t in r["span"]), at(0.0)[1 - along]
+    return all(sum(q - p for p, q in lines.at(1 - along, c + side * r["r"], *ends)) > 0.5 * (ends[1] - ends[0]) for side in (1, -1))
+
+
+def arcs_of(t, view, size):
+    toward, k = VIEWS[view][2][0], t["axis"]
+    if toward == k:
+        return []
+    out, j = [], 3 - k - toward
+    for side in (1, -1):
+        turn = (0 if j == patterns.plane(k)[0] else 90) + (0 if side > 0 else 180)
+        if not any((turn - a + 0.01) % 360 < b - a + 0.02 for a, b in t["turns"]):
+            continue
+        c = [None if n == toward else x + side * t["ring"] if n == j else x for n, x in enumerate(t["c"])]
+
+        def at(deg, c=c, side=side):
+            p = list(c)
+            p[j] += side * math.cos(math.radians(deg))
+            p[k] += math.sin(math.radians(deg))
+            return uv(view, p, size)
+        (x, y), (p, q) = uv(view, c, size), at(sum(t["a"]) / 2)
+        middle, half = math.degrees(math.atan2(q - y, p - x)), (t["a"][1] - t["a"][0]) / 2
+        out.append({"c": [x, y], "r": t["r"], "a": [middle - half, middle + half], "inner": t["inner"]})
+    return out
+
+
 def apart(r):
-    return r["kind"] == "arc" and r["sweep"] <= 170
+    return r["kind"] == "arc" and r["sweep"] <= 170 and "far" not in r and "about" not in r
+
+
+def reaches(r, a, side):
+    b = 3 - a - r["axis"]
+    turn = lambda p: math.degrees(math.atan2(p[b] - r["c"][b], (p[a] - r["c"][a]) * side))
+    return abs(turn(r["mid"])) < r["sweep"] / 2 - 0.01
+
+
+def loose(part, mark):
+    return mark[0] == "tip" and (part["rounds"][mark[1]]["kind"] == "fillet" or part["rounds"][mark[1]].get("far") == [])
+
+
+def top(r):
+    a, side = r["far"]
+    return [v + side * r["r"] if n == a else v for n, v in enumerate(r["c"])]
 
 
 def seen(part, view, lines, axis, at, mark):
@@ -566,21 +886,42 @@ def seen(part, view, lines, axis, at, mark):
             return []
         c = uv(view, h["c"], size)
         return [[c[1 - n]] * 2] if lines.circle(*c, max(s[e][1] for s in (h["segs"][0 if side < 0 else -1],) for e in "pq")) else []
+    if kind == "thread":
+        r = part["rounds"][m]
+        c = uv(view, [None if a == axis else v for a, v in enumerate(r["c"])], size)[1 - n] if r["axis"] == axis else 0.0
+        return [[c - r["r"], c + r["r"]]] if stud_seen(part, view, lines, r) else []
     if kind == "slant":
         s = part["slants"][m]
         if s["axis"] != toward:
             return []
-        c = uv(view, s[mark[2]], size)
-        return [[c[1 - n]] * 2] if (round(c[0], 2), round(c[1], 2)) in lines.ends else []
+        c, real = (uv(view, p, size) for p in (s[mark[2]], s.get("cut", {}).get(mark[2], [s[mark[2]]])[0]))
+        return [[c[1 - n]] * 2] if lines.end(*real) else []
     if kind == "fan":
         f = part["fans"][m]
         c = uv(view, f["c"], size)
         return [[c[1 - n]] * 2] if f["axis"] == toward and fan_seen(part, f, view, lines) else []
+    if kind == "group":
+        g = part["groups"][m]
+        return [[uv(view, g["c"], size)[1 - n]] * 2] if g["axis"] == toward and group_seen(g, view, turned_lines(g, view, lines, size)) else []
+    if kind == "bow":
+        b = part["bows"][m]
+        c = b["ends"][mark[2]] if len(mark) > 2 else b["c"]
+        return [[uv(view, c, size)[1 - n]] * 2] if b["axis"] == toward and bow_seen(b, view, lines, size) else []
     row = part["slots" if kind == "slot" else "rounds"][m]
     if row["axis"] != toward:
-        return []
+        if kind != "tip":
+            return []
+        b, s = VIEWS[view][1 - n]
+        lo, hi = row["span"] if s > 0 else [size[b] - v for v in row["span"][::-1]]
+        return lines.at(n, uv(view, [at if a == axis else None for a in range(3)], size)[n], lo, hi)
     c = uv(view, row["c"][mark[2]] if kind == "slot" else row["c"], size)
-    return [[c[1 - n]] * 2] if lines.circle(*c, row["r"]) else []
+    if not lines.circle(*c, row["r"], 5 if kind == "tip" or kind != "slot" and row["kind"] == "arc" else 60):
+        return []
+    if kind == "corner":
+        return [[uv(view, row["corners"][mark[2]]["at"], size)[1 - n]] * 2]
+    if kind == "round" and row.get("far"):
+        return [[uv(view, top(row), size)[1 - n]] * 2]
+    return [[c[1 - n]] * 2]
 
 
 def _across(outline, b, x):
@@ -643,14 +984,50 @@ def fan_seen(part, f, view, lines):
     if f["slots"]:
         return lines.circle(*uv(view, part["slots"][f["slots"][0]]["c"][0], size), f["half"], 10) is not None
     ends = [part["slants"][n][e] for n in f["slants"] for e in "pq"]
-    return sum((round(u, 2), round(v, 2)) in lines.ends for u, v in (uv(view, e, size) for e in ends)) > len(ends) / 2
+    return sum(lines.end(*uv(view, e, size)) for e in ends) > len(ends) / 2
+
+
+def bow_seen(b, view, lines, size):
+    return all(lines.circle(*uv(view, b["c"], size), b["R"] + side * b["r"], 5) is not None for side in (1, -1))
+
+
+def turned_lines(g, view, lines, size):
+    if not g["turn"]:
+        return lines
+    known = lines.turned.get((g["turn"], *g["c"]))
+    if known is None:
+        known = lines.turned[(g["turn"], *g["c"])] = Lines([about(line, uv(view, g["c"], size), back(g, view)) for line in lines.lines], lines.cut)
+    return known
+
+
+def back(g, view):
+    i, j = patterns.plane(g["axis"])
+    (a, s), (_b, t), _toward = VIEWS[view]
+    return -g["turn"] * s * t * (1 if a == i else -1)
+
+
+def about(line, c, deg):
+    if not deg:
+        return line
+    co, si = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    spin = lambda x, y: (c[0] + (x - c[0]) * co - (y - c[1]) * si, c[1] + (x - c[0]) * si + (y - c[1]) * co)
+    if line[0] == "L":
+        return ["L", *spin(*line[1:3]), *spin(*line[3:5])]
+    if line[0] == "A":
+        return ["A", *spin(*line[1:3]), line[3], line[4] + deg, *line[5:]]
+    return ["P", [list(spin(*p)) for p in line[1]]]
+
+
+def group_seen(g, view, lines):
+    marks = [(a, row["at"], m) for a, rows in enumerate(places(g["part"])) for row in rows for m in row["marks"]]
+    return 2 * sum(bool(seen(g["part"], view, lines, *m)) for m in marks) > len(marks)
 
 
 def bevel_seen(part, s, view, lines):
     size, (toward, side) = part["size"], VIEWS[view][2]
     if s["axis"] == toward:
-        return tuple(round(c, 2) for c in uv(view, s["p"], size)) in lines.ends
-    if lines.cut is not None or s["n"][toward] * side < NEAR:
+        return lines.end(*uv(view, s["p"], size))
+    if lines.cut is not None or "round" in s or s["n"][toward] * side < NEAR:
         return False
     n = level(view, 3 - toward - s["axis"])
     lo, hi = sorted(uv(view, [v if k == s["axis"] else None for k in range(3)], size)[1 - n] for v in s["span"])
@@ -665,7 +1042,7 @@ def _named(part):
     most = max(rows, key=lambda legs: len({s["loop"] for s in rows[legs]}), default=None)
     for legs, own in rows.items():
         for s in own if legs != most else ():
-            out.setdefault((*legs, 0 if s["axis"] == 2 else 1 if s["n"][2] > 0 else -1), []).append(s)
+            out.setdefault((*legs, 0 if s["axis"] == 2 or s.get("round", 2) != 2 else 1 if s["n"][2] > 0 else -1), []).append(s)
     return out
 
 
@@ -677,17 +1054,30 @@ def _steps(part):
     return out
 
 
+def _lands(part):
+    out = {}
+    for n, p in enumerate(part["planes"]):
+        if p["axis"] == 2 and "outline" in p and "mouth" not in p and min(p["at"], part["size"][2] - p["at"]) < NEAR:
+            out.setdefault((2, p["at"], p["way"], p["area"]), []).append(n)
+    return {key: own for key, own in out.items() if key[3] < max(o[3] for o in out if o[:3] == key[:3])}
+
+
 def _shown(part, spots, view, lines):
     out = {("place", a, row["at"]) for a in range(3) for row in spots[a] if any(seen(part, view, lines, a, row["at"], m) for m in row["marks"])}
-    for kind, rows in (("floor", floors(part)), ("step", _steps(part))):
+    for kind, rows in (("floor", floors(part)), ("step", _steps(part)), ("land", _lands(part))):
         out |= {(kind, *key) for key, own in rows.items() if any(seen(part, view, lines, *key[:2], ("plane", n)) for n in own)}
     for n, h in enumerate(part["holes"]):
         a = next(k for k in range(3) if k != h["axis"])
         if any(m is not None and seen(part, view, lines, a, h["c"][a], ("hole", m)) for m in (n, h["twin"])):
             out.add(("hole", n))
     for n, r in enumerate(part["rounds"]):
-        if r["axis"] == VIEWS[view][2][0] and lines.circle(*uv(view, r["c"], part["size"]), r["r"], 10):
+        if r["axis"] == VIEWS[view][2][0] and lines.circle(*uv(view, r["c"], part["size"]), r["r"], 2):
             out.add(("arc", n))
+    out |= {("torus", n) for n, t in enumerate(part["tori"]) if any(lines.circle(*a["c"], a["r"], 2) for a in arcs_of(t, view, part["size"]))}
+    out |= {("bow", n) for n, b in enumerate(part["bows"]) if b["axis"] == VIEWS[view][2][0] and bow_seen(b, view, lines, part["size"])}
+    for n, g in enumerate(part["groups"]):
+        if g["axis"] == VIEWS[view][2][0]:
+            out |= {("group", n, *u) for u in _shown(g["part"], places(g["part"]), view, turned_lines(g, view, lines, part["size"]))}
     return out | {("bevel", *key) for key, own in _named(part).items() if any(bevel_seen(part, s, view, lines) for s in own)}
 
 
@@ -717,7 +1107,7 @@ def _cut(shape, view, at, size):
     return lines, loops
 
 
-def _choices(part, shape):
+def _choices(part, shape, begun=None):
     size, spots = part["size"], places(part)
     views = {}
 
@@ -727,9 +1117,16 @@ def _choices(part, shape):
         return _shown(part, spots, name, Lines(views[name]["lines"]))
     wanted = {("place", a, row["at"]) for a in range(3) for row in spots[a]} | {("hole", n) for n in range(len(part["holes"]))}
     if len({r["axis"] for r in part["rounds"]}) < 3:
-        wanted |= {("arc", n) for n in range(len(part["rounds"]))}
-    wanted |= {("bevel", *key) for key in _named(part)} | {("floor", *key) for key in floors(part)} | {("step", *key) for key in _steps(part)}
+        wanted |= {("arc", n) for n in range(len(part["rounds"]))} | {("torus", n) for n in range(len(part["tori"]))}
+    wanted |= {("bow", n) for n in range(len(part["bows"]))} | {("bevel", *key) for key in _named(part)} | {("floor", *key) for key in floors(part)} | {("step", *key) for key in _steps(part)}
+    for n, g in enumerate(part["groups"]):
+        wanted |= {("group", n, "place", a, row["at"]) for a, rows in enumerate(places(g["part"])) for row in rows} | {
+            ("group", n, "hole", m) for m in range(len(g["part"]["holes"]))}
     got = {"front": show("front")}
+    if begun:
+        bare = {k: [] for k in ("discs", "gaps", "holes", "tori", "slots", "bows", "fans", "groups", "rest", "unseen", "faces")}
+        begun(dict(part, **bare, begun=True, planes=[p for p in part["planes"] if min(p["at"], size[p["axis"]] - p["at"]) < NEAR],
+                   views={"front": {"lines": turned._rounded(views["front"]["lines"])}}, sets=[["front"]]))
     if wanted - got["front"]:
         for name in ("left", "top"):
             got[name] = show(name)
@@ -739,7 +1136,8 @@ def _choices(part, shape):
         unseen = wanted - set().union(*got.values())
         if unseen:
             sides = set().union(*(got[n] for n in got if n != "back"))
-            got.update(_sections(part, shape, unseen | {u for u in wanted - sides if u[0] == "bevel"}, views, spots))
+            apart = {("land", *key) for key in _lands(part)} - sides
+            got.update(_sections(part, shape, unseen | apart | {u for u in wanted - sides if u[0] == "bevel"}, views, spots))
     out, cheapest = [], None
     others = sorted((n for n in got if n != "front"), key=lambda n: COST[n])
     most = got["front"].union(*(got[n] for n in others)) & wanted
@@ -773,7 +1171,8 @@ def _worded(part, spots, what):
 
 
 def _sections(part, shape, unseen, views, spots):
-    size, bevels, planes, got = part["size"], _named(part), {"place": {}, "floor": floors(part), "step": _steps(part)}, {}
+    size, bevels, got = part["size"], _named(part), {}
+    planes = {"place": {}, "floor": floors(part), "step": _steps(part), "land": _lands(part)}
     progress.tell("Cutting the part...")
 
     def scored(a, unseen):
@@ -784,10 +1183,12 @@ def _sections(part, shape, unseen, views, spots):
                 reach += [(*part["planes"][n]["box"][a], u) for n in own]
             elif u[0] == "bevel":
                 reach += [(*s["span"], u) for s in bevels[u[1:]] if s["axis"] == a]
+            elif u[0] == "torus" and part["tori"][u[1]]["axis"] != a:
+                reach.append((*[part["tori"][u[1]]["c"][a]] * 2, u))
         out = {}
         for c in {round((lo + hi) / 2, 4) for lo, hi, _u in reach} | {h["c"][a] for h in part["holes"] if h["axis"] != a}:
             own = {u for lo, hi, u in reach if abs(c - (lo + hi) / 2) < 1e-4 or min(3.0, 0.15 * (hi - lo)) < min(c - lo, hi - c)}
-            if own:
+            if any(u[0] != "land" for u in own):
                 out[c] = own
         return out
 
@@ -796,7 +1197,7 @@ def _sections(part, shape, unseen, views, spots):
         for c, own in scored(a, unseen).items():
             axes = sum(h["axis"] != a and abs(h["c"][a] - c) < NEAR for h in part["holes"])
             beside = sum(h["axis"] != a and NEAR < abs(h["c"][a] - c) < max(s[e][1] for s in h["segs"] for e in "pq") for h in part["holes"])
-            rows.append((sum(3 if u[0] == "place" else 2 for u in own) + min(axes, 3) - 2 * beside - abs(c - size[a] / 2) / size[a], -c))
+            rows.append((sum({"place": 3, "land": 1}.get(u[0], 2) for u in own) + min(axes, 3) - 2 * beside - abs(c - size[a] / 2) / size[a], -c))
         return max(rows, default=None)
     names = {name: VIEWS[name][2][0] for name in ("cutx", "cuty")}
     while names:
@@ -813,18 +1214,10 @@ def _sections(part, shape, unseen, views, spots):
     return got
 
 
-def read(shape, stacks, frame, whole=True):
-    frame = [V(*v) for v in frame]
-    s = fc_export.to_view(shape, frame)
-    bb = fc_export.tight_bb(s)
-    start = [bb.XMin, bb.YMin, bb.ZMin]
-    s.translate(V(-bb.XMin, -bb.YMin, -bb.ZMin))
-    solid.moved(shape, s, frame, [-c for c in start])
-    size = [round(v, 5) for v in (bb.XLength, bb.YLength, bb.ZLength)]
-    holes = _holes(stacks, frame, start)
+def _flat(near, holes, indexes):
     planes, left = [], []
-    near = _Neighbours(s)
-    for i, f in enumerate(near.faces):
+    for i in indexes:
+        f = near.faces[i]
         su, middle = f.Surface, f.CenterOfMass
         about = _about(f, su)
         own = next((h for h in holes if about is not None and all(c is None or abs(about[k] - c) < NEAR for k, c in enumerate(h["c"]))
@@ -841,23 +1234,118 @@ def read(shape, stacks, frame, whole=True):
                            "box": [[round(lo, 4) + 0.0, round(hi, 4) + 0.0] for lo, hi in box]})
         else:
             left.append(i)
+    return _whole(near, planes), left
+
+
+def of_one(g, n=None):
+    return [i for own in g["faces"][g["rep"] if n is None else n] for i in own]
+
+
+def _one_of(g, near, holes, size):
+    k, (i, j) = g["axis"], patterns.plane(g["axis"])
+    order = [90, 0, 270, 180]
+    g["rep"] = min(range(len(g["turns"])), key=lambda n: (round(abs(patterns.askew(g["turns"][n])), 2), order.index(round(g["turns"][n] / 90) % 4 * 90)))
+    turn = patterns.askew(g["turns"][g["rep"]])
+    g["turn"], own = 0.0 if abs(turn) < patterns.EVEN else turn, set(of_one(g))
+    spin = App.Rotation(V(*[1.0 if n == k else 0.0 for n in range(3)]), -g["turn"] if (i, j, k) != (0, 2, 1) else g["turn"])
+    c = V(*[v or 0.0 for v in g["c"]])
+    if g["turn"]:
+        s = near.shape.copy()
+        s.rotate(c, spin.Axis, math.degrees(spin.Angle))
+        near = _Neighbours(s)
+    number, rows = {}, []
+    for n, h in enumerate(holes):
+        if set(h["faces"]) & own:
+            at = _spot(c + spin.multVec(V(*[v or 0.0 for v in h["c"]]) - c))
+            number[n] = len(rows)
+            rows.append(dict(h, c=[None if n == k else v for n, v in enumerate(at)], faces=[]))
+    for h in rows:
+        h["twin"] = number.get(h["twin"])
+    planes, left = _flat(near, rows, sorted(own))
+    rounds, left = _rounds(near, left)
+    slants, left = _slants(near, left)
+    left = _blends(near, left, rounds, slants)
+    _loops(near, slants)
+    slots = _slots(rounds, planes, slants)
+    tori, left = _tori(near, _collars(near, left, rounds, slants))
+    planes = [p for p in planes if p["axis"] != k]
+    gaps = []
+    for m, p in enumerate(planes):
+        both = lambda q: [round(min(p["box"][n][1], q["box"][n][1]) - max(p["box"][n][0], q["box"][n][0]), 4) for n in range(3) if n != p["axis"]]
+        beyond = [(q["at"], n) for n, q in enumerate(planes) if q["axis"] == p["axis"] and p["way"] > 0 > q["way"] and q["at"] > p["at"] + NEAR and min(both(q)) > 0.05]
+        if beyond:
+            n = min(beyond)[1]
+            gaps.append({"axis": p["axis"], "planes": [m, n], "void": True, "wide": both(planes[n])})
+    g["part"] = {"kind": "milled", "size": size, "planes": planes, "discs": [], "gaps": gaps, "holes": rows, "rounds": rounds, "tori": tori, "slots": slots, "slants": slants,
+                 "bows": [], "fans": [], "groups": [], "rest": left}
+    return g
+
+
+def _round_centres(near, planes, slants, rounds, slots, holes, fans, bows, size):
+    faces = lambda rows: {i for r in rows for i in r["faces"]}
+    walls, out, gone = faces(planes) | faces(slots) | faces(s for s in slants if not s["chamfer"]), [], set()
+    for axis in range(3):
+        level = faces(p for p in planes if p["axis"] == axis)
+        open_ones = walls - level - faces(fans)
+        for g in groups.find(near, axis, lambda own: not open_ones & set(own), faces(bows)):
+            out.append(_one_of(g, near, holes, size))
+            gone |= {i for n in range(len(g["faces"])) for i in of_one(g, n)} - level
+    keep = lambda rows: [r for r in rows if not set(r["faces"]) & gone]
+    rest = keep(holes)
+    number = {id(h): n for n, h in enumerate(rest)}
+    for h in rest:
+        h["twin"] = None if h["twin"] is None else number.get(id(holes[h["twin"]]))
+    return out, keep(planes), keep(slants), keep(rounds), keep(slots), rest
+
+
+def read(shape, stacks, frame, whole=True, studs=(), begun=None):
+    frame = [V(*v) for v in frame]
+    s = fc_export.to_view(shape, frame)
+    bb = fc_export.tight_bb(s)
+    start = [bb.XMin, bb.YMin, bb.ZMin]
+    s.translate(V(-bb.XMin, -bb.YMin, -bb.ZMin))
+    solid.moved(shape, s, frame, [-c for c in start])
+    size = [round(v, 5) for v in (bb.XLength, bb.YLength, bb.ZLength)]
+    holes = _holes(stacks, frame, start)
+    near = _Neighbours(s)
+    planes, left = _flat(near, holes, range(len(near.faces)))
     holes = [h for h in holes if h["faces"]]
-    planes = _whole(near, planes)
     _twins(holes)
     rounds, left = _rounds(near, left)
+    for th in studs:
+        way, c = V(*th["a"]), V(*th["c"])
+        k = _axis([way.dot(f) for f in frame])
+        ends = [[(c + way * t).dot(f) - s for f, s in zip(frame, start)] for t in th["span"]]
+        for r in rounds:
+            if r["axis"] == k and r["kind"] == "boss" and not r["inner"] and abs(r["r"] - th["r"]) < NEAR and all(
+                    n == k or abs(a - b) < NEAR for n, (a, b) in enumerate(zip(ends[0], r["c"]))):
+                r["thread"] = dict({n: th[n] for n in ("size", "pitch", "fine", "cls", "nominal", "inferred", "turns", "root")}, x=sorted(round(e[k], 4) for e in ends))
     slants, left = _slants(near, left)
     left = _blends(near, left, rounds, slants)
     _loops(near, slants)
     if left and not whole:
         return {"rest": left}
     slots = _slots(rounds, planes, slants)
+    bows = _bows(rounds)
+    fans = patterns.fans(planes, slants, rounds, slots, holes)
+    around, planes, slants, rounds, slots, holes = _round_centres(near, planes, slants, rounds, slots, holes, fans, bows, size)
+    if around:
+        fans = patterns.fans(planes, slants, rounds, slots, holes)
+        gone = {i for g in around for n in range(len(g["faces"])) for i in of_one(g, n)}
+        left = [i for i in left if i not in gone]
+        for g in around:
+            of_it = {n for n, own in enumerate(g["faces"][g["rep"]]) if set(own) & set(g["part"]["rest"])}
+            left += [i for own in g["faces"] for n in of_it for i in own[n]]
+    tori, left = _tori(near, _collars(near, left, rounds, slants))
     _bottoms(near, planes)
     discs = _outlines(near, planes, holes)
     vec = lambda v: [round(c, 9) + 0.0 for c in v]
     part = {"kind": "milled", "frame": [vec(v) for v in frame], "origin": [round(c, 6) for c in start], "size": size, "planes": planes,
-            "discs": discs, "gaps": _gaps(s, near.faces, planes), "holes": holes, "rounds": rounds, "slots": slots, "slants": slants,
-            "fans": patterns.fans(planes, slants, rounds, slots, holes), "rest": left}
-    part["views"], part["sets"], part["unseen"] = _choices(part, s)
+            "discs": discs, "gaps": _gaps(s, near.faces, planes), "holes": holes, "rounds": rounds, "tori": tori, "slots": slots, "bows": bows,
+            "slants": slants, "fans": fans, "groups": around, "rest": left}
+    for p in (part, *(g["part"] for g in around)):
+        _contours(p)
+    part["views"], part["sets"], part["unseen"] = _choices(part, s, begun)
     part["views"]["iso"] = {"lines": turned._seen(s, tuple(V(*v) for v in ISO))}
     for v in part["views"].values():
         v["lines"] = turned._rounded(v["lines"])

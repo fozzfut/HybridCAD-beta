@@ -3,7 +3,7 @@
 import math
 
 from . import milled, patterns, turned
-from .plan import LETTERS, _hole_chamfers, _often, _times, chamfer_words, degrees, exact, figure, hole_words, number, rounded, rounding
+from .plan import LETTERS, _hole_chamfers, _often, _times, chamfer_words, degrees, exact, figure, hole_words, number, rounded, rounding, thread_words
 
 NEAR = milled.NEAR
 EVEN = turned.EVEN
@@ -35,6 +35,8 @@ class _Plan:
         self.lines = {v: milled.Lines(part["views"][v]["lines"], part["views"][v].get("at")) for v in names}
         self.items, self.tt, self.faults, self.notes = [], [], [], []
         self.chain, self.derived, self.depths = 0, set(), []
+        self.times, self.common = 1, ()
+        self.cells = [_Cell(self, n) for n in range(len(part["groups"]))]
 
     def seen(self, view, axis, at, mark):
         return milled.seen(self.part, view, self.lines[view], axis, at, mark)
@@ -50,8 +52,6 @@ class _Plan:
         for n, h in enumerate(holes):
             a = next(k for k in range(3) if k != h["axis"])
             views[n] = next((v for v in self.names if self.seen(v, a, h["c"][a], ("hole", n))), None)
-        unseen = next((legs for view, *legs, _side in self.chamfers if view is None), None)
-        self.common = tuple(unseen) if unseen else _often([(k, 1) for h in holes for _s, k in _hole_chamfers(h)], 4)
         rows, self.twins = {}, set()
         for n, h in enumerate(holes):
             m = h.get("twin")
@@ -71,7 +71,12 @@ class _Plan:
             h = holes[g["holes"][0]]
             g["edge"], g["r"] = self.entry(h), min(s["p"][1] for s in h["segs"] if s["kind"] == "cyl")
             th = h.get("thread")
-            g["thread"] = float(th["size"][1:].split("x")[0].replace(",", ".")) / 2 if th and not th.get("inferred") else None
+            g["thread"] = th["nominal"] / 2 if th and not th.get("inferred") else None
+
+    def usual(self):
+        unseen = next((legs for o in (self, *self.cells) for view, *legs, _side in o.chamfers if view is None), None)
+        holes = [(h, o.times) for o in (self, *self.cells) for h in o.part["holes"]]
+        return tuple(unseen) if unseen else _often([(k, n) for h, n in holes for _s, k in _hole_chamfers(h)], 4)
 
     def turned(self, view, f, deg):
         i, j = patterns.plane(f["axis"])
@@ -109,8 +114,71 @@ class _Plan:
             abs(f["half"] - g["half"]) < NEAR and abs(f["step"] - g["step"]) < EVEN and spans(t) == spans(o) and \
             _alike([r[0] for r in t["rays"]], [r[0] for r in o["rays"]])
 
+    def bows(self):
+        self.bowed = []
+        for n, b in enumerate(self.part["bows"]):
+            a = patterns.plane(b["axis"])[0]
+            view = next((v for v in self.names if self.seen(v, a, b["c"][a], ("bow", n))), None)
+            if view is None:
+                self.faults.append("дуговой паз шириной %s не виден ни на одном виде" % number(2 * b["r"]))
+                continue
+            c, sweep, (lo, hi) = self.spot(view, b["c"]), b["a"][1] - b["a"][0], (self.turned(view, b, t) for t in b["a"])
+            start = lo if _apart(lo + sweep, hi) < EVEN else hi
+            own = next((o for o in self.bowed if o["view"] == view and _same(o["c"], c) and abs(o["R"] - b["R"]) < NEAR and abs(o["r"] - b["r"]) < NEAR), None)
+            if own is None:
+                own = {"view": view, "c": c, "R": b["R"], "r": b["r"], "spans": [], "faces": [], "far": "ends" in b}
+                self.bowed.append(own)
+            own["spans"].append([start, start + sweep])
+            own["faces"] += b["faces"]
+        for o in self.bowed:
+            o["spans"].sort()
+
+    def slots_along_arcs(self):
+        lines = {}
+        for o in self.bowed:
+            key = next((k for k in lines if k[0] == o["view"] and _same(k[1], o["c"]) and abs(k[2] - o["R"]) < NEAR), (o["view"], tuple(o["c"]), o["R"]))
+            lines.setdefault(key, []).append(o)
+        for (view, c, R), own in lines.items():
+            spans, rays = sorted((s for o in own for s in o["spans"]), key=lambda s: s[0]), []
+            gaps = [(q[0] - p[1]) % 360 for p, q in zip(spans, spans[1:] + spans[:1])]
+            whole, far = len(spans) > 1 and (max(gaps) < 90 or max(gaps) - min(gaps) < EVEN), own[0]["far"]
+            for o in own:
+                rays += self.slots_of_one(o)
+            ends, name = [a for s in spans for a in s], min(n for o in own for n in o["faces"])
+            self.items.append({"id": "circle:bow:%d" % name, "kind": "circle", "view": view, "c": c, "r": R, "angles": ends if whole else spans[0],
+                               "part": not whole, "also": [] if whole else [{"c": c, "angles": s} for s in spans[1:]], "size": R * (1 + whole), "faces": [],
+                               "bows": ends, "rays": rays, "far": far, "words": ("Ø" + number(2 * R)) if whole else "R" + number(R)})
+
+    def slots_of_one(self, o):
+        view, c, r, spans, n, name = o["view"], o["c"], o["r"], o["spans"], len(o["spans"]), "bow:%d" % min(o["faces"])
+        angle = {"kind": "angle", "view": view, "c": c, "r": o["R"] + r, "r0": o["R"] - r, "steps": 1, "faces": []}
+        self.items.append({"id": name, "kind": "bow", "view": view, "words": number(2 * r), "size": 2 * r, "c": c, "R": o["R"], "r": r, "spans": spans,
+                           "times": n, "under": "%d %s" % (n, _times(n, "паз", "паза", "пазов")) if n > 1 else None, "faces": o["faces"],
+                           "far": o["far"]})
+        if o["far"]:
+            return [(a, r) for s in spans for a in s]
+        equal = max(b - a for a, b in spans) - min(b - a for a, b in spans) < EVEN
+        for m, (a, b) in enumerate(spans[:1] if equal else spans):
+            self.items.append(dict(angle, id="sweep:%s:%d" % (name, m), spots=[tuple(s) for s in spans] if equal else [(a, b)], words=degrees(b - a)))
+        ways = [lambda s: (s[0] + s[1]) / 2 % 360, lambda s: s[0] % 360, lambda s: s[1] % 360]
+        aside = lambda t: abs(patterns.askew(t))
+        steps = [(q[0] - p[0]) % 360 for p, q in zip(spans, spans[1:] + spans[:1])] if n > 1 else []
+        even = n > 1 and max(steps) - min(steps) < EVEN
+        if equal and (even or n > 2 and max(steps[:-1]) - min(steps[:-1]) < EVEN):
+            way = min(ways, key=lambda w: min(patterns.rough(w(s)) for s in spans))
+            own = [way(s) for s in spans]
+            if not all(self.known(view, c, a) for a in own):
+                self.stepped(name, view, [(c, own)], steps[0], even, angle["r"], angle["r0"], any(aside(a) < EVEN for a in own))
+        else:
+            own = [min((w(s) for w in ways), key=lambda a: (not self.known(view, c, a), patterns.rough(a))) for s in spans]
+            for a in own:
+                if aside(a) > EVEN and not self.known(view, c, a):
+                    self.items.append(dict(angle, id="angle:%s:%s" % (name, figure(a)), spots=[tuple(sorted((a - patterns.askew(a), a)))], words=degrees(aside(a))))
+        return [(a, r) for a in dict.fromkeys(round(a % 360, 4) for a in [t for s in spans for t in s] + own)]
+
     def known(self, view, c, deg):
-        return any(t["view"] == view and _same(t["c"], c) and any(_apart(r[0], deg) < EVEN for r in t["rays"]) for t in self.turns)
+        return any(t["view"] == view and _same(t["c"], c) and any(_apart(r[0], deg) < EVEN for r in t["rays"]) for t in self.turns) or any(
+            _same(row["c"], c) and any(_apart(a, deg) < EVEN for a in row["angles"]) for o in self.cells for row in o.stands if row["view"] == view)
 
     def said_once(self):
         for t in self.turns:
@@ -209,7 +277,7 @@ class _Plan:
             for own in parts:
                 faces = [f for i in own for n in (g["holes"][i], holes[g["holes"][i]].get("twin")) if n is not None
                          and (n == g["holes"][i] or g["both"]) for f in holes[n]["faces"]]
-                times = len(own)
+                times = len(own) * self.times
                 self.items.append({"id": "holes:%d" % g["holes"][own[0]], "kind": "holes", "view": g["view"], "times": times, "r": g["r"],
                                    "edge": g["edge"], "thread": g["thread"], "at": [g["at"][i] for i in own], "faces": faces,
                                    "holes": [g["holes"][i] for i in own], "both": g["both"], "hole": g["words"],
@@ -222,7 +290,7 @@ class _Plan:
             g["circle"], view = set(), g["view"]
             axis = milled.VIEWS[view][2][0]
             centres = [p for o in self.groups if o["view"] == view and o is not g and o["edge"] > g["edge"] for p in o["at"]]
-            centres += [self.spot(view, f["c"]) for f in part["fans"] if f["axis"] == axis]
+            centres += [self.spot(view, f["c"]) for f in part["fans"] + part["groups"] + part["bows"] if f["axis"] == axis and "ends" not in f]
             centres += [self.spot(view, c) for o in part["slots"] if o["axis"] == axis for c in o["c"]]
             centres += [self.spot(view, r["c"]) for r in part["rounds"] if r["axis"] == axis and r["kind"] != "fillet"]
             found = []
@@ -257,7 +325,7 @@ class _Plan:
         angles = [turn(p) for _m, p in own]
         sets = patterns.runs(angles)
         if len(sets) != 1 or len(sets[0][0]) < len(angles):
-            if len(own) == len(g["at"]) or all(self.known(g["view"], c, a) for a in angles):
+            if len(own) == len(g["at"]) or patterns.clusters(angles) or all(self.known(g["view"], c, a) for a in angles):
                 sets = [(angles, None, False)]
             else:
                 sets = [row for row in sets if self.simple(row[1]) or self.simple(row[1] * (len(row[0]) - 1))]
@@ -269,26 +337,57 @@ class _Plan:
             steps = [b - a for n in (0, 1) for row in (sorted({round(p[n], 4) for p in at}),) for a, b in zip(row, row[1:])]
             if max(map(_rough, steps)) <= _rough(size) and self.gridded(at):
                 continue
+            round_it = whole or (patterns.clusters(turns) or (None, None, False))[2] or max(b - a for a, b in zip(turns, turns[1:] + [turns[0] + 360])) <= 90
             out.append({"c": c, "size": size, "holes": [m for m, _p in holes], "angles": turns, "step": step, "whole": whole, "twin": step is not None,
-                        "partial": not whole and max(b - a for a, b in zip(turns, turns[1:] + [turns[0] + 360])) > 90})
+                        "partial": not round_it})
         return out
 
     def circle(self, g, rings):
         ring, view = rings[0], g["view"]
         c, size, first, turns = ring["c"], ring["size"], min(ring["holes"]), ring["angles"]
-        self.items.append({"id": "circle:%d" % first, "kind": "circle", "view": view, "c": c, "r": size / 2, "angles": turns, "part": ring["partial"],
-                           "also": [{"c": o["c"], "angles": o["angles"]} for o in rings[1:]], "size": size / 2 if ring["partial"] else size, "faces": [],
-                           "words": ("R" + number(size / 2)) if ring["partial"] else "Ø" + number(size)})
+        slots = next((i for i in self.items if i["kind"] == "circle" and "bows" in i and not i["part"] and i["view"] == view and _same(i["c"], c)
+                      and abs(2 * i["r"] - size) < NEAR), None) if len(rings) == 1 else None
+        if slots:
+            slots["angles"] = slots["angles"] + turns
+        else:
+            self.items.append({"id": "circle:%d" % first, "kind": "circle", "view": view, "c": c, "r": size / 2, "angles": turns, "part": ring["partial"],
+                               "also": [{"c": o["c"], "angles": o["angles"]} for o in rings[1:]], "size": size / 2 if ring["partial"] else size, "faces": [],
+                               "words": ("R" + number(size / 2)) if ring["partial"] else "Ø" + number(size)})
         if all(self.known(view, o["c"], a) for o in rings for a in o["angles"]):
             return
         if ring["step"]:
             self.stepped("holes:%d" % first, view, [(o["c"], o["angles"]) for o in rings], ring["step"], ring["whole"], size / 2, size / 2,
                          any(abs(patterns.askew(a)) < EVEN for a in turns))
             return
+        sets = patterns.clusters(turns)
+        if sets:
+            self.clustered(g, ring, *sets)
+            return
         for a in turns:
             if abs(patterns.askew(a)) > EVEN:
                 self.items.append({"id": "angle:%d:%s" % (first, figure(a % 360)), "kind": "angle", "view": view, "c": c, "r": size / 2, "steps": 1,
                                    "spots": [tuple(sorted((a - patterns.askew(a), a)))], "words": degrees(abs(patterns.askew(a))), "faces": []})
+
+    def clustered(self, g, ring, sets, step, whole):
+        view, c, r, name, n = g["view"], ring["c"], ring["size"] / 2, "holes:%d" % min(ring["holes"]), len(sets)
+        sets = sorted(sets, key=lambda own: round(abs(patterns.askew((own[0] + own[-1]) / 2)), 2))
+        angle = {"kind": "angle", "view": view, "c": c, "r": r, "faces": [], "under": "%d %s" % (n, _times(n, "место", "места", "мест"))}
+        gaps = [b - a for a, b in zip(sets[0], sets[0][1:])]
+        if len(gaps) > 1 and max(gaps) - min(gaps) < EVEN:
+            self.items.append(dict(angle, id="sets:" + name, spots=[(own[0], own[-1]) for own in sets], steps=len(gaps),
+                                   words="%d×%s=%s" % (len(gaps), degrees(gaps[0]), degrees(sum(gaps)))))
+        else:
+            for k, gap in enumerate(gaps):
+                self.items.append(dict(angle, id="sets:%s:%d" % (name, k), spots=[tuple(own[k:k + 2]) for own in sets], steps=1, words=degrees(gap)))
+        aside = lambda t: abs(patterns.askew(t))
+        ways = [lambda own: sum(own) / 2] if len(gaps) == 1 else []
+        ways += [lambda own, k=k: own[k] for k in range(len(sets[0]))]
+        way = min(ways, key=lambda w: min(patterns.rough(w(own)) for own in sets))
+        turns = sorted((way(own) for own in sets)) if whole else [way(own) for own in sorted(sets)]
+        if way is ways[0] and len(gaps) == 1:
+            circle = next(i for i in self.items if i["kind"] == "circle" and i["view"] == view and _same(i["c"], c) and abs(i["r"] - r) < NEAR)
+            circle.update(middles=turns, rays=[*circle.get("rays", ()), *((a, g["edge"]) for a in turns)])
+        self.stepped(name, view, [(c, turns)], step, whole, r, r, any(aside(a) < EVEN for a in turns))
 
     @staticmethod
     def simple(deg):
@@ -322,7 +421,7 @@ class _Plan:
         near = lambda at: next((k for k, row in enumerate(rows) if abs(row["at"] - at) < NEAR), None)
         out = []
         for n, r in enumerate(self.part["rounds"]):
-            if r["axis"] != a and r["kind"] != "fillet":
+            if r["axis"] != a and r["kind"] != "fillet" and r.get("far") != []:
                 tops = []
                 for side in (-1, 1):
                     at = r["c"][a] + side * r["r"]
@@ -360,7 +459,7 @@ class _Plan:
         d = q["at"] - p["at"]
         far = 0.1 * d / length
         if i == 0 and j == len(rows) - 1:
-            flat = all(any(m[0] == "plane" for m, _s in shown[n]) for n in (i, j))
+            flat = all(any(m[0] in ("plane", "slant") for m, _s in shown[n]) for n in (i, j))
             return -1.0 if flat else 0.9, [m for m, _s in shown[i]], [m for m, _s in shown[j]]
         best = (1.6 + far, [m for m, _s in shown[i]], [m for m, _s in shown[j]])
         for mark, _s in shown[i]:
@@ -372,6 +471,8 @@ class _Plan:
                     w += far
                 elif kinds == ("slot", "slot"):
                     w = self.beside(a, mark, other) + far
+                elif kinds == ("bow", "bow") and mark[1] == other[1]:
+                    w = 0.2 + far
                 elif kinds == ("plane", "plane"):
                     gap = next((g for g in part["gaps"] if g["planes"] == [mark[1], other[1]]), None)
                     inner = i not in ends and j not in ends
@@ -389,8 +490,14 @@ class _Plan:
                             w = min(w, 0.15 + far)
                     if not (self.corner(view, mark[1]) and self.corner(view, other[1])):
                         w += 0.15
+                elif "thread" in kinds:
+                    w = (0.1 if self.start(mark, rows) == j or self.start(other, rows) == i else 2.5) + far
                 elif "tip" in kinds:
                     w = 0.7 + far if base in (i, j) else 1.2 + far
+                    for m, at in ((mark, q["at"]), (other, p["at"])):
+                        end = self.floor(m[1]) if m[0] == "plane" else None
+                        if end is not None and abs(end - at) < NEAR:
+                            w = min(w, 0.15 + far)
                 elif i in ends or j in ends:
                     w = (0.5 if base in (i, j) else 0.65) + far
                     if "slot" in kinds or "round" in kinds:
@@ -398,6 +505,15 @@ class _Plan:
                 if w < best[0]:
                     best = (w, *own)
         return best
+
+    def start(self, mark, rows):
+        if mark[0] != "thread":
+            return None
+        r, way = self.part["rounds"][mark[1]], -1 if mark[2] else 1
+        other = ("thread", mark[1], 1 - mark[2])
+        own = [(abs(row["at"] - r["thread"]["x"][1 - mark[2]]), k) for k, row in enumerate(rows) if other in row["marks"] or any(
+            m[0] == "plane" for m in row["marks"]) and (row["at"] - r["span"][1 - mark[2]]) * way > -NEAR]
+        return min(own, default=(0, None))[1]
 
     def step(self, a, view, m, n):
         group = next((g for g in self.groups if m in g["holes"] and n in g["holes"]), None)
@@ -458,8 +574,9 @@ class _Plan:
             if not any(own[n] for own in shown.values()) and not any(g["row"] == n for g in deep):
                 self.faults.append("размер до %s по оси %s не с чего поставить: этого места не видно ни на одном виде" % (number(row["at"]), "XYZ"[a]))
         last, arcs = len(rows) - 1, self.arcs_along(a, rows)
+        loose = {k for k, row in enumerate(rows) if all(milled.loose(self.part, m) for m in row["marks"])}
         ends = []
-        for e in (0, last):
+        for e in (min(set(range(len(rows))) - loose, default=0), max(set(range(len(rows))) - loose, default=last)):
             flat = any(m[0] in ("plane", "slant") for m in rows[e]["marks"])
             ends.append(e if flat else next((c for _n, c, tops in arcs if e in tops and c is not None), e))
         rough = [sum(_rough(abs(row["at"] - rows[e]["at"])) for row in rows[1:-1]) for e in ends]
@@ -470,7 +587,7 @@ class _Plan:
             more = 0.0 if view == "front" else 0.02 if view.startswith("cut") else 0.04
             for i in range(len(rows)):
                 for j in range(i + 1, len(rows)):
-                    if own[i] and own[j] and rows[j]["at"] - rows[i]["at"] > NEAR:
+                    if own[i] and own[j] and rows[j]["at"] - rows[i]["at"] > NEAR and not loose & {i, j}:
                         w, m, n = self.weigh(a, view, i, j, rows, own, ends, base)
                         w += 0.12 * ((i in tops) != (j in tops))
                         pairs.append((w + more + _rough(rows[j]["at"] - rows[i]["at"]), abs(i - base), i, j, view, m, n))
@@ -498,6 +615,8 @@ class _Plan:
         if pairs and pairs[0][2:4] == (0, last) and pairs[0][0] < 0:
             taken.append((*pairs[0][2:5], *pairs[0][5:]))
             tree[0] = last
+        for k in loose:
+            tree[root(k)] = root(ends[0])
         for n, centre, tops in arcs:
             spots = [k for k in (centre, *tops) if k is not None]
             if len({root(k) for k in spots}) < len(spots):
@@ -554,12 +673,14 @@ class _Plan:
                 continue
             taken, shown = self.along(a, rows)
             self.said(a, rows, taken, shown)
-            last = len(rows) - 1
-            view = next((v for v, own in shown.items() if last > 0 and own[0] and own[last]), None)
-            if view and not any(t[:2] == (0, last) for t in taken) and rows[0]["at"] < NEAR and self.size[a] - rows[last]["at"] < NEAR:
+            both = [next((k for k, row in enumerate(rows) if abs(row["at"] - end) < NEAR), None) for end in (0.0, self.size[a])]
+            view = next((v for v, own in shown.items() if None not in both and own[both[0]] and own[both[1]]), None)
+            beyond = rows[-1]["at"] - rows[0]["at"] - self.size[a] if any(t[:2] == (0, len(rows) - 1) for t in taken) else math.inf
+            if view and both[0] != both[1] and not any(list(t[:2]) == both for t in taken) and beyond > max(1.0, 0.03 * self.size[a]):
                 self.chain += 1
-                run = [(0, last, view, *([m for m, _s in shown[view][e]] for e in (0, last)))]
-                item = self.one(a, view, rows, shown[view], run, True)
+                run = [(*both, view, *([m for m, _s in shown[view][e]] for e in both))]
+                with rounding():
+                    item = self.one(a, view, rows, shown[view], run, True)
                 self.items.append(dict(item, words=item["words"] + "*", ref=True, faces=[]))
 
     def said(self, a, rows, taken, shown):
@@ -628,6 +749,10 @@ class _Plan:
                 pad = self.entry(self.part["holes"][mark[1]])
             elif mark[0] == "slot":
                 pad = self.part["slots"][mark[1]]["r"]
+            elif mark[0] == "bow" and len(mark) > 2:
+                pad = self.part["bows"][mark[1]]["r"]
+            elif mark[0] == "middle":
+                pad = 1e-6
             at += [[lo, hi, pad] for lo, hi in spans]
         c = milled.uv(view, [row["at"] if k == a else None for k in range(3)], self.size)[milled.level(view, a)]
         return {"c": c, "at": at}
@@ -658,13 +783,6 @@ class _Plan:
                        like=[(rows[p]["at"], rows[q]["at"]) for p, q in same["gaps"]])
         return out
 
-    @staticmethod
-    def together(rows):
-        unseen = [what for view, *what in rows if view is None]
-        for view, *what in [key for key in rows if key[0] is not None and list(key[1:]) in unseen]:
-            rows[(None, *what)] += rows.pop((view, *what))
-        return rows
-
     def arc(self, view, r):
         c, m = self.spot(view, r["c"]), self.spot(view, r["mid"])
         mid = math.degrees(math.atan2(m[1] - c[1], m[0] - c[0]))
@@ -672,44 +790,89 @@ class _Plan:
 
     def arcs(self):
         rows, of_fans = {}, {n for f in self.part["fans"] for n in f["arcs"]}
+        add = lambda view, r, boss, more: rows.setdefault((view, round(r["r"], 4), boss), []).append(dict(r, **more))
+        self.derived |= {n for n, r in enumerate(self.part["rounds"]) if "arrow" in r}
         for n, r in enumerate(self.part["rounds"]):
-            if n not in of_fans:
-                rows.setdefault((self.where(r["axis"], r["c"], r["r"]), round(r["r"], 4), r["kind"] == "boss"), []).append(dict(r, n=n))
-        if not any(view is None for view, *_what in rows):
-            most = max(rows, key=lambda key: len(rows[key]), default=None)
-            if most and len(rows[most]) >= MANY and all(r["kind"] == "fillet" for r in rows[most]):
-                rows[(None, *most[1:])] = rows.pop(most)
-        for (view, size, boss), own in self.together(rows).items():
-            faces = [i for r in own for i in r["faces"]]
-            if view is None:
-                words = "Неуказанные радиусы %s мм." % number(size)
-                if words not in self.tt and any(t.startswith("Неуказанные радиусы") for t in self.tt):
-                    self.faults.append("скругление R%s не видно ни на одном виде" % number(size))
-                    continue
-                self.tt.append(words)
-                self.items.append({"id": "tt:r%s" % number(size), "kind": "said", "view": None, "words": words, "faces": faces, "r": size})
+            if n not in of_fans and not self.told(r["faces"]):
+                th = r.get("thread")
+                add(self.where(r["axis"], r["c"], r["r"]), r, thread_words(th) if th else r["kind"] == "boss", {"n": n})
+        for r in self.part.get("tori", ()):
+            if not self.told(r["faces"]):
+                add(next((v for v in self.names if self.beside_it(v, r)), None), r, False, {"kind": "fillet", "round": True})
+        for o in self.cells:
+            for r in o.part["rounds"]:
+                if not r.get("thread"):
+                    add(o.where(r["axis"], r["c"], r["r"]), r, r["kind"] == "boss", {"cell": o})
+            for r in o.part.get("tori", ()):
+                add(None, r, False, {"cell": o, "kind": "fillet"})
+        for words, (size, boss), own in self.unshown(rows):
+            faces = [i for r in own for i in (r["cell"].every(r["faces"]) if "cell" in r else r["faces"])]
+            if words not in self.tt and any(t.startswith("Неуказанные радиусы") for t in self.tt) or words is None:
+                self.faults.append("бобышка Ø%s не видна ни на одном виде" % number(2 * size) if boss else "скругление R%s не видно ни на одном виде" % number(size))
                 continue
-            n = len(own)
-            one = ("Ø" + number(2 * size)) if boss else "R" + number(size)
+            self.tt.append(words)
+            self.items.append({"id": "tt:r%s" % number(size), "kind": "said", "view": None, "words": words, "faces": faces, "r": size})
+        for (view, size, boss), own in rows.items():
+            own = [r for r in own if "cell" not in r]
+            if not own:
+                continue
+            arcs = [dict(self.arc(view, r), centre=milled.apart(r)) for r in own if "round" not in r]
+            places = [p for k, p in enumerate(arcs) if p not in arcs[:k]]
+            n = (len(places) + sum("round" in r for r in own)) * self.times
+            places += [dict(p, centre=False) for r in own if "round" in r for p in self.beside_it(view, r)]
+            said = figure if all(r.get("n") in self.derived for r in own) else number
+            one = boss if isinstance(boss, str) else ("Ø" + said(2 * size)) if boss else "R" + said(size)
             kinds = ("бобышка", "бобышки", "бобышек") if boss else ("радиус", "радиуса", "радиусов")
-            words = one if n == 1 else "%d %s %s" % (n, _times(n, *kinds), one)
-            places = [dict(self.arc(view, r), centre=milled.apart(r)) for r in own]
-            self.items.append({"id": "radius:%d" % min(faces), "kind": "radius", "view": view, "words": words, "places": places,
-                               "times": n, "r": size, "boss": boss, "faces": faces, "rounds": [r["n"] for r in own]})
+            words, faces = one if n == 1 else "%d %s %s" % (n, _times(n, *kinds), one), [i for r in own for i in r["faces"]]
+            self.items.append({"id": "radius:%d" % min(faces), "kind": "radius", "view": view, "words": words, "places": places, "times": n, "r": size,
+                               "boss": bool(boss), "thread": isinstance(boss, str), "faces": faces, "rounds": [r["n"] for r in own if "n" in r]})
+
+    def beside_it(self, view, r):
+        return [a for a in milled.arcs_of(r, view, self.size) if self.lines[view].circle(*a["c"], a["r"], 2)]
+
+    def unshown(self, rows):
+        many = lambda own: sum(r["cell"].times if "cell" in r else 1 for r in own)
+        lost, said, out = {key[1:]: own for key, own in rows.items() if key[0] is None}, {}, []
+        if not lost:
+            most = max(rows, key=lambda key: many(rows[key]), default=None)
+            if most and many(rows[most]) >= MANY and all(r["kind"] == "fillet" for r in rows[most]):
+                lost[most[1:]] = rows[most]
+        plain = [key for key in lost if not key[1]]
+        sides = [max((key for key in plain if all(r["inner"] == inner for r in lost[key])), key=lambda key: many(lost[key]), default=None)
+                 for inner in (False, True)]
+        if all(sides):
+            words = "Неуказанные радиусы: наружные %s мм, внутренние %s мм." % tuple(number(key[0]) for key in sides)
+            said = {key: (words, (inner,)) for inner, key in zip((False, True), sides)}
+        elif plain:
+            key = max(plain, key=lambda key: many(lost[key]))
+            said = {key: ("Неуказанные радиусы %s мм." % number(key[0]), (False, True))}
+        for key in lost:
+            words, ways = said.get(key, (None, ()))
+            own = rows.pop((None, *key), [])
+            for place in [k for k in rows if k[1:] == key]:
+                own += [r for r in rows[place] if r["inner"] in ways]
+                rows[place] = [r for r in rows[place] if r["inner"] not in ways]
+            out.append((words, key, own))
+        return out
+
+    def told(self, faces):
+        return any(set(faces) <= set(i["faces"]) for i in self.items if i["kind"] == "said")
 
     def where(self, axis, c, r=None):
         for v in self.names:
-            if milled.VIEWS[v][2][0] == axis and self.lines[v].circle(*self.spot(v, c), r, 10):
+            if milled.VIEWS[v][2][0] == axis and self.lines[v].circle(*self.spot(v, c), r, 2):
                 return v
         return None
 
     def bevels(self):
         rows, times = {}, lambda own: len({s["loop"] for s in own})
         side = lambda s: s["axis"] != 2 and (1 if s["n"][2] > 0 else -1)
-        for s in self.part["slants"]:
-            if s["chamfer"]:
-                view = next((v for v in self.names if milled.VIEWS[v][2][0] == s["axis"]
-                             and tuple(round(c, 2) for c in self.spot(v, s["p"])) in self.lines[v].ends), None)
+        own = [(s, next((v for v in self.names if milled.VIEWS[v][2][0] == s["axis"] and self.edge(v, s)), None)) for s in self.part["slants"] if s["chamfer"]]
+        round_it = {}
+        for s, view in sorted(((s, v) for s, v in own if v and "round" in s), key=lambda o: self.names.index(o[1])):
+            round_it.setdefault(s["loop"], view)
+        for s, view in own:
+            if "round" not in s or view == round_it.get(s["loop"]):
                 rows.setdefault(tuple(s["chamfer"]), {}).setdefault(view, []).append(s)
         lost = [legs for legs, views in rows.items() if None in views]
         common = max(lost, key=lambda legs: times(sum(rows[legs].values(), [])), default=None)
@@ -727,6 +890,9 @@ class _Plan:
             for view, sides in [(v, self.two_sides(own) if v != "front" else [own]) for v, own in views.items()] + [(None, alone)]:
                 out.update({(view, *legs, n): own for n, own in enumerate(sides)})
         return out
+
+    def edge(self, view, s):
+        return self.lines[view].end(*self.spot(view, s["p"]))
 
     @staticmethod
     def two_sides(own):
@@ -749,7 +915,7 @@ class _Plan:
     def slants(self):
         for (view, *legs, _side), own in self.chamfers.items():
             faces = [i for s in own for i in s["faces"]]
-            words, n = chamfer_words(legs), len({s["loop"] for s in own})
+            words, n = chamfer_words(legs), len({s["loop"] for s in own}) * self.times
             if view is None:
                 line = "Неуказанные фаски %s." % words
                 if line not in self.tt and any(t.startswith("Неуказанные фаски") for t in self.tt):
@@ -768,7 +934,7 @@ class _Plan:
             if n > 1:
                 words = "%d %s %s" % (n, _times(n, "фаска", "фаски", "фасок"), words)
             places = [{"p": self.spot(view, s["p"]), "q": self.spot(view, s["q"])} for s in own if milled.VIEWS[view][2][0] == s["axis"]
-                      and tuple(round(c, 2) for c in self.spot(view, s["p"])) in self.lines[view].ends]
+                      and self.edge(view, s)]
             self.items.append({"id": "chamfer:%d" % min(faces), "kind": "chamfer", "view": view, "words": words, "legs": legs, "places": places,
                                "times": n, "faces": faces})
         if self.common and not any(t.startswith("Неуказанные фаски") for t in self.tt):
@@ -783,8 +949,9 @@ class _Plan:
             if view is None:
                 self.faults.append("паз шириной %s не видно ни на одном виде" % number(2 * r))
                 continue
-            self.items.append({"id": "width:%d" % min(faces), "kind": "width", "view": view, "words": number(2 * r), "size": 2 * r, "times": len(own),
-                               "under": "%d %s" % (len(own), _times(len(own), "паз", "паза", "пазов")) if len(own) > 1 else None,
+            n = len(own) * self.times
+            self.items.append({"id": "width:%d" % min(faces), "kind": "width", "view": view, "words": number(2 * r), "size": 2 * r, "times": n,
+                               "under": "%d %s" % (n, _times(n, "паз", "паза", "пазов")) if n > 1 else None,
                                "places": [{"c": sorted(self.spot(view, c) for c in s["c"]), "r": r} for s in own], "faces": faces})
 
     def sections(self):
@@ -796,9 +963,15 @@ class _Plan:
             self.items.append({"id": "title:" + name, "kind": "title", "view": name, "words": "%s–%s" % (letter, letter), "faces": []})
 
     def run(self):
-        self.chamfers = self.bevels()
+        for o in (self, *self.cells):
+            o.chamfers = o.bevels()
+        self.common = self.usual()
         self.holes()
         self.fans()
+        self.bows()
+        for o in self.cells:
+            o.stand()
+        self.slots_along_arcs()
         self.circles()
         self.said_once()
         self.sizes()
@@ -808,8 +981,12 @@ class _Plan:
         self.arcs()
         self.slants()
         self.sections()
+        for o in self.cells:
+            self.items += o.run()
+            self.notes += o.notes
+            self.faults += o.faults
         for i in self.items:
-            if i["kind"] == "radius" and i["rounds"] and set(i["rounds"]) <= self.derived:
+            if i["kind"] == "radius" and "group" not in i and i["rounds"] and set(i["rounds"]) <= self.derived:
                 i.update(words=i["words"] + "*", ref=True)
         if any(i.get("ref") for i in self.items):
             self.tt.append("* Размеры для справок.")
@@ -818,9 +995,133 @@ class _Plan:
             ids[i["id"]] = ids.get(i["id"], 0) + 1
             if ids[i["id"]] > 1:
                 i["id"] += "#%d" % ids[i["id"]]
+        covered = {f for i in self.items for f in (self.cells[i["group"]].every(i["faces"]) if "group" in i else i["faces"])}
         return {"items": [i for i in self.items if i["kind"] != "said"], "tt": [{"text": t, "group": "dims"} for t in dict.fromkeys(self.tt)],
-                "covered": sorted({f for i in self.items for f in i["faces"]}), "notes": list(dict.fromkeys(self.notes)), "faults": self.faults,
-                "names": list(self.names)}
+                "covered": sorted(covered), "notes": list(dict.fromkeys(self.notes)), "faults": self.faults,
+                "names": list(self.names), "cells": [row for o in self.cells for row in o.stands]}
+
+
+class _Cell(_Plan):
+    def __init__(self, whole, n):
+        g = self.group = whole.part["groups"][n]
+        self.n, self.whole, self.part, self.size, self.cells = n, whole, g["part"], g["part"]["size"], []
+        self.names = [v for v in whole.names if milled.VIEWS[v][2][0] == g["axis"]]
+        self.lines = {v: milled.turned_lines(g, v, whole.lines[v], self.size) for v in self.names}
+        self.items, self.tt, self.faults, self.notes = [], whole.tt, [], []
+        self.chain, self.derived, self.depths, self.turns, self.rows_of_gaps = 0, set(), [], [], []
+        self.times, self.common, self.stands = len(g["faces"]), (), []
+        way = round(g["turns"][g["rep"]] / 90) % 4
+        self.out, self.side = patterns.plane(g["axis"])[way % 2], 1 if way < 2 else -1
+
+    def every(self, faces):
+        own = [n for n, same in enumerate(self.group["faces"][self.group["rep"]]) if set(same) & set(faces)]
+        return [i for row in self.group["faces"] for n in own for i in row[n]]
+
+    def told(self, faces):
+        return self.whole.told(faces)
+
+    def stand(self):
+        g, a = self.group, self.out
+        self.at = self.middle(a, milled.places(self.part)[a])
+        for v in self.names:
+            if not milled.group_seen(g, v, self.lines[v]):
+                continue
+            spots = [self.spot(v, [x if k == a else y if k == b else None for k in range(3)]) for a, b in (patterns.plane(g["axis"]),)
+                     for x, y in self.corners(a, b)]
+            box = [min(p[0] for p in spots), min(p[1] for p in spots), max(p[0] for p in spots), max(p[1] for p in spots)]
+            c = self.spot(v, g["c"])
+            n = milled.level(v, self.out)
+            self.stands.append({"group": self.n, "view": v, "c": c, "turn": milled.back(g, v), "box": box, "times": self.times,
+                                "middle": self.spot(v, [self.at if k == self.out else x for k, x in enumerate(g["c"])]),
+                                "angles": sorted(self.turned(v, g, a) for a in g["turns"]), "span": sorted(abs(e - c[n]) for e in (box[n], box[n + 2]))})
+
+    def corners(self, a, b):
+        out = [(p["box"][a][m], p["box"][b][n]) for p in self.part["planes"] for m in (0, 1) for n in (0, 1)]
+        out += [(s[e][a], s[e][b]) for s in self.part["slants"] for e in "pq" if None not in (s[e][a], s[e][b])]
+        rows = [(h["c"], self.entry(h)) for h in self.part["holes"]] + [(c, s["r"]) for s in self.part["slots"] for c in s["c"]]
+        rows += [(r["c"], r["r"]) for r in self.part["rounds"] if r["kind"] != "fillet"]
+        return out + [(c[a] + m * r, c[b] + n * r) for c, r in rows for m in (-1, 1) for n in (-1, 1)]
+
+    def mirrored(self, a, p, q):
+        planes, holes = self.part["planes"], self.part["holes"]
+        b = next(k for k in patterns.plane(self.group["axis"]) if k != a)
+        walls = lambda row, way: sorted(tuple(planes[m[1]]["box"][b]) for m in row["marks"] if m[0] == "plane" and planes[m[1]]["way"] == way)
+        drilled = lambda row: sorted((round(holes[m[1]]["c"][b], 2), round(self.entry(holes[m[1]]), 2)) for m in row["marks"] if m[0] == "hole")
+        ends = lambda row: sorted((m[0], round((self.part["slots"][m[1]] if m[0] == "slot" else self.part["rounds"][m[1]])["r"], 2)) for m in row["marks"] if m[0] in ("slot", "round"))
+        return walls(p, 1) == walls(q, -1) and walls(p, -1) == walls(q, 1) and drilled(p) == drilled(q) and ends(p) == ends(q)
+
+    def middle(self, a, rows):
+        c, best = self.group["c"][a], []
+        for n, p in enumerate(rows):
+            for q in rows[n + 1:]:
+                if self.mirrored(a, p, q):
+                    best.append((p["at"] + q["at"]) / 2)
+        count = lambda m: sum(abs(m - o) < NEAR for o in best)
+        if best:
+            return max(best, key=lambda m: (count(m), -_rough(2 * abs(m - c)), -abs(m - c)))
+        kinds = {"hole": 0, "slot": 0, "round": 1}
+        return min(rows, key=lambda r: (min(kinds.get(m[0], 2) for m in r["marks"]), _rough(2 * abs(r["at"] - c)), abs(r["at"] - c)))["at"]
+
+    def sizes(self):
+        spots, placed = milled.places(self.part), {n for g in self.groups for n in g["circle"]}
+        for a in patterns.plane(self.group["axis"]):
+            rows = [{"at": r["at"], "marks": own} for r in spots[a] for own in (
+                [m for m in r["marks"] if not (m[0] == "hole" and (m[1] in self.twins or m[1] in placed))],) if own]
+            if a == self.out:
+                self.circle_of_all(abs(self.at - self.group["c"][a]))
+            self.centred(a, rows, self.at if a == self.out else self.group["c"][a])
+
+    def circle_of_all(self, r):
+        g = self.group
+        for row in self.stands[:1]:
+            self.items.append({"id": "circle", "kind": "circle", "view": row["view"], "c": row["c"], "r": r, "angles": row["angles"], "part": not g["even"], "also": [],
+                               "words": ("Ø" + number(2 * r)) if g["even"] else "R" + number(r), "size": 2 * r if g["even"] else r, "faces": [], "all": True})
+            before = len(self.items)
+            self.stepped("group", row["view"], [(row["c"], row["angles"])], g["step"], g["even"], row["span"][1], row["span"][0],
+                         any(abs(patterns.askew(a)) < EVEN for a in row["angles"]))
+            for i in self.items[before:]:
+                i["all"] = True
+
+    def centred(self, a, rows, at):
+        b = next(k for k in patterns.plane(self.group["axis"]) if k != a)
+        reach = [min(p[1] for p in self.corners(a, b)), max(p[1] for p in self.corners(a, b))]
+        if not any(abs(r["at"] - at) < NEAR for r in rows):
+            rows = sorted(rows + [{"at": at, "marks": []}], key=lambda r: r["at"])
+        middle = next(n for n, r in enumerate(rows) if abs(r["at"] - at) < NEAR)
+        rows[middle] = dict(rows[middle], marks=rows[middle]["marks"] + [("middle", a)])
+        shown = {}
+        for v in self.names:
+            ends = sorted(self.spot(v, [e if k == b else None for k in range(3)])[1 - milled.level(v, a)] for e in reach)
+            shown[v] = [[(m, s) for m in row["marks"] for s in ([ends] if m[0] == "middle" else self.seen(v, a, row["at"], m),) if s] for row in rows]
+        for n, row in enumerate(rows):
+            d = row["at"] - at
+            if n == middle:
+                continue
+            m = next((m for m, o in enumerate(rows) if m != middle and abs(o["at"] - at + d) < NEAR), None)
+            if m is not None and m < n:
+                continue
+            i, j = sorted((n, middle if m is None else m))
+            view = next((v for v in self.names if shown[v][i] and shown[v][j]), None)
+            if view is None:
+                self.faults.append("размер %s не с чего поставить: этого места не видно ни на одном виде" % number(rows[j]["at"] - rows[i]["at"]))
+                continue
+            own = [[k for k, _s in shown[view][e]] for e in (i, j)]
+            both = [{k[0] for k in e} for e in own]
+            alike = both[0] & both[1] - {"middle"} if m is not None else set()
+            own = [[k for k in e if k[0] in alike] or e for e in own]
+            self.chain += 1
+            self.items.append(dict(self.one(a, view, rows, shown[view], [(i, j, view, *own)], False), mid=any(k[0] == "middle" for e in own for k in e)))
+
+    def run(self):
+        self.common = self.whole.common
+        self.holes()
+        self.circles()
+        self.sizes()
+        self.records()
+        self.slots()
+        self.arcs()
+        self.slants()
+        return [dict(i, group=self.n, id="group:%d:%s" % (self.n, i["id"])) for i in self.items]
 
 
 def plan(part, names):

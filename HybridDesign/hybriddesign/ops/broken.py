@@ -95,7 +95,7 @@ def describe(obj):
     if lost:
         return "%s is broken: %s" % (label, lost)
     why = error_of(obj)
-    return "%s is broken: %s" % (label, why) if why else "%s does not compute" % label
+    return "%s is broken: %s" % (label, why.rstrip(". ")) if why else "%s does not compute" % label
 
 
 def hint(obj):

@@ -4,6 +4,8 @@ import importlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from .. import fits
+
 
 STANDARDS = (("eskd", "ESKD"), ("iso", "ISO"))
 DEFAULT = STANDARDS[0][0]
@@ -35,6 +37,14 @@ def active(key):
         _now.reset(token)
 
 
+class Typed(str):
+    pass
+
+
 def say(text):
+    if isinstance(text, Typed):
+        return text
+    if fits.OPEN in text:
+        return fits.printed(text, current())
     std = _now.get()
     return text if std is None or std.key == DEFAULT else std.say(text)

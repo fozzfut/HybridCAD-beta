@@ -29,7 +29,7 @@ def _across(a):
 
 
 class _Line:
-    straight = circle = None
+    straight = circle = spots = None
 
     def __init__(self, of, ts, points, value):
         self.of, self.ts, self.points, self.value = of, np.asarray(ts, dtype=float), points, value
@@ -38,7 +38,7 @@ class _Line:
 class _Edge(_Line):
     def __init__(self, n, e):
         cu, a, b = e.Curve, e.FirstParameter, e.LastParameter
-        self.e, self.faces, self.ways, self.rooms = e, [], [], {}
+        self.e, self.faces, self.ways, self.rooms, self.traces = e, [], [], {}, {}
         if isinstance(cu, (Part.Line, Part.LineSegment)):
             ts = (a, b)
             self.straight = True
@@ -59,16 +59,29 @@ class _Edge(_Line):
     def room(self, face, way):
         if face.n not in self.rooms:
             at = float(self.ts[0] + self.ts[-1]) / 2
-            p = self.value(at)
-            into = face.normal(p).cross(_unit(self.e.tangentAt(at))) * way
-            self.rooms[face.n] = next((far for far in (TILT * face.r, TILT * face.r / 3, TILT * face.r / 10)
-                                       if far > BESIDE and face.has(face.near(p + into * far))), BESIDE)
+            p, spot = self.value(at), self.spot(face, at)
+            into = face.normal(p, spot).cross(_unit(self.e.tangentAt(at))) * way
+            has = lambda far: (lambda q, _n, found: face.has(q, found))(*face.beside(p + into * far, spot))
+            self.rooms[face.n] = next((far for far in (TILT * face.r, TILT * face.r / 3, TILT * face.r / 10) if far > BESIDE and has(far)), BESIDE)
         return self.rooms[face.n]
+
+    def spot(self, face, t):
+        if face.kind != "other":
+            return None
+        if face.n not in self.traces:
+            found = face.f.curveOnSurface(self.e)
+            trace, at = found and found[0], float(self.ts[0] + self.ts[-1]) / 2
+            if trace and any(face.su.value(trace.value(k).x, trace.value(k).y).distanceToPoint(self.value(k)) > 1e-3
+                             for k in (float(self.ts[0]), at, float(self.ts[-1]))):
+                trace = None
+            self.traces[face.n] = trace
+        trace = self.traces[face.n]
+        return trace and (trace.value(t).x, trace.value(t).y)
 
 
 class _Face:
     def __init__(self, n, f):
-        self.n, self.f, self.su, self.edges = n, f, f.Surface, []
+        self.n, self.f, self.su, self.edges, self.looks = n, f, f.Surface, [], {}
         su = self.su
         u0, u1, v0, v1 = f.ParameterRange
         middle = ((u0 + u1) / 2, (v0 + v1) / 2)
@@ -92,11 +105,27 @@ class _Face:
             return
         self.sign = 1.0 if self.normal(su.value(*middle)).dot(f.normalAt(*middle)) > 0 else -1.0
 
-    def normal(self, p):
+    def spot(self, p, at=None):
+        if at is not None:
+            (u, v), (u0, u1, v0, v1) = at, self.su.bounds()
+            for _step in range(8):
+                du, dv = self.f.derivative1At(u, v)
+                d = p - self.su.value(u, v)
+                a, b, c, x, y = du.dot(du), du.dot(dv), dv.dot(dv), d.dot(du), d.dot(dv)
+                even = a * c - b * b
+                if even <= 1e-10 * a * c:
+                    break
+                was = u, v
+                u, v = min(max(u + (x * c - y * b) / even, u0), u1), min(max(v + (y * a - x * b) / even, v0), v1)
+                if (du * (u - was[0]) + dv * (v - was[1])).Length < 1e-7:
+                    return u, v
+        return self.su.parameter(p)
+
+    def normal(self, p, at=None):
         if self.kind == "plane":
             return self.way
         if self.kind == "other":
-            return _unit(V(self.f.normalAt(*self.su.parameter(p))))
+            return _unit(V(self.f.normalAt(*(at or self.su.parameter(p)))))
         q = p - self.c
         if self.kind == "sphere":
             return _unit(q) * self.sign
@@ -108,13 +137,16 @@ class _Face:
             return (e * math.cos(self.half) - self.a * math.sin(self.half)) * self.sign
         return _unit(q - e * self.ring) * self.sign
 
-    def look(self, points, t):
+    def look(self, line, t):
         if self.kind == "plane":
-            return np.full(len(points), self.way.dot(t))
+            return np.full(len(line.points), self.way.dot(t))
         if self.kind == "other":
-            return np.array([self.normal(V(*p)).dot(t) for p in points])
+            if line.of not in self.looks:
+                spots = [line.spot(self, float(k)) for k in line.ts]
+                self.looks[line.of] = np.array([tuple(_unit(V(self.f.normalAt(*at))) if at else self.normal(V(*p))) for p, at in zip(line.points, spots)])
+            return self.looks[line.of] @ np.array(tuple(t))
         t = np.array(tuple(t))
-        q = points - np.array(tuple(self.c))
+        q = line.points - np.array(tuple(self.c))
         if self.kind != "sphere":
             a = np.array(tuple(self.a))
             up = q @ a
@@ -126,6 +158,13 @@ class _Face:
                 return (e @ t * math.cos(self.half) - a @ t * math.sin(self.half)) * self.sign
             q = q - e * self.ring
         return (q @ t) / np.maximum(np.linalg.norm(q, axis=1), 1e-12) * self.sign
+
+    def beside(self, p, at=None):
+        if self.kind != "other":
+            q = self.near(p)
+            return q, self.normal(q), None
+        found = self.spot(p, at)
+        return self.su.value(*found), _unit(V(self.f.normalAt(*found))), found
 
     def near(self, p):
         if self.kind == "plane":
@@ -143,8 +182,8 @@ class _Face:
             return p - n * q.dot(n)
         return self.c + _unit(q - self.a * up) * self.ring + n * self.r
 
-    def has(self, p):
-        return self.f.isPartOfDomain(*self.su.parameter(p))
+    def has(self, p, at=None):
+        return self.f.isPartOfDomain(*(at or self.su.parameter(p)))
 
     def _paths(self, t):
         if self.kind == "cylinder":
@@ -207,14 +246,16 @@ class _Face:
     def _ends(self, t, meets):
         at, more = [], []
         for line in self.edges:
-            g = self.look(line.points, t)
+            g = self.look(line, t)
             flat = np.abs(g) < 1e-7
             if flat.all():
                 if self.kind == "torus" and line.circle:
                     c, _axis, r = line.circle
-                    for e in (_unit(self.a.cross(t)) * r, _unit(self.a.cross(t)) * -r):
+                    for e in (_unit(self.a.cross(t)) * r, _unit(self.a.cross(t)) * -r, self.a * r, self.a * -r):
                         if np.linalg.norm(line.points - np.array(tuple(c + e)), axis=1).min() < r * 0.2:
                             more.append(c + e)
+                            s, (a, b) = line.e.Curve.parameter(c + e), (line.ts[0], line.ts[-1])
+                            meets += [(line, float(k)) for k in (s - 2 * math.pi, s, s + 2 * math.pi) if a < k < b]
                 continue
             at += [(line, float(line.ts[k])) for k in np.nonzero(flat)[0]]
             for k in np.nonzero(g[:-1] * g[1:] < 0)[0]:
@@ -223,7 +264,7 @@ class _Face:
                 lo, hi, up = line.ts[k], line.ts[k + 1], g[k] > 0
                 for _step in range(30):
                     mid = (lo + hi) / 2
-                    if (self.normal(line.value(mid)).dot(t) > 0) == up:
+                    if (self.normal(line.value(mid), line.spot(self, mid)).dot(t) > 0) == up:
                         lo = mid
                     else:
                         hi = mid
@@ -323,16 +364,18 @@ class _Face:
             chains.append(chain)
         out, ends = [], self._ends(t, meets)
         for chain in chains:
-            run = []
+            run, spots = [], []
             for n in chain + [None]:
                 if n is not None and f.isPartOfDomain(*nodes[n]):
                     run.append(f.valueAt(*nodes[n]))
+                    spots.append(nodes[n])
                     continue
                 if run:
                     reach = 3 * max([run[k].distanceToPoint(run[k + 1]) for k in range(len(run) - 1)] or [self.r / 10])
                     for at in (0, len(run)):
                         near = min(ends, key=lambda p: p.distanceToPoint(run[0 if at == 0 else -1]), default=None)
                         if near is not None and 1e-6 < near.distanceToPoint(run[0 if at == 0 else -1]) < reach:
+                            spots.insert(at, self.spot(near, spots[0 if at == 0 else -1]))
                             run.insert(at, near)
                 if len(run) > 1:
                     points = solids.rows(run)
@@ -342,9 +385,9 @@ class _Face:
                         k = min(max(int(s), 0), len(points) - 2)
                         return V(*(points[k] + (points[k + 1] - points[k]) * (s - k)))
                     line = _Line("F%d" % (self.n + 1), ts, points, value)
-                    line.face = self
+                    line.face, line.spots = self, np.array(spots)
                     out.append(line)
-                run = []
+                run, spots = [], []
         return out
 
 
@@ -357,10 +400,11 @@ class Solid:
         for n, e in enumerate(edges):
             at.setdefault(_key(e), []).append((n, e))
         self.edges = [None] * len(edges)
-        for face, f in zip(self.faces, faces):
-            for e in f.Edges:
-                n = next((n for n, o in at.get(_key(e), ()) if o.isSame(e)), None)
-                if n is None or e.Degenerated or e.isSeam(f):
+        owns = [[(e, next((n for n, o in at.get(_key(e), ()) if o.isSame(e)), None)) for e in f.Edges] for f in faces]
+        times = np.bincount([n for own in owns for _e, n in own if n is not None], minlength=len(edges))
+        for face, f, own in zip(self.faces, faces, owns):
+            for e, n in own:
+                if n is None or e.Degenerated or times[n] < 2 and e.isSeam(f):
                     continue
                 if self.edges[n] is None:
                     self.edges[n] = _Edge(n, edges[n])
@@ -438,26 +482,28 @@ class Solid:
         p = line.value(at)
         if not isinstance(line, _Edge):
             face = line.face
+            spot = None if line.spots is None else [float(np.interp(at, line.ts, line.spots[:, k])) for k in (0, 1)]
             for h in (TILT * face.r, TILT * face.r / 10):
                 for way in (h, -h):
-                    q = face.near(p + t * way)
-                    look = face.normal(q).dot(t)
-                    if look > FACING and face.has(q):
+                    q, n, found = face.beside(p + t * way, spot)
+                    look = n.dot(t)
+                    if look > FACING and face.has(q, found):
                         asks.append((q, look, face.n, ((face.n, _lift(face, look)),)))
                         return "outline", [len(asks) - 1]
             return "outline", []
         along = _unit(line.e.tangentAt(at))
         sides = []
         for face, way in zip(line.faces, line.ways):
-            n = face.normal(p)
+            spot = line.spot(face, at)
+            n = face.normal(p, spot)
             into = n.cross(along) * way
             q, look = p + into * BESIDE, n.dot(t)
             if face.kind != "plane":
-                q = face.near(q)
-                look = face.normal(q).dot(t)
+                q, m, _found = face.beside(q, spot)
+                look = m.dot(t)
                 if abs(look) < TILT:
-                    q = face.near(p + into * line.room(face, way))
-                    look = face.normal(q).dot(t)
+                    q, m, _found = face.beside(p + into * line.room(face, way), spot)
+                    look = m.dot(t)
             sides.append((face, n, q, look))
         lifts = tuple((face.n, _lift(face, look)) for face, _n, _q, look in sides)
         front = [(face, q, look) for face, _n, q, look in sides if look > FACING]

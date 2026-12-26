@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TKXCAF: the shape of a colour is looked up in a map
+
+- A reader asks for the colour of each face by its shape, and
+  XCAFDoc_ShapeTool went through all parts of the document, twice, for
+  each question.
+- Solids, shells and faces are now looked up in a map; the answer is the
+  same label as before.
+---
+ .../TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.cxx      | 94 +++++++++++++++++--
+ .../TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.hxx      |  9 ++
+ 2 files changed, 94 insertions(+), 9 deletions(-)
+
+diff --git a/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.cxx b/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.cxx
+index 65d8b94c1f2b623297be2c206d60041b50c91e4f..0cf3731b472399e12778a8c40817994ccd524598 100644
+--- a/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.cxx
++++ b/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2000-08-03
+ // Created by: data exchange team
+ // Copyright (c) 2000-2014 OPEN CASCADE SAS
+@@ -32,9 +33,12 @@
+ #include <TDF_Label.hxx>
+ #include <NCollection_Map.hxx>
+ #include <TDF_RelocationTable.hxx>
++#include <TDF_TagSource.hxx>
+ #include <TDF_Tool.hxx>
+ #include <TDocStd_Document.hxx>
+ #include <TNaming_Builder.hxx>
++#include <TNaming_NamedShape.hxx>
++#include <TNaming_SameShapeIterator.hxx>
+ #include <TNaming_Tool.hxx>
+ #include <TopLoc_Location.hxx>
+ #include <NCollection_IndexedMap.hxx>
+@@ -288,22 +292,22 @@ bool XCAFDoc_ShapeTool::FindShape(const TopoDS_Shape& S,
+     return true;
+   }
+ 
+-  // Try to find shape manually
+-  TDF_ChildIDIterator it(Label(), TNaming_NamedShape::GetID());
+-  for (; it.More(); it.Next())
++  // The label found first belongs to a sub-shape. Look at the other labels that hold this very shape,
++  // and not at every shape of the document: a reader asks for the colour of each face, and each face
++  // it has asked for once has a label of its own.
++  L = TDF_Label();
++  for (TNaming_SameShapeIterator it(S0, Label()); it.More(); it.Next())
+   {
+-    TDF_Label                       aLabel = it.Value()->Label();
++    const TDF_Label                 aLabel = it.Label();
+     occ::handle<TNaming_NamedShape> NS;
+-    if (aLabel.FindAttribute(TNaming_NamedShape::GetID(), NS)
++    if (aLabel.Father() == Label() && (L.IsNull() || aLabel.Tag() < L.Tag())
++        && aLabel.FindAttribute(TNaming_NamedShape::GetID(), NS)
+         && S0.IsSame(TNaming_Tool::GetShape(NS)))
+     {
+       L = aLabel;
+-      return true;
+     }
+   }
+-
+-  L = TDF_Label();
+-  return false;
++  return !L.IsNull();
+ }
+ 
+ //=================================================================================================
+@@ -430,6 +434,10 @@ void XCAFDoc_ShapeTool::SetShape(const TDF_Label& L, const TopoDS_Shape& S)
+   //    L.AddAttribute(A);
+   //  }
+   A->SetShape(S);
++  if (L.Father() == Label() && L.Tag() <= myMainShapesTag)
++  {
++    mapMainShape(L); // the label is known already, with another shape
++  }
+ 
+   if (!myShapeLabels.IsBound(S))
+   {
+@@ -528,6 +536,10 @@ TDF_Label XCAFDoc_ShapeTool::addShape(const TopoDS_Shape& S, const bool makeAsse
+   //    ShapeLabel.AddAttribute(A);
+   //  }
+   A->SetShape(S);
++  if (ShapeLabel.Tag() <= myMainShapesTag)
++  {
++    mapMainShape(ShapeLabel); // the tag was in use before an undo
++  }
+ 
+   if (theAutoNaming)
+   {
+@@ -1206,8 +1218,67 @@ TDF_Label XCAFDoc_ShapeTool::FindMainShapeUsingMap(const TopoDS_Shape& sub) cons
+ 
+ //=================================================================================================
+ 
++void XCAFDoc_ShapeTool::mapMainShape(const TDF_Label& theLabel) const
++{
++  if (!IsSimpleShape(theLabel))
++  {
++    return;
++  }
++  IsSubShape(theLabel, TopoDS_Shape()); // makes the map of the sub-shapes of this label when there is none
++  occ::handle<XCAFDoc_ShapeMapTool> aSubShapes;
++  if (!theLabel.FindAttribute(XCAFDoc_ShapeMapTool::GetID(), aSubShapes))
++  {
++    return;
++  }
++  for (NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>::Iterator anIter(
++         aSubShapes->GetMap());
++       anIter.More();
++       anIter.Next())
++  {
++    const TopoDS_Shape& aShape = anIter.Value();
++    if (aShape.ShapeType() > TopAbs_FACE)
++    {
++      continue;
++    }
++    TDF_Label* aKnown = myMainShapes.ChangeSeek(aShape);
++    if (aKnown == nullptr)
++    {
++      myMainShapes.Bind(aShape, theLabel);
++    }
++    else if (theLabel.Tag() < aKnown->Tag())
++    {
++      *aKnown = theLabel;
++    }
++  }
++}
++
++//=================================================================================================
++
+ TDF_Label XCAFDoc_ShapeTool::FindMainShape(const TopoDS_Shape& sub) const
+ {
++  // Going through all shapes of the document for every face makes the reading of colours grow with the
++  // square of the number of parts, so solids, shells and faces are looked up in a map.
++  const bool isMapped = !sub.IsNull() && sub.ShapeType() <= TopAbs_FACE;
++  if (isMapped)
++  {
++    occ::handle<TDF_TagSource> aTagSource;
++    const int                  aLastTag =
++      Label().FindAttribute(TDF_TagSource::GetID(), aTagSource) ? aTagSource->Get() : 0;
++    while (myMainShapesTag < aLastTag)
++    {
++      const TDF_Label aLabel = Label().FindChild(++myMainShapesTag, false);
++      if (!aLabel.IsNull())
++      {
++        mapMainShape(aLabel);
++      }
++    }
++    TDF_Label aFound;
++    if (myMainShapes.Find(sub, aFound) && IsSimpleShape(aFound) && IsSubShape(aFound, sub))
++    {
++      return aFound;
++    }
++  }
++
+   TDF_ChildIterator it(Label());
+   for (; it.More(); it.Next())
+   {
+@@ -1215,6 +1286,11 @@ TDF_Label XCAFDoc_ShapeTool::FindMainShape(const TopoDS_Shape& sub) const
+ 
+     if (IsSimpleShape(L) && IsSubShape(L, sub))
+     {
++      if (isMapped)
++      {
++        myMainShapes.UnBind(sub);
++        myMainShapes.Bind(sub, L);
++      }
+       return L;
+     }
+   }
+diff --git a/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.hxx b/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.hxx
+index 84c43dd842848430c9212670b5790792cdc3c129..41243fecdd40465bdd8500c4c21271ace45da218 100644
+--- a/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.hxx
++++ b/src/DataExchange/TKXCAF/XCAFDoc/XCAFDoc_ShapeTool.hxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2000-06-15
+ // Created by: Edward AGAPOV
+ // Copyright (c) 2000-2014 OPEN CASCADE SAS
+@@ -517,6 +518,14 @@ private:
+   NCollection_DataMap<TopoDS_Shape, TDF_Label, TopTools_ShapeMapHasher> mySubShapes;
+   NCollection_DataMap<TopoDS_Shape, TDF_Label, TopTools_ShapeMapHasher> mySimpleShapes;
+   bool                                                                  hasSimpleShapes;
++
++  //! Takes the solids, shells and faces of the simple shape on theLabel into myMainShapes.
++  void mapMainShape(const TDF_Label& theLabel) const;
++
++  //! For FindMainShape(): the first simple shape each solid, shell and face belongs to. The labels are
++  //! taken in as they appear, up to the tag myMainShapesTag. What the map says is checked on the label.
++  mutable NCollection_DataMap<TopoDS_Shape, TDF_Label, TopTools_ShapeMapHasher> myMainShapes;
++  mutable int                                                                   myMainShapesTag = 0;
+ };
+ 
+ #endif // _XCAFDoc_ShapeTool_HeaderFile

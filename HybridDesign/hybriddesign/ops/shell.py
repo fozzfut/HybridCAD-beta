@@ -383,6 +383,22 @@ def _too_thick_text(side, value, label, first, limit, finished, tries):
                                                          thinnest, len(whys), _reasons(whys)))
 
 
+def _lasting(shape):
+    try:
+        again = Part.Shape()
+        again.importBrepFromString(shape.exportBrepToString())
+        if again.isValid():
+            return shape
+        sound = shape.copy()
+        sound.fix(1e-7, 1e-7, 1e-3)
+        if _good(sound) and len(sound.Faces) == len(shape.Faces) and len(sound.Solids) == len(shape.Solids) \
+                and abs(sound.Volume - shape.Volume) <= _volume_tol(shape):
+            return sound
+    except Exception as exc:
+        App.Console.PrintLog("[HD] shell: its tolerances were not looked at (%s)\n" % _what(exc))
+    return shape
+
+
 def build(base, faces=(), inside=1.0, outside=0.0, corners="Sharp", label="the body"):
     inside = float(inside)
     outside = float(outside)
@@ -436,6 +452,7 @@ def build(base, faces=(), inside=1.0, outside=0.0, corners="Sharp", label="the b
         result = outer.cut(inner)
     if not _good(result):
         raise ShellRefused("the shell of %s is not a valid solid" % label)
+    result = _lasting(result)
     if len(result.Solids) > 1:
         return Part.makeCompound(result.Solids)
     return result.Solids[0] if result.ShapeType != "Solid" else result

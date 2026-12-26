@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-HybridCAD stands on these three projects. Here is everything I changed in them for HybridCAD beta 1. The official source plus these patches is exactly the source of the changed libraries in the beta.
+HybridCAD stands on these three projects. Here is everything I changed in them for HybridCAD beta 2. The official source plus these patches is exactly the source of the changed libraries in the beta.
 
 - **This part is open.** Every patch is under the licence of the project it changes: FreeCAD, GNU LGPL 2.1 or later; OndselSolver, GNU LGPL 2.1; Open CASCADE Technology, GNU LGPL 2.1 with the Open CASCADE exception. The texts are in the folder [LICENSES](LICENSES).
 - **I work with AI agents, and they wrote much of this code.** FreeCAD does not accept AI-made code in pull requests, see [its policy](https://github.com/FreeCAD/FreeCAD/blob/main/AI_POLICY.md), so please do not send these patches there as they are.
@@ -25,6 +25,7 @@ Made for commit `019f5c50a945743b89cabf422ac5f5f1e297d890` of [FreeCAD](https://
 | [08-sketcher](freecad-26.3/08-sketcher.patch) | a sketch of another file is edited in place with snapping; the solver gives the same answer on every run |
 | [09-assembly](freecad-26.3/09-assembly.patch) | conflicting joints are named; parts do not jump to the mirrored position; gears, belts and linked motion |
 | [10-other-modules](freecad-26.3/10-other-modules.patch) | glTF export at the export quality, meshing in parallel threads, small fixes of Measure, Show and Spreadsheet |
+| [11-techdraw](freecad-26.3/11-techdraw.patch) | the table of fits gives the right n6 for every size |
 
 ## Open CASCADE Technology 8.0.1
 
@@ -46,6 +47,7 @@ Made for the tag `V8_0_1` of [OCCT](https://github.com/Open-Cascade-SAS/OCCT).
 | [11-TKGeomCert](occt-8.0.1/11-TKGeomCert.patch) | two new libraries: proven bounds of curves and surfaces, proven distance between an edge and its faces |
 | [12-TKMath](occt-8.0.1/12-TKMath.patch) | products of positions in deep assemblies are remembered |
 | [13-draw-test](occt-8.0.1/13-draw-test.patch) | tests of the new library for OCCT's own test program |
+| [14-TKXCAF](occt-8.0.1/14-TKXCAF.patch) | a STEP file of 1000 parts gives its colours in 5.5 s instead of 13.6 |
 
 ## OndselSolver, the solver of assemblies
 

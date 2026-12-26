@@ -312,7 +312,8 @@ def suppress(obj, on, way=None):
         return
 
     def change(obj):
-        obj.Suppressed = on
+        from hybriddesign.ops import suppress as ops_suppress
+        ops_suppress.set_suppressed(obj, on)
     _in_a_step(obj, body, "HD Suppress" if on else "HD Unsuppress", change, "%s was not suppressed" % obj.Label, way=way)
 
 

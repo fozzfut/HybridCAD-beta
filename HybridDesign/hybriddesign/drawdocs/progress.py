@@ -6,7 +6,9 @@ import time
 from contextvars import ContextVar
 
 _listener = ContextVar("who waits for the sheet", default=None)
-_until = ContextVar("when the best there is has to do", default=math.inf)
+_until = ContextVar("when the best there is has to do, how long it was looked for then", default=(math.inf, 0.0))
+_meanwhile = ContextVar("[(when, what is done then to those who wait)]", default=())
+SOON = 1.0
 
 
 @contextlib.contextmanager
@@ -30,12 +32,26 @@ def tell(words, answer=None):
 
 @contextlib.contextmanager
 def search(seconds):
-    token = _until.set(min(_until.get(), time.monotonic() + seconds))
+    now = time.monotonic()
+    token = _until.set(min(_until.get(), (now + seconds, seconds)))
     try:
         yield
     finally:
         _until.reset(token)
 
 
-def late():
-    return time.monotonic() > _until.get()
+@contextlib.contextmanager
+def meanwhile(show):
+    token = _meanwhile.set([(time.monotonic() + SOON, show)])
+    try:
+        yield
+    finally:
+        _meanwhile.reset(token)
+
+
+def late(times=1.0):
+    waiting = _meanwhile.get()
+    if waiting and time.monotonic() > waiting[0][0]:
+        waiting.pop()[1]()
+    until, seconds = _until.get()
+    return time.monotonic() > until + (times - 1.0) * seconds

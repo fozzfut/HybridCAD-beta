@@ -3,18 +3,21 @@
 import math
 
 from .. import progress
-from ..eskd.eskd_pdf import FORMATS, SCALES, boxes_overlap, seg_hits_box
+from ..eskd.eskd_pdf import FORMATS, boxes_overlap, seg_hits_box
 from ..standards import current as standard
+from ..standards.eskd import Standard as ESKD
 from . import ink, marks, plan, turned
 
 FIRST, NEXT = 10.0, 8.0
 OUT = 3.0
 CLEAR = 0.7
 APART = 2.5
+ONE_LINE, SHARED = 1.0, 1.5
 MARGIN = 5.0
-FORMAT_COST = {"A4": 0.0, "A3": 1.0, "A2": 3.0, "A1": 5.5, "A0": 9.0}
+FORMAT_COST = {"A4": 0.0, "A3": 1.5, "A2": 4.0, "A1": 7.0, "A0": 11.0}
 READ = 3.0
 EMPTY, FULL = 2.0, 0.55
+FIRST_ONE = 1.5
 
 
 def scaled(line, k):
@@ -65,12 +68,44 @@ def _along(a, b):
     return size > 1e-9 and abs(u[0] * v[1] - u[1] * v[0]) < 0.17 * size and _gap(a, b) < 1.5
 
 
+def beside(a, b, near):
+    (x1, y1, x2, y2), (x3, y3, x4, y4) = a, b
+    size, other = math.hypot(x2 - x1, y2 - y1), math.hypot(x4 - x3, y4 - y3)
+    if size < 1e-9 or other < 1e-9:
+        return 0.0
+    c, s = (x2 - x1) / size, (y2 - y1) / size
+    p, q = ((x - x1) * c + (y - y1) * s for x, y in ((x3, y3), (x4, y4)))
+    off = [(y - y1) * c - (x - x1) * s for x, y in ((x3, y3), (x4, y4))]
+    if abs(off[1] - off[0]) > 0.17 * other or min(abs(v) for v in off) > near:
+        return 0.0
+    return max(0.0, min(size, max(p, q)) - max(0.0, min(p, q)))
+
+
 def _over(mark):
     return "tip" in mark and any(seg_hits_box(mark["lines"][0][:2], mark["lines"][0][2:], _grown(b, -0.2)) for b in mark["boxes"])
 
 
 def _grown(b, pad):
     return b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad
+
+
+def runs(mark):
+    out = []
+    for x1, y1, x2, y2 in mark["lines"][mark["ext"]:] if "tip" not in mark else ():
+        if abs(y2 - y1) < 0.01:
+            out.append((True, y1, *sorted((x1, x2))))
+        elif abs(x2 - x1) < 0.01:
+            out.append((False, x1, *sorted((y1, y2))))
+    return out
+
+
+def clash(a, c):
+    for m, o in ((a, c), (c, a)):
+        for box in m["boxes"]:
+            wide = _grown(box, 0.25)
+            if any(boxes_overlap(wide, q) for q in o["boxes"]) or any(seg_hits_box(s[:2], s[2:], wide) for s in marks.every(o)):
+                return True
+    return any(p[0] == q[0] and abs(p[1] - q[1]) < ONE_LINE and min(p[3], q[3]) - max(p[2], q[2]) > SHARED for p in runs(a) for q in runs(c))
 
 
 def tidy(lines, k, least=0.8):
@@ -107,6 +142,12 @@ class Block:
         self.inside = lambda x, y: False
         self.crowd = 14
 
+    def image(self):
+        if hasattr(self, "wide"):
+            return 0.0, 0.0, self.wide, self.high
+        pts = [p for line in self.lines for piece in chords(line) for p in piece]
+        return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+
     def axis(self, x1, y1, x2, y2):
         self.axes.append((x1, y1, x2, y2))
 
@@ -126,8 +167,8 @@ class Block:
                 ends += [r] if lo <= r <= hi else [max(lo, 0.0), hi]
         return min(ends, key=lambda e: abs(e - r), default=None)
 
-    def angle(self, r, a, b, words, x=0.0, y=0.0, share=0.5):
-        return marks.moved(marks.angular(r, a, b, words, ends=[self.reach(x, y, t, r) for t in (a, b)], share=share), x, y)
+    def angle(self, r, a, b, words, x=0.0, y=0.0, share=0.5, under=None):
+        return marks.moved(marks.angular(r, a, b, words, ends=[self.reach(x, y, t, r) for t in (a, b)], share=share, under=under), x, y)
 
     def ringed(self, box):
         n = 0
@@ -204,7 +245,20 @@ class Block:
 
     def faults(self):
         found = [(item, self._reads(n)) for n, (item, _m) in enumerate(self.marks)]
-        return ["«%s» стоит на %s" % (item["words"], what) for item, what in found if what]
+        out = ["«%s» стоит на %s" % (item["words"], what) for item, what in found if what]
+        rows = {}
+        for item, m in self.marks:
+            for level, at, lo, hi in runs(m):
+                rows.setdefault(level, []).append((at, lo, hi, item))
+        for own in rows.values():
+            own.sort(key=lambda r: r[:3])
+            for n, (at, lo, hi, item) in enumerate(own):
+                for at2, lo2, hi2, other in own[n + 1:]:
+                    if at2 - at > ONE_LINE:
+                        break
+                    if other is not item and min(hi, hi2) - max(lo, lo2) > SHARED:
+                        out.append("размерные линии «%s» и «%s» лежат одна на другой" % (item["words"], other["words"]))
+        return out
 
     def box(self):
         now = len(self.lines), len(self.thin)
@@ -227,6 +281,30 @@ def _outer(profile, x):
     return r[-1] if r else 0.0
 
 
+def thin(main, thread, k, inner=True):
+    gap = abs((thread["nominal"] / 2 if inner else thread["root"]) - main)
+    gap = max(gap, min(0.8 / k, thread["pitch"] or 2 * gap))
+    return main + gap if inner else main - gap
+
+
+def core(segs):
+    r = min(s["p"][1] for s in segs if s["kind"] == "cyl")
+    return [s for s in segs if s["kind"] == "cyl" and abs(s["p"][1] - r) < 1e-3]
+
+
+def unbevelled(lines, threads):
+    return [line for line in lines if line[0] != "A" or not any(abs(line[1] - x) < 0.01 and abs(line[2] - y) < 0.01 and any(
+        abs(line[3] - r) < 0.01 for r in rims) for x, y, rims in threads)]
+
+
+def rims(segs, thread):
+    if not thread or thread.get("inferred"):
+        return []
+    r = core(segs)[0]["p"][1]
+    ends = [(s["kind"], *sorted((s["p"][1], s["q"][1]))) for s in (segs[0], segs[-1])]
+    return [hi for kind, lo, hi in ends if kind == "cone" and abs(lo - r) < 1e-3 and hi < thread["nominal"] / 2 + (thread["pitch"] or thread["nominal"] / 2 - r)]
+
+
 def _threads(part, k):
     out = []
     cut = part["views"]["main"]["cut"]
@@ -235,7 +313,7 @@ def _threads(part, k):
             th = g.get("thread")
             if not th or th.get("inferred") or not _in_cut(g, cut[half]):
                 continue
-            for x0, x1, r in _thread_spans(g["segs"], th):
+            for x0, x1, r in _thread_spans(g["segs"], th, k):
                 out += [["L", x0 * k, (way * g["r"] + s * r) * k, x1 * k, (way * g["r"] + s * r) * k] for s in (1, -1)]
     for g in part["radials"]:
         for a in g["angles"]:
@@ -244,11 +322,42 @@ def _threads(part, k):
                 out += _across_thread(g, x * k, 0.0, 0.0, side, k)
     for s in part["profile"]:
         th = s.get("thread")
-        if th and not th.get("inferred") and cut:
-            r = _nominal(th)
+        if th and not th.get("inferred") and (cut or not s["inner"]):
+            r = thin(s["p"][1], th, k, s["inner"])
             x0, x1 = th["x"] or (s["p"][0], s["q"][0])
-            x0, x1 = max(x0, s["p"][0]), min(x1, s["q"][0])
+            if s["inner"]:
+                x0, x1 = max(x0, s["p"][0]), min(x1, s["q"][0])
             out += [["L", x0 * k, y * r * k, x1 * k, y * r * k] for y in (1, -1)]
+    return out
+
+
+def thread_ends(hole, k):
+    own, th = core(hole["segs"]), hole.get("thread")
+    return [(t, thin(own[0]["p"][1], th, k)) for t, _n in turned.borders(th, own[0]["p"][0], own[-1]["q"][0])]
+
+
+def _borders(part, name, k):
+    out, view = [], part["views"][name]
+    if name == "main":
+        for half, way in ((0, 1), (1, -1)) if view["cut"] else ():
+            for g in part["holes"]:
+                if _in_cut(g, view["cut"][half]):
+                    out += [["L", x, way * g["r"] - r, x, way * g["r"] + r] for x, r in thread_ends(g, k)]
+        for s in part["profile"] if view["cut"] else [s for s in part["profile"] if not s["inner"]]:
+            for x, _n in turned.borders(s.get("thread"), s["p"][0], s["q"][0]):
+                r = s["p"][1]
+                if s["inner"] or not view["cut"]:
+                    r = thin(r, s["thread"], k) if s["inner"] else r
+                    out.append(["L", x, -r, x, r])
+                else:
+                    out += [["L", x, way * thin(r, s["thread"], k, False), x, way * r] for way in (1, -1)]
+    turns = [(g, x, 0.0, a) for g in part["radials"] for a in g["angles"] for x in g["xs"]] if name == "main" else [
+        (part["radials"][n], 0.0, 0.0, a) for n in view["radials"] for a in part["radials"][n]["angles"]]
+    for g, x, y, a in turns:
+        side = plan.side(g, a, view) if name == "main" else 1
+        c, s = (0.0, side) if name == "main" else (math.cos(math.radians(a)), math.sin(math.radians(a)))
+        for t, r in thread_ends(g, k) if side else ():
+            out.append(["L", x + t * c - r * s, y + t * s + r * c, x + t * c + r * s, y + t * s - r * c])
     return out
 
 
@@ -257,23 +366,16 @@ def _across_thread(g, x, y, c, s, k):
     if not th or th.get("inferred"):
         return []
     turn = lambda far, r: [x + (far * c - r * s) * k, y + (far * s + r * c) * k]
-    return [["L", *turn(a, w * r), *turn(b, w * r)] for a, b, r in _thread_spans(g["segs"], th) for w in (1, -1)]
+    return [["L", *turn(a, w * r), *turn(b, w * r)] for a, b, r in _thread_spans(g["segs"], th, k) for w in (1, -1)]
 
 
-def _nominal(thread):
-    return float(thread["size"][1:].split("x")[0].replace(",", ".")) / 2
-
-
-def _thread_spans(segs, thread):
-    bores = [s for s in segs if s["kind"] == "cyl"]
-    d = min(s["p"][1] for s in bores)
-    for s in bores:
-        if abs(s["p"][1] - d) < 1e-3:
-            x0, x1 = s["p"][0], s["q"][0]
-            if thread["x"]:
-                x0, x1 = max(x0, thread["x"][0]), min(x1, thread["x"][1])
-            if x1 > x0:
-                yield x0, x1, _nominal(thread)
+def _thread_spans(segs, thread, k):
+    for s in core(segs):
+        x0, x1 = s["p"][0], s["q"][0]
+        if thread["x"]:
+            x0, x1 = max(x0, thread["x"][0]), min(x1, thread["x"][1])
+        if x1 > x0:
+            yield x0, x1, thin(s["p"][1], thread, k)
 
 
 def _in_cut(group, angle):
@@ -282,7 +384,7 @@ def _in_cut(group, angle):
 
 def _main(part, items, k, narrow):
     profile, view = part["profile"], part["views"]["main"]
-    b = Block("main", k, view["lines"])
+    b = Block("main", k, view["lines"] + _borders(part, "main", k))
     length, radius = part["length"] * k, part["radius"] * k
     b.hatch = [[(x * k, y * k) for x, y in loop] for loop in view["hatch"]]
     b.inside = lambda x, y: 0 < x < length and abs(y) < _outer(profile, x / k) * k
@@ -304,7 +406,7 @@ def _main(part, items, k, narrow):
                     b.axis(x * k, -r, x * k, r)
                     th = g.get("thread")
                     if th and not th.get("inferred"):
-                        b.thin.append(["A", x * k, 0.0, _nominal(th) * k, 100.0, 270.0])
+                        b.thin.append(["A", x * k, 0.0, thin(core(g["segs"])[0]["p"][1], th, k) * k, 100.0, 270.0])
                 else:
                     b.axis(x * k, -hi, x * k, hi)
     kind = lambda name: [i for i in items if i["view"] == "main" and i["kind"] == name]
@@ -528,7 +630,13 @@ def _lead_radial(b, it, narrow):
 
 
 def _end(part, items, view, k, narrow):
-    b = Block(view, k, tidy(part["views"][view]["lines"], k))
+    end, way = (0, -1) if view == "left" else (1, 1)
+    threads = [(x, y, rims(g["segs"], g.get("thread"))) for i in items if i["view"] == view and i["kind"] == "holes" for g in [part["holes"][i["group"]]] for x, y in i["at"]]
+    for s in [s for s in part["profile"] if s.get("thread") and not s["thread"].get("inferred")]:
+        bevel = next((o for o in part["profile"] if o["kind"] == "cone" and turned._touch(o["pq"[1 - end]], s["pq"[end]])), None)
+        if bevel and abs(bevel["pq"[end]][1] - s["p"][1]) < 1.5 * (s["thread"]["pitch"] or 0.0):
+            threads.append((0.0, 0.0, [bevel["pq"[end]][1]]))
+    b = Block(view, k, tidy(unbevelled(part["views"][view]["lines"], threads), k))
     radius = part["views"][view].get("radius", part["radius"]) * k
     b.inside = lambda x, y: math.hypot(x, y) < radius
     b.axis(-radius - OUT, 0, radius + OUT, 0)
@@ -554,7 +662,13 @@ def _end(part, items, view, k, narrow):
                 b.axis(x * k - reach * c, y * k - reach * s, x * k + reach * c, y * k + reach * s)
             th = g.get("thread")
             if th and not th.get("inferred"):
-                b.thin.append(["A", x * k, y * k, _nominal(th) * k, 100.0, 270.0])
+                b.thin.append(["A", x * k, y * k, thin(it["r"], th, k) * k, 100.0, 270.0])
+    for s in part["profile"]:
+        th = s.get("thread")
+        if th and not th.get("inferred"):
+            r, x = s["p"][1], th["x"][end] if th["x"] else s["pq"[end]][0]
+            if (x - s["pq"[end]][0]) * way > -0.05 and turned.free(part["profile"], x, r + (0.01 if not s["inner"] else -0.01), way):
+                b.thin.append(["A", 0.0, 0.0, thin(r, th, k, s["inner"]) * k, 100.0, 270.0])
     slots = [f["h"] for f in part["cuts"] if f["kind"] == "slot"] if of("size") else []
     if slots:
         _sizes(b, of("size"), max(slots) * k, max(radius, max(slots) * k))
@@ -637,7 +751,7 @@ def _sizes(b, items, near, far):
 
 def _crossed(part, items, name, k):
     view = part["views"][name]
-    b = Block(name, k, view["lines"])
+    b = Block(name, k, view["lines"] + _borders(part, name, k))
     b.hatch = [[(x * k, y * k) for x, y in loop] for loop in view["hatch"]]
     radius = max(math.hypot(x, y) for loop in view["hatch"] for x, y in loop) * k
     b.inside = lambda x, y: math.hypot(x, y) < radius
@@ -692,6 +806,22 @@ def field(fmt, notes):
     if std.head:
         busy += [(x0, y1 - std.head, x0 + 70, y1), (x1 - 42, y1 - 20, x1, y1)]
     return (x0, y0, x1, y1), busy
+
+
+def inside(mark, room):
+    q = marks.extent(mark)
+    return q[0] > room[0] - 0.5 and q[1] > room[1] - 0.5 and q[2] < room[2] + 0.5 and q[3] < room[3] + 0.5
+
+
+def about(chosen, own):
+    (x, y), iso = chosen["at"][own], chosen["iso"]
+    boxes = field(chosen["format"], chosen.get("notes") or 0)[1]
+    if iso:
+        boxes += [(*iso["box"][:3], iso["box"][3] + (0 if tuple(iso["scale"]) == tuple(chosen["scale"]) else 9))]
+    for n, (b, at) in enumerate(zip(chosen["blocks"], chosen["at"])):
+        if n != own:
+            boxes += [tuple(v + at[k % 2] for k, v in enumerate(q)) for q in [b.image()] + [q for _i, m in b.marks for q in m["boxes"]]]
+    return [(q[0] - x, q[1] - y, q[2] - x, q[3] - y) for q in boxes]
 
 
 def _arranged(row, gap):
@@ -779,7 +909,7 @@ def _spare(chosen, at, fmt, notes, lines, k):
     pts = [p for line in lines for piece in chords(line) for p in piece]
     left, down = min(p[0] for p in pts), min(p[1] for p in pts)
     wide, high = max(p[0] for p in pts) - left, max(p[1] for p in pts) - down
-    for sc in SCALES:
+    for sc in standard().scales:
         size = sc[0] / sc[1]
         if size > k + 1e-9 or max(wide, high) * size < 25:
             continue
@@ -799,23 +929,43 @@ def _spare(chosen, at, fmt, notes, lines, k):
     return None
 
 
+def scales(asked=None):
+    if not asked:
+        return standard().scales
+    return [next((sc for sc in ESKD.scales if abs(sc[0] / sc[1] - asked) < 1e-9), (asked, 1) if asked > 1 else (1, 1 / asked))]
+
+
+def unread(mm):
+    return 1.25 * max(0.0, math.log2(READ / mm))
+
+
+def span(part, said, k):
+    ends = [2 * part["views"][v].get("radius", part["radius"]) * k + 10 for v in ("left", "right") if v in part["views"]]
+    return part["length"] * k + sum(ends), 2 * part["radius"] * k
+
+
+def one(part, said, notes, fmt, sc, iso):
+    row = blocks(part, said["items"], sc[0] / sc[1], True)
+    at, spare = stand(row, fmt, notes, _arranged, iso and part["views"]["iso"]["lines"], sc[0] / sc[1])
+    return at and {"format": fmt, "scale": sc, "blocks": row, "at": at, "narrow": True, "iso": spare, "said": said}
+
+
 def choose(part, items, notes, formats, scale=None, iso=False, skip=()):
     small, size = smallest(part), max(part["length"], 2 * part["radius"])
     tries = []
     for fmt in formats:
         (x0, y0, x1, y1), _busy = field(fmt, notes)
-        for sc in SCALES:
+        for sc in scales(scale):
             k = sc[0] / sc[1]
-            wide = part["length"] * k + sum(2 * part["views"][v].get("radius", part["radius"]) * k + 10 for v in ("left", "right")
-                                            if v in part["views"])
-            if scale and abs(k - scale) > 1e-9 or wide > x1 - x0 or 2 * part["radius"] * k > y1 - y0:
+            wide, high = span(part, None, k)
+            if wide > x1 - x0 or high > y1 - y0:
                 continue
-            cost = FORMAT_COST[fmt] + 2.5 * max(0.0, 1 - small * k / READ) + 1.5 * max(0.0, 1 - size * k / 50)
+            cost = FORMAT_COST[fmt] + unread(small * k) + 1.5 * max(0.0, 1 - size * k / 50)
             cost += 0.8 * max(0.0, -math.log2(k)) + 0.5 * max(0.0, math.log2(k))
             tries += [(cost + 0.3 * narrow, len(tries), fmt, sc, narrow) for narrow in (False, True)]
     known, best = {}, None
     for cost, _n, fmt, sc, narrow in sorted(tries):
-        if best and (cost >= best["cost"] or progress.late()):
+        if best and cost >= best["cost"] or progress.late(1 if best else FIRST_ONE):
             break
         if (fmt, sc, narrow) in skip:
             continue

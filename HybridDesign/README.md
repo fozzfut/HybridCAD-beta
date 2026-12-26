@@ -2,7 +2,7 @@
 
 **English** · [Русский](README.ru.md)
 
-This is what HybridCAD adds to FreeCAD: the ribbon, the modelling operations, the review with AI agents, the drawings. It is the code of HybridCAD beta 1.
+This is what HybridCAD adds to FreeCAD: the ribbon, the modelling operations, the review with AI agents, the drawings. It is the code of HybridCAD beta 2.
 
 **For your hobby and for study it is free. For work you need a licence from me: [write to me](https://iliasidorov.com/#contact).** Nobody else may sell it or build it into products. The terms: [LICENSE.md](LICENSE.md).
 

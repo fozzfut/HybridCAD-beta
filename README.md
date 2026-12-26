@@ -27,7 +27,7 @@ An action is one click, one key or one typed value. The film shows how I measure
 ## Install
 
 1. Download the installer from [Releases](https://github.com/fozzfut/HybridCAD-beta/releases) and run it.
-2. Windows does not know it yet, because it is not signed: click **More info**, then **Run anyway**.
+2. Your browser and Windows do not know it yet, because it is not signed. Keep the file, then click **More info** and **Run anyway** in the Windows dialog.
 3. Start **HybridCAD beta** from the Start menu.
 
 You need Windows 11, 64-bit, and 2.5 GB of free space, 1 GB after the installation. I have not tried Windows 10. The beta does not touch your FreeCAD and keeps its own settings.
@@ -41,7 +41,7 @@ If there is no **Run anyway** button, [Smart App Control](https://support.micros
 - It can crash or build a wrong shape. **Work on copies of your files** and check the result.
 - Drawings are a first trial. Check every sheet against the model.
 - FreeCAD opens the `.FCStd` files of HybridCAD and shows the shape, but does not rebuild the history.
-- A STEP file with 1,000 different parts opens more slowly than in FreeCAD: 9.5 s against 6.6.
+- An assembly of 1,000 different parts opens more slowly than in FreeCAD: 9.5 s against 6.6.
 - Voice input needs Python 3.9 and a download of 3.6 GB.
 - There is no strength analysis (CalculiX, Gmsh), no video of a moving assembly and no sun path in BIM: their licence, the GNU GPL, does not fit. The official FreeCAD has them.
 
