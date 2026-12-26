@@ -65,7 +65,7 @@ The beta installs next to your FreeCAD, for your Windows user only, and keeps it
 - Some shapes are still refused.
 - HybridCAD saves `.FCStd` files. FreeCAD opens them and shows the shapes, but the history of HybridCAD operations does not rebuild there.
 - STEP import takes about as long as in FreeCAD, and 1,000 different parts open more slowly: 9.5 s against 6.6.
-- Drawings and design documents are a first trial version. Check every sheet against the model, also when the program has no remarks on it. A known error: on sheets of complex parts the depth of a blind hole with a chamfer at its mouth can be written without the chamfer. The next build will correct it.
+- Drawings and design documents are a first trial version. Check every sheet against the model, also when the program has no remarks on it.
 - Voice input takes patience to set up: it needs Python 3.9 and a download of 3.6 GB.
 - Left out because of their licences: the FEM solver and mesher (CalculiX, Gmsh), the video of an assembly's motion and the sun's path in BIM. The official FreeCAD has them.
 - Windows only.
