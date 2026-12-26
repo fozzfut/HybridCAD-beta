@@ -11,7 +11,7 @@ Two kinds of code lie here side by side, each under its own licence. [Русск
 | the beta, which I give on request | the installer | [terms for testers](BETA-TERMS.md) |
 | everything else | the texts and pictures of these pages | Copyright (c) 2026 Ilia Sidorov, all rights reserved; you may quote them with a link |
 
-The texts of the LGPL and of the exception are in [`patches/LICENSES`](patches/LICENSES). Two fonts inside my module are by others and keep their own licences, HybridDesign/LICENSE names them.
+The texts of the LGPL and of the exception are in [`patches/LICENSES`](patches/LICENSES). Two fonts and one function inside my module are by others and keep their own licences, [HybridDesign/LICENSE](HybridDesign/LICENSE) names them.
 
 # Лицензии в этом репозитории
 
@@ -26,4 +26,4 @@ The texts of the LGPL and of the exception are in [`patches/LICENSES`](patches/L
 | бета, которую я даю по запросу | установщик | [условия для тестеров](BETA-TERMS.ru.md) |
 | всё остальное | тексты и картинки этих страниц | © 2026 Илья Сидоров, все права защищены; цитировать можно, со ссылкой |
 
-Тексты LGPL и исключения лежат в [`patches/LICENSES`](patches/LICENSES). Два шрифта внутри моего модуля сделали другие люди, у них свои лицензии, они названы в HybridDesign/LICENSE.
+Тексты LGPL и исключения лежат в [`patches/LICENSES`](patches/LICENSES). Два шрифта и одну функцию внутри моего модуля сделали другие люди, у них свои лицензии, они названы в [HybridDesign/LICENSE](HybridDesign/LICENSE).

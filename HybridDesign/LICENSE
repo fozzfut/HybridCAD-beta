@@ -17,6 +17,8 @@ folder patches are open, under the GNU LGPL 2.1.
 Parts made by others keep their own licences:
 - the font DejaVu Sans: Resources/fonts/LICENSE_DEJAVU.txt
 - the font of the drawings, made from OpenGost Type B: SIL Open Font License 1.1, hybriddesign/drawdocs/fonts/OFL.txt
+- the tone mapping of the realistic display, the function neutral in hybriddesign/ops/pbr.py: Khronos PBR Neutral,
+  Apache License 2.0, LICENSES/Khronos-PBR-Neutral.txt
 
 Ask me for permission here: https://iliasidorov.com/#contact
 
