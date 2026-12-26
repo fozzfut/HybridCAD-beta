@@ -3,7 +3,7 @@
 **CAD where AI agents do the routine work and you make the decisions.**<br>
 A fork of FreeCAD 26.3 for Windows. Beta.
 
-**Download: soon**, I am checking the installer · **[Film, 28 min](https://youtu.be/81Wh3bxc23Y)** · [Русский](README.ru.md)
+**[Download](https://github.com/fozzfut/HybridCAD-beta/releases/latest/download/HybridCAD-beta-setup.exe)**, 259 MB · **[Film, 28 min](https://youtu.be/81Wh3bxc23Y)** · [Русский](README.ru.md)
 
 Free for hobby and study. For work you need [a licence from me](#code-and-licences).
 
@@ -26,7 +26,7 @@ An action is one click, one key or one typed value. The film shows how I measure
 
 ## Install
 
-1. Download the installer from [Releases](https://github.com/fozzfut/HybridCAD-beta/releases) and run it.
+1. [Download the installer](https://github.com/fozzfut/HybridCAD-beta/releases/latest/download/HybridCAD-beta-setup.exe) and run it.
 2. Your browser and Windows do not know it yet, because it is not signed. Keep the file, then click **More info** and **Run anyway** in the Windows dialog.
 3. Start **HybridCAD beta** from the Start menu.
 

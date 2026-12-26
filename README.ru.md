@@ -3,7 +3,7 @@
 **САПР, в которой рутину делают ИИ-агенты, а решаете вы.**<br>
 Форк FreeCAD 26.3 для Windows. Бета.
 
-**Скачать: скоро**, проверяю установщик · **[Фильм, 28 минут](https://youtu.be/81Wh3bxc23Y)**, есть русские субтитры · [English](README.md)
+**[Скачать](https://github.com/fozzfut/HybridCAD-beta/releases/latest/download/HybridCAD-beta-setup.exe)**, 259 МБ · **[Фильм, 28 минут](https://youtu.be/81Wh3bxc23Y)**, есть русские субтитры · [English](README.md)
 
 Для хобби и учёбы бесплатно. Для работы нужна [моя лицензия](#код-и-лицензии).
 
@@ -26,7 +26,7 @@
 
 ## Установка
 
-1. Скачайте установщик из [Releases](https://github.com/fozzfut/HybridCAD-beta/releases) и запустите его.
+1. [Скачайте установщик](https://github.com/fozzfut/HybridCAD-beta/releases/latest/download/HybridCAD-beta-setup.exe) и запустите его.
 2. Браузер и Windows его пока не знают, потому что подписи у него нет. Файл сохраните, а в окне Windows нажмите **Подробнее**, затем **Выполнить в любом случае**.
 3. Запустите **HybridCAD beta** из меню «Пуск».
 
