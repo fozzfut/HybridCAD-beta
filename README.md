@@ -57,7 +57,7 @@ And beyond the numbers:
 - For the AI agents: your own [Claude Console](https://platform.claude.com) account. You pay Anthropic for what the agents use, and Claude is [not available in every country](https://www.anthropic.com/supported-countries). The rest, about 0.4 GB, is downloaded by the button **Install** in HybridCAD, menu HybridDesign > Review > Set Up Agent and Voice. Models of Ollama or LM Studio on your own computer need no account, but that is new and I have hardly tried it.
 - Everything else works without agents.
 
-The beta installs next to your FreeCAD, for your Windows user only, and keeps its settings separately. The installer is not signed yet, so Windows says that it protected your PC: press **More info**, then **Run anyway**.
+The beta installs next to your FreeCAD, for your Windows user only, and keeps its settings separately. The installer is not signed yet, so Windows says that it protected your PC: press **More info**, then **Run anyway**. On some computers with Windows 11 there is no such button, because [Smart App Control](https://support.microsoft.com/kb/5008908) stops every unsigned program. Please do not switch your protection off for a beta: write to me instead, so that I know how many people this stops.
 
 ## What is not ready
 
