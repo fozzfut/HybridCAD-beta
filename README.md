@@ -10,7 +10,7 @@ My name is Ilia Sidorov, I am an R&D engineer. I got tired of Fusion 360, so I f
 
 - **Film**, 28 minutes, contents in its description, the same jobs in FreeCAD 26.3.0 and in HybridCAD beta: [youtu.be/81Wh3bxc23Y](https://youtu.be/81Wh3bxc23Y)
 - **Price**: free for your hobby and for study. For work you need [a licence from me](#code-and-licences)
-- **Code**: it is here. My changes in FreeCAD and its geometry kernel are open source, my own module has its own licence. [What lies where](#code-and-licences)
+- **The code** is here. My changes in FreeCAD and its geometry kernel are open source, my own module has its own licence. [What lies where](#code-and-licences)
 - **My site**: [iliasidorov.com](https://iliasidorov.com)
 
 ## Ask for the installer

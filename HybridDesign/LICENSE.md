@@ -44,10 +44,10 @@ For work you need a separate license. The licensor gives it in writing, before t
 Without the licensor's written permission nobody may:
 
 - sell, rent out or lend the software or access to it, changed or not, or take money for it in any other way;
-- make the software or any part of it a part of another product or service, paid or free;
+- build the software or any part of it into another product or service, paid or free;
 - publish the software or give copies of it to others, changed or not.
 
-There is one exception: for a permitted purpose you may fork the repository of the software on GitHub and publish your changes in that fork.
+There is one exception: for a permitted purpose you may fork the repository of the software on GitHub and publish your changes to its source code in that fork.
 
 Code made from the code of the software, for example by translating it into another programming language or with an AI model, is a changed copy of the software.
 
@@ -89,6 +89,10 @@ The first time you are notified in writing that you have violated any of these t
 ## No Liability
 
 ***As far as the law allows, the software comes as is, without any warranty or condition, and the licensor will not be liable to you for any damages arising out of these terms or the use or nature of the software, under any kind of legal claim.***
+
+## If a Part Does Not Hold
+
+If a part of these terms is not valid under the law, the rest of them stays in force.
 
 ## Definitions
 
