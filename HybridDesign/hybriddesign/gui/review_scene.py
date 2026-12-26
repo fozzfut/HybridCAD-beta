@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The review dock's mini scene: the parts under review drawn in a GL widget of their own; a click names the element (FaceN / EdgeN of the part's own shape)."""
 import math
 from dataclasses import dataclass, field

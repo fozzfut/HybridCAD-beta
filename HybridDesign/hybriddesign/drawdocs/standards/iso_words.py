@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The inscriptions of a sheet by ISO, in English, from what the planner words by ESKD."""
 import re
 

@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """What a pattern of a body with its copies combined into it (patterns.BodyPattern) and the mirror image of a body (patterns.BodyMirror) go by - an edge, an axis, a face, a plane -, and that they follow it."""
 import FreeCAD as App
 

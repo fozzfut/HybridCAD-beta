@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Sketch patterns held together by constraints: Rectangular Pattern, Circular Pattern and Pattern on Path."""
 import bisect
 import contextlib

@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Split Body: a body cut by a plane, a face or another body becomes one body per piece."""
 import json
 

@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The review agent's own FreeCAD: a FreeCADCmd without a window that holds a copy of the part's file and runs the agent's model tools on it, so HybridCAD's window never waits for them."""
 import json
 import os

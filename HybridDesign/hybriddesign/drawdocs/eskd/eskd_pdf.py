@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """ESKD sheets: frames, title blocks GOST 2.104 (forms 1, 2, 2a), specification GOST 2.106 (form 1/1a), text documents, drawing primitives (views, dimensions, leaders, tables, roughness sign)."""
 import math
 

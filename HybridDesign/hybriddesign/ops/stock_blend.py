@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """FreeCAD's own Fillet and Chamfer in HybridDesign's panel (gui/panels/fillet_edit_panel.py): what they round, and other edges or another size for them."""
 from hybriddesign.ops import context, fillet
 

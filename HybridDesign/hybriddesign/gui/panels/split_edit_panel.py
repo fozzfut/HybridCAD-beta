@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Split Body: the Split Body panel on a split that is there (ops/split.change, gui/feature_view.py)."""
 from hybriddesign.gui import selection
 from hybriddesign.gui.panels.split_panel import FrozenToolPick, SplitPanel, tool_ref

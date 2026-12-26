@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """One place for the things the viewport features share: the widget that gets the mouse, the visible-scene box they size themselves from, and the watcher that puts them on a view that appears later."""
 import math
 import FreeCAD as App

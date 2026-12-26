@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """FreeCAD's own dialog of a feature - Hole, patterns, Draft, Loft, Sweep, ... - closed after a look at it."""
 import FreeCAD as App
 import FreeCADGui as Gui

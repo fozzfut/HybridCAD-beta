@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """What a SUPPORT PROJECT tool builds: a donation QR code and its caption as closed sketch geometry (create), and from it a tile that scans off the screen - a light plate with the code padded dark on it (create_tile)."""
 import os
 

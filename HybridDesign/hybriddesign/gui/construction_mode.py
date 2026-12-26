@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Construction geometry, made visible: which mode the sketcher is in, and what it looks like."""
 from hybriddesign.gui.provider_object import provider_object
 import FreeCAD as App

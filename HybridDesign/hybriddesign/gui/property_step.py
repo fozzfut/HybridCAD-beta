@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """A value typed in FreeCAD's property panel for an object of ANOTHER file is an operation like any other: one Undo in the assembly, and only the place picked changed."""
 import FreeCAD as App
 

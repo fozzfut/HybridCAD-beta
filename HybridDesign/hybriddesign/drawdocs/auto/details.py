@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """What a section shows too small at the scale of the sheet is drawn once more, larger (GOST 2.305-2008, a detail: its place in a circle with a letter, over the larger image the letter and its scale)."""
 import math
 

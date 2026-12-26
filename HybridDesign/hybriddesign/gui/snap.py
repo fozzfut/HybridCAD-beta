@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Magnetic snaps: the cursor sticks to the points a designer means, ends and midpoints of edges, centres of circles and faces, and a mark says which one it took."""
 import math
 import time

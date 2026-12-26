@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Combine: the Combine panel on a Combine that is there (ops/combine.change, edit_of.py): another operation, a tool more or one less."""
 from hybriddesign.gui.panels.combine_panel import CombinePanel, OPERATION_BUTTONS
 from hybriddesign.gui.panels.edit_of import EditOf

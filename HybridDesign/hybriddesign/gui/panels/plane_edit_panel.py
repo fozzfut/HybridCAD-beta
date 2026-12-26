@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Offset Plane: how far a construction plane stands from what it was made on (ops/construct.distance_of, gui/edit_extrude.py)."""
 from PySide import QtCore
 

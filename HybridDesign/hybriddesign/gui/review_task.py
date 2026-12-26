@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The parts a review task is about: taken from the selection when the user presses R outside a sketch (or runs Review Parts), and sent to the review dock (gui/review_dock.py)."""
 import FreeCAD as App
 import FreeCADGui as Gui

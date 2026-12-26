@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """What a Shell asks a worker process before the window does it itself: the kernel calls it cannot trust to come back (shell.WAYS_S), and the advice of a refusal (shell.ADVICE_S)."""
 import FreeCAD as App
 

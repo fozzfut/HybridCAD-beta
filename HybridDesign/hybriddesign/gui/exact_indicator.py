@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The "exact geometry" indicator: where an operation finishing in the background (gui/background.py) says how far it is - "Exact geometry: 3 of 12" while parts are being computed, "Model up to date" otherwise."""
 import FreeCAD as App
 

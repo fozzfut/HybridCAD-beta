@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """An operation that computed and changed nothing: a Join whose whole shape lies inside the body, a cut through air."""
 SAME = 1e-9
 CUTTING = ("PartDesign::Pocket", "PartDesign::Groove", "PartDesign::Hole")

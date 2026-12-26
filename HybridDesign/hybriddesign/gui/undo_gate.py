@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Undo and Redo while a Press Pull preview works: held back during a trial edit, and not repeated before the panel has put back the step a Ctrl+Z took."""
 import FreeCAD as App
 import FreeCADGui as Gui

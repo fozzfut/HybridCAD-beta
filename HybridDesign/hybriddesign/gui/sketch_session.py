@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """An edit of a sketch and the model built on it stay together: at Finish, at Cancel, at Ctrl+Z and at Ctrl+Y."""
 import FreeCAD as App
 

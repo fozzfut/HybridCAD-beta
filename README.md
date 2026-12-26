@@ -9,23 +9,25 @@ CAD for Windows, made for an engineer and AI agents who work on the same project
 My name is Ilia Sidorov, I am an R&D engineer. I got tired of Fusion 360, so I forked FreeCAD. I rebuild its tools and the geometry kernel under them, and I added a review module: I give parts to AI agents there, check what they made, and finish by hand what is left.
 
 - **Film**, 28 minutes, contents in its description, the same jobs in FreeCAD 26.3.0 and in HybridCAD beta: [youtu.be/81Wh3bxc23Y](https://youtu.be/81Wh3bxc23Y)
-- **Code**: my changes in FreeCAD and its geometry kernel are open, the code of my own module can be read. [What lies where](#code-and-licences)
+- **Price**: free for your hobby and for study. For work you need [a licence from me](#code-and-licences)
+- **Code**: it is here. My changes in FreeCAD and its geometry kernel are open source, my own module has its own licence. [What lies where](#code-and-licences)
 - **My site**: [iliasidorov.com](https://iliasidorov.com)
 
-## Ask for access
+## Ask for the installer
 
-The beta is given on request, there is no public download. Write to me: my e-mail, Telegram, WhatsApp and LinkedIn are [on my site](https://iliasidorov.com/#contact). Please tell me:
+The installer has no public download yet, I send it on request. Write to me: my e-mail, Telegram, WhatsApp and LinkedIn are [on my site](https://iliasidorov.com/#contact). Please tell me:
 
 1. what you design;
 2. which CAD you work in now;
-3. your version of Windows, and your graphics card if you know it;
-4. whether you want to try the AI agents.
+3. what you want HybridCAD for: your hobby, study or work;
+4. your version of Windows, and your graphics card if you know it;
+5. whether you want to try the AI agents.
 
-I read every request myself and give access step by step. The answer is a link to the installer and to the sources of the libraries I changed.
+I read every request myself and give access step by step. The answer is a link to the installer and to the complete sources of the libraries I changed.
 
 **Now, 26 December 2026:** I am checking the first build for testers. You can write already, I will answer when it is ready.
 
-The beta is free. [The terms for testers](BETA-TERMS.md) take two minutes to read.
+For your hobby and for study the beta is free. For work you need a licence from me: tell me about it in your letter, and we will agree on the terms. [The terms for testers](BETA-TERMS.md) take two minutes to read.
 
 ## What is different
 
@@ -88,10 +90,10 @@ The export replaces your user name, folders, computer name and e-mail. **The mod
 
 | Where | What it is | Licence |
 |---|---|---|
-| [`patches`](patches) | everything I changed in FreeCAD, in its geometry kernel Open CASCADE Technology and in OndselSolver, the solver of assemblies | **open**, GNU LGPL 2.1 |
-| [`HybridDesign`](HybridDesign) | my own module: the ribbon, the modelling operations, the review, the agents, the drawings | **closed**: you may read the code, but not use it |
-| the installer | the beta, on request | [terms for testers](BETA-TERMS.md) |
+| [`patches`](patches) | everything I changed in FreeCAD, in its geometry kernel Open CASCADE Technology and in OndselSolver, the solver of assemblies | **open source**, GNU LGPL 2.1: for any use |
+| [`HybridDesign`](HybridDesign) | my own module: the ribbon, the modelling operations, the review, the agents, the drawings | **free for hobby and study**; for work only with a licence from me, and nobody else may sell it: [the licence](HybridDesign/LICENSE.md) |
+| the installer | the beta, on request | the same licences and [the terms for testers](BETA-TERMS.md) |
 
-This is the code of HybridCAD beta 1, [LICENSE.md](LICENSE.md) says it in full. Everyone who gets the program also gets the complete sources of the libraries I changed. Some of my kernel fixes are explained with the cases they solve in [freecad-kernel-fixes](https://github.com/fozzfut/freecad-kernel-fixes).
+This is the code of HybridCAD beta 1. Everyone who gets the program also gets the complete sources of the libraries I changed. Some of my kernel fixes are explained with the cases they solve in [freecad-kernel-fixes](https://github.com/fozzfut/freecad-kernel-fixes).
 
 HybridCAD is an independent project. It is not affiliated with or endorsed by the FreeCAD project, Open Cascade, Autodesk or Anthropic. Fusion 360 is a trademark of Autodesk, Claude is a trademark of Anthropic. FreeCAD itself lives at [freecad.org](https://www.freecad.org).

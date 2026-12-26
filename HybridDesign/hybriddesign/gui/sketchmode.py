@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Sketch mode: show the sketch tools and hide the solid ones while a sketch is being edited."""
 from hybriddesign.gui import sketch_session
 from hybriddesign.gui.provider_object import provider_object

@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The first load of the workbench: make HybridDesign the workbench FreeCAD starts in, once."""
 GENERAL = "User parameter:BaseApp/Preferences/General"
 PREF = "User parameter:BaseApp/Preferences/Mod/HybridDesign"

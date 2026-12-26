@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Sketch patterns in a floating panel: Rectangular, Circular and Path Pattern, and the editing of one that is there."""
 from hybriddesign.gui.provider_object import provider_object
 import json

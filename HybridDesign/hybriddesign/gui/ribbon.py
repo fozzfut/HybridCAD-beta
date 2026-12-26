@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The ribbon: one tab at a time, panels of labelled buttons, and the user's toolbars put back exactly as they were when it goes away."""
 import FreeCAD as App
 import FreeCADGui as Gui

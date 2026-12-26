@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """New Sub-assembly and Convert to Sub-assembly: how the two commands run, and the dialog of the second."""
 import FreeCAD as App
 from PySide import QtWidgets

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Move the seam of a turned face out of a fillet's way."""
 
 

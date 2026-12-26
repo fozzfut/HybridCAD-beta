@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Pick geometry for Project without leaving the native Sketcher editor."""
 from hybriddesign import HDError
 from hybriddesign.gui import region_hover, sketch_pick, sketchmode

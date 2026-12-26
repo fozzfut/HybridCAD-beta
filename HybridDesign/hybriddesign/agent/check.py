@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """What the review agent needs on this computer, checked (the window of HD_AgentSetup, gui/agent_setup.py, runs this in the bridge environment - Python with claude-agent-sdk)."""
 import argparse
 import asyncio

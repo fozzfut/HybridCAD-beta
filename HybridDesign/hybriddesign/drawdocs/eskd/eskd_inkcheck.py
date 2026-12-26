@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Check of a finished sheet by what is actually printed (GOST 2.304, GOST Р 2.316 p. 5.1: an inscription is clear; GOST 2.307 p. 5.31: a dimension number is not crossed by any line)."""
 import math
 

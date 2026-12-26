@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Coil: the Coil panel on a coil that is there (ops/coil.change, edit_of.py), about the axis it has or another one."""
 from hybriddesign.gui.panels.coil_panel import OPERATION_CODES, TYPE_CODES, CoilPanel
 from hybriddesign.gui.panels.edit_of import EditOf

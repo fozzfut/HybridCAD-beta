@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """A Revolve that is there with another angle, side or axis (gui/panels/revolve_edit_panel.py): a Revolution or a Groove, HybridDesign's or FreeCAD's own."""
 from hybriddesign import HDError, log
 from hybriddesign.ops import body_ways, context, driven, extrude, geometry, refs, retry, solids

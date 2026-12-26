@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Render cache: pin Coin's render and bounding-box caches ON on the roots of view providers that are SMALL enough to pay for it, and leave the heavy ones at Coin's AUTO."""
 import os
 import time

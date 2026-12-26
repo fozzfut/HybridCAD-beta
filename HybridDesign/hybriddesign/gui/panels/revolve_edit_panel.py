@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Revolve: the Revolve panel on a Revolution or a Groove that is there (ops/revolve_edit.py, edit_of.py)."""
 from hybriddesign.gui.panels.edit_of import EditOf
 from hybriddesign.gui.panels.revolve_panel import TYPE_CODES, RevolvePanel

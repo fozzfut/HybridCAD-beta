@@ -5,7 +5,7 @@
   <version>0.3.1-perf</version>
   <date>2026-12-26</date>
   <maintainer email="14357576+fozzfut@users.noreply.github.com">Ilia Sidorov</maintainer>
-  <license file="LICENSE">LicenseRef-Proprietary</license>
+  <license file="LICENSE.md">LicenseRef-HybridDesign-Hobby-and-Study-1.0</license>
   <url type="repository" branch="main">https://github.com/fozzfut/HybridCAD-beta</url>
   <icon>Resources/icons/HybridDesign.svg</icon>
   <freecadmin>1.1.0</freecadmin>

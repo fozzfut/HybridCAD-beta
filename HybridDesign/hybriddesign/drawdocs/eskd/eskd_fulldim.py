@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Fully defined part drawing (GOST R 2.109-2023 pp. 5.4, 5.5, 5.10, 5.14): everything needed to make the part is on the paper, the electronic model is not referenced."""
 import math
 from .eskd_pdf import S, S2, num, FORMATS, _Probe, seg_hits_box, ContentRuleError, frame_of, field_of, block_size

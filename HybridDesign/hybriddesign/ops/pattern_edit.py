@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Pattern: a pattern or a mirror of features read back into the fields of the panel that makes one, and given what the panel holds then - other numbers, another direction, other features (gui/panels/pattern_edit_panel.py)."""
 import json
 

@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The lock of a part that is with the agent: from "Send to agent" until the user accepts or rejects its changes; an agent that ended without a change holds nothing (agent_task.Session.holds_part)."""
 import os
 

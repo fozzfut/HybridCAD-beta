@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The hover gate: Coin picks as often as the scene can afford while the cursor moves - on every move, throttled, or once where it rests; and while a mouse button is held (orbit, pan) nothing is highlighted at all."""
 import time
 

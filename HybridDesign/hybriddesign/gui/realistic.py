@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Realistic display: physically based shading, a studio environment, tone mapping, a soft background, faint tangent edges and configurable anti-aliasing - or the classic picture, exactly as FreeCAD draws it."""
 import os
 import time

@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """See through the parts a Cut goes into: while a panel previews a Cut or an Intersect, the parts it cuts are drawn half transparent in the preview's view, so the red ghost of the cut reads INSIDE them."""
 import os
 

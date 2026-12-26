@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Plain-Python helpers of the voice input (no FreeCAD, no numpy): the word error rate of a transcript against what was said, with the normalisation a CAD phrase needs, and the vocabulary prompt given to Whisper."""
 import re
 

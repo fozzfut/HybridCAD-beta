@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """HD_Configurations: the design's configurations in a small window - apply one, save the current values as one, delete one (ops/configurations.py)."""
 import FreeCAD as App
 import FreeCADGui as Gui

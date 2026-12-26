@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """One number that moves whenever the model may have changed - the key of caches of what HD reads OFF shapes (snap points, the polyline of a lit edge, the box centre of a part)."""
 from hybriddesign import main_thread
 

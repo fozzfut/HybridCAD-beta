@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The font of the sheets: OpenGost type B (GOST 2.304, the letters of ISO 3098 type B) with the signs of ISO 129-1 added (fonts/SOURCE.md), read from its file."""
 import os
 

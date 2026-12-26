@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Extrude: the Extrude panel reopened on a Pad or a Pocket HybridDesign made (ops/extrude_edit.py), and Edit Hole, the Hole panel on a hole (ops/hole_edit.py)."""
 import FreeCAD as App
 from hybriddesign import HDError, main_thread

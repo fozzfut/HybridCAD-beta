@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Prepared copies for Make Independent: a part file's copy opened beforehand, while the user does nothing, so that Make Independent (and a Cut through a shared part, which makes the copies) takes it instead of opening the file then."""
 import ctypes
 import os

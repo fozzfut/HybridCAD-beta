@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """Edit Fillet and Edit Chamfer: HybridDesign's panel on a Fillet or a Chamfer that FreeCAD's own command made (ops/stock_blend.py)."""
 import FreeCAD as App
 

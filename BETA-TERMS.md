@@ -2,25 +2,27 @@
 
 **English** · [Русский](BETA-TERMS.ru.md)
 
-Version 1, 26 December 2026
+Version 2, 26 December 2026
 
 These terms are between you and me, Ilia Sidorov (fozzfut), the author of HybridCAD. If you install the beta, you accept them.
 
 ## 1. What the beta is made of
 
-- **My module**: the folder `Mod/HybridDesign` and the other files listed as mine in the folder `LICENSES` of the program. It is my closed code, and sections 2 and 3 are about it.
-- **Libraries that I changed**: FreeCAD, Open CASCADE Technology and OndselSolver. They are under the GNU LGPL 2.1, Open CASCADE Technology with its own exception. You get their complete sources together with the beta.
+- **My module**: the folder `Mod/HybridDesign` and the other files listed as mine in the folder `LICENSES` of the program. It has [its own licence](https://github.com/fozzfut/HybridCAD-beta/blob/main/HybridDesign/LICENSE.md), sections 2 and 3 say the main things of it.
+- **Libraries that I changed**: FreeCAD, Open CASCADE Technology and OndselSolver. They are open source under the GNU LGPL 2.1, Open CASCADE Technology with its own exception. You get their complete sources together with the beta.
 - **Other libraries**, such as Qt and Python, each under its own licence.
 
 The texts of all these licences are in the folder `LICENSES`. Nothing in these terms takes away a right that they give you.
 
-## 2. What you may do
+## 2. For your hobby and for study: free of charge
 
-Free of charge, on your own computers, you may install the beta, try it, use it for your own work and keep backup copies. You may also change my module for your own use, and reverse engineer it to debug such changes.
+On your own computers you may install the beta, use it for your hobby and for study, and keep backup copies. You may also change my module for your own use, and reverse engineer it to debug such changes.
 
-## 3. What I ask you not to do
+## 3. For work: with a licence from me
 
-Please do not pass my module, the installer or its link on to others, do not publish or sell them, and do not use the code of my module in other products. If somebody wants to try the beta, send them to [the page of the beta](https://github.com/fozzfut/HybridCAD-beta).
+For work you need my written permission. Work is any use for a company or another organisation, for customers or for pay, and also trying the beta on your real tasks at work. Write to me before you start, and I will tell you the terms.
+
+Only I may sell HybridCAD and my module or build them into other products. The installer and its link are for you alone: please do not pass them on. If somebody wants to try the beta, send them to [its page](https://github.com/fozzfut/HybridCAD-beta).
 
 ## 4. What you make is yours
 

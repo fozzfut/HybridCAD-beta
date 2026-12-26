@@ -1,4 +1,4 @@
-# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Free for hobby and study, for work with a license: HybridDesign/LICENSE.md
 """The review dock: the parts sent to review (R outside a sketch, gui/review_task.py) in a mini scene of their own, where the user pins notes on elements and draws strokes on the part for the agent."""
 import os
 
