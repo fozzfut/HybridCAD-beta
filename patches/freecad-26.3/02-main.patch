@@ -1,0 +1,883 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Main: every exit finalises Python in order
+
+- One path for every exit: Python is finalised before exit(), and
+  waiting for its threads is bounded.
+- A SystemExit that was reported closes the window in order.
+---
+ src/Main/ExitPath.h  | 548 +++++++++++++++++++++++++++++++++++++++++++
+ src/Main/MainCmd.cpp |  20 +-
+ src/Main/MainGui.cpp | 149 +++++++++++-
+ 3 files changed, 701 insertions(+), 16 deletions(-)
+ create mode 100644 src/Main/ExitPath.h
+
+diff --git a/src/Main/ExitPath.h b/src/Main/ExitPath.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4805e213daa3322ea581e2ae7c2cd1d8aad1e933
+--- /dev/null
++++ b/src/Main/ExitPath.h
+@@ -0,0 +1,548 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   This file is part of the FreeCAD CAx development system.              *
++ *                                                                         *
++ *   This program is free software; you can redistribute it and/or modify  *
++ *   it under the terms of the GNU Library General Public License (LGPL)   *
++ *   as published by the Free Software Foundation; either version 2 of     *
++ *   the License, or (at your option) any later version.                   *
++ *   for detail see the LICENCE text file.                                 *
++ ***************************************************************************/
++
++// One exit path for the FreeCAD executables (FreeCAD, FreeCADCmd).
++//
++// If Python is still initialised when the process calls exit(), the static destructors of the loaded DLLs
++// (shiboken's binding manager, Qt's global objects, FreeCAD's registries of Python objects) touch Python objects
++// that nobody released, and the process aborts. The normal end of main() finalises Python in
++// App::Application::destruct() and never had this problem.
++//
++// exitProcess(code, wait) is the one way main() leaves early (sys.exit() from a script, a macro, the -t test
++// runner or a reported SystemExit; unhandled exceptions; start-up errors): it finalises Python exactly once and
++// then calls exit(). The finalisation runs BEFORE exit(), on purpose: Py_Finalize() waits for Python threads
++// (Python semantics; bounded on error exits, see below), and such a thread may still load a DLL or
++// first-initialise a C++ static with a destructor. Both register with the C runtime (register_onexit_function),
++// which takes the C runtime's exit lock - the lock exit() holds while it runs the atexit functions. Finalising
++// inside exit() would therefore deadlock with such a thread; before exit() the thread simply finishes.
++//
++// Python's finalisation has two parts (CPython 3.14 Python/pylifecycle.c _Py_Finalize()).
++// - The EXIT PHASE waits: for the non-daemon threads of the main interpreter (threading._shutdown), for pending
++//   calls, for the Python atexit functions, and for every sub-interpreter still open (finalize_subinterpreters() ->
++//   Py_EndInterpreter(), which waits for that interpreter's own threads and runs its atexit functions). Then
++//   CPython marks the runtime as finalizing (_PyRuntimeState_SetFinalizing(), visible through Py_IsFinalizing()).
++// - The TEARDOWN follows. It waits for no thread, but it still runs Python code on the main thread: it clears the
++//   frames of the other threads, then PyGC_Collect() and finalize_modules() call __del__ methods and weakref
++//   callbacks. From Py_IsFinalizing() on, every other Python thread that tries to take the GIL is trapped for good
++//   (PyThread_hang_thread). A finalizer that waits for a lock such a thread holds (a daemon worker holding a
++//   logging handler's lock, for example) therefore waits forever: the finalizer deadlock of garbage-collected
++//   runtimes that run finalizers on the collecting thread (Boehm, POPL 2003). python.exe hangs the same way.
++// Either part may never end.
++//
++// Waiting (decision D-030r3-2, whole finalisation since round 5). A SystemExit (sys.exit() in a script, a macro,
++// the console, the -t test runner) follows Python semantics, as python.exe and FreeCAD's own normal end do: the exit
++// waits for the whole finalisation, however long. FreeCAD's own error exits (an exception that ended the run phase,
++// start-up errors, program options) never finalised Python before this exit path: there the WHOLE finalisation is
++// bounded by finalisationBound (decision D-030r5-1). A watchdog thread checks, when the bound has passed, where
++// the finalisation is:
++// - still in the exit phase (!Py_IsFinalizing(): a lock-free read that needs neither the GIL nor a thread state):
++//   the process leaves as FreeCAD did before this exit path, exit(code) with Python alive;
++// - in the teardown: exit() would run the executable's atexit functions next to a half torn-down interpreter, and
++//   Windows' ExitProcess would kill the main thread in the middle of the teardown and then run the DLLs' static
++//   destructors on it. The watchdog therefore ends the process without running anything more: it flushes the C
++//   streams (bounded, see endProcessNow()) and calls TerminateProcess with the exit code.
++// Residual window of the first case (decision D-030r5-2): the main thread may enter the teardown between the
++// watchdog's check and exit(). The watchdog checks again right before exit() and once more inside exit()
++// (finalizePythonAtExit(), the first atexit function to see the watchdog's exit), and ends the process with
++// TerminateProcess if the teardown has begun. What remains is the time between that last check and ExitProcess
++// (the executable's static destructors registered before main() and the C runtime's stream flush); ExitProcess
++// terminates the main thread before any DLL receives DLL_PROCESS_DETACH, so no DLL destructor runs concurrently
++// with the teardown.
++//
++// installExitPath() also registers finalizePythonAtExit() with the C runtime, as a fallback for exit() callers
++// outside main() (plug-ins, third-party code). It runs under the exit lock, so it never waits for a thread that
++// Python's exit phase would join: when one is still running - a non-daemon thread of the main interpreter or any
++// thread of a sub-interpreter - it leaves Python alone and says so (the behaviour of FreeCAD before this exit
++// path). Otherwise it finalises, and the whole finalisation is bounded as above; a watchdog cannot call exit()
++// there (the exit lock is held by the exiting thread), so on expiry it ends the process directly (TerminateProcess;
++// the C runtime's _exit() takes the same exit lock) with exit code 1, because an atexit function cannot see the
++// code the foreign exit() was called with (decision D-030r4-3). It also leaves Python alone while the GUI runs
++// (markGuiRunning()): windows, workbenches and FreeCADGui's registries of Python objects are alive then, and their
++// destructors, which run after the fallback, would call into a finalised interpreter (measured: Access violation in
++// ~WorkbenchManipulatorPython -> PyGILState_Ensure).
++// Remaining limitation of the fallback: taking the GIL there waits for a thread that holds the GIL while it is
++// itself blocked on the exit lock; this needs a foreign exit() on the main thread while a Python thread
++// first-initialises a C++ static, and is not reachable through FreeCAD's own exit paths.
++//
++// Threads of sub-interpreters are found by walking the interpreters and their thread states with CPython's public
++// API (PyInterpreterState_Head/Next, PyInterpreterState_ThreadHead, PyThreadState_Next), as faulthandler does.
++// CPython walks these lists under an internal lock that the public API does not offer; a thread state that is
++// freed during the walk (a sub-interpreter thread that ends in exactly those microseconds) is the remaining window.
++// The public API does not say whether such a thread is a daemon thread (allowed in legacy sub-interpreters only,
++// and not joined by Py_EndInterpreter()), so the messages name them apart from the main interpreter's threads.
++//
++// Whether the main thread may finalise is decided by the thread state attached to it
++// (PyThreadState_GetUnchecked()), not by PyGILState_Check(): CPython switches the GIL-state check off for good
++// once any sub-interpreter has been created (PyGILState_Check() then returns 1 on every thread), which would make
++// every exit skip the finalisation.
++
++#ifndef FREECAD_MAIN_EXITPATH_H
++#define FREECAD_MAIN_EXITPATH_H
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <thread>
++
++#ifdef _WIN32
++# include <windows.h>
++#endif
++
++#include <Base/Console.h>
++#include <Base/Interpreter.h>
++
++namespace FreeCADMain
++{
++
++inline std::thread::id& exitPathMainThread()
++{
++    static std::thread::id id;
++    return id;
++}
++
++inline std::atomic<bool>& exitPathGuiRunning()
++{
++    static std::atomic<bool> running {false};
++    return running;
++}
++
++/// MainGui: the GUI (and every Python-holding GUI object) is alive between markGuiRunning(true) and (false).
++inline void markGuiRunning(bool running)
++{
++    exitPathGuiRunning().store(running);
++}
++
++/// Name of an OS thread as the system knows it (Python 3.14 gives every threading.Thread its name there), or
++/// "thread <id>" when it has none.
++inline std::string osThreadName(unsigned long nativeId)
++{
++    std::string name;
++#ifdef _WIN32
++    using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
++    // looked up at run time, as CPython does for SetThreadDescription: absent before Windows 10 1607
++    static auto getDescription = reinterpret_cast<GetThreadDescriptionFn>(
++        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"))
++    );
++    if (getDescription) {
++        if (HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(nativeId))) {
++            PWSTR wide = nullptr;
++            if (SUCCEEDED(getDescription(thread, &wide)) && wide) {
++                int size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
++                if (size > 1) {
++                    name.resize(static_cast<size_t>(size));
++                    WideCharToMultiByte(CP_UTF8, 0, wide, -1, name.data(), size, nullptr, nullptr);
++                    name.resize(static_cast<size_t>(size - 1));
++                }
++                LocalFree(wide);
++            }
++            CloseHandle(thread);
++        }
++    }
++#endif
++    return name.empty() ? "thread " + std::to_string(nativeId) : name;
++}
++
++/// Python threads still running at an exit (see the file comment): the main interpreter's non-daemon threads,
++/// which the exit phase joins, and the threads of sub-interpreters, which it joins unless they are daemon threads
++/// of a legacy sub-interpreter.
++struct PythonThreads
++{
++    int count {0};
++    int mainCount {0};
++    std::string mainNames;
++    int subCount {0};
++    std::string subNames;
++
++    void addMain(const std::string& name)
++    {
++        mainNames += (mainCount ? ", " : "") + name;
++        ++mainCount;
++        ++count;
++    }
++
++    void addSub(const std::string& name)
++    {
++        subNames += (subCount ? ", " : "") + name;
++        ++subCount;
++        ++count;
++    }
++
++    /// "N Python thread(s) that are still running: a, b" plus the sub-interpreter threads, worded so that it
++    /// never claims a wait the exit phase does not do.
++    std::string describe() const
++    {
++        std::string text;
++        if (mainCount) {
++            text = std::to_string(mainCount) + " Python thread(s) that are still running: " + mainNames;
++        }
++        if (subCount) {
++            text += (mainCount ? "; and for " : "") + std::to_string(subCount)
++                + " thread(s) still running in sub-interpreters (not waited for if they are daemon threads of a "
++                  "legacy sub-interpreter): "
++                + subNames;
++        }
++        return text;
++    }
++};
++
++/// Main interpreter: the non-daemon threading threads other than the main thread (threading._shutdown joins them;
++/// daemon threads are not waited for). Adds their native ids to 'seen'. Needs the main interpreter's GIL.
++inline void addMainInterpreterThreads(PythonThreads& threads, std::set<unsigned long>& seen)
++{
++    PyObject* modName = PyUnicode_FromString("threading");
++    PyObject* threading = modName ? PyImport_GetModule(modName) : nullptr;  // only if it was imported
++    Py_XDECREF(modName);
++    if (!threading) {
++        PyErr_Clear();
++        return;
++    }
++    PyObject* mainThread = PyObject_CallMethod(threading, "main_thread", nullptr);
++    PyObject* all = PyObject_CallMethod(threading, "enumerate", nullptr);
++    PyObject* seq = all ? PySequence_Fast(all, "threading.enumerate()") : nullptr;
++    for (Py_ssize_t i = 0, n = seq ? PySequence_Fast_GET_SIZE(seq) : 0; i < n; ++i) {
++        PyObject* t = PySequence_Fast_GET_ITEM(seq, i);  // borrowed
++        if (t == mainThread) {
++            continue;
++        }
++        PyObject* daemon = PyObject_GetAttrString(t, "daemon");
++        PyObject* alive = PyObject_CallMethod(t, "is_alive", nullptr);
++        PyObject* name = PyObject_GetAttrString(t, "name");
++        PyObject* nativeId = PyObject_GetAttrString(t, "native_id");
++        if (daemon && alive && PyObject_IsTrue(daemon) == 0 && PyObject_IsTrue(alive) == 1) {
++            const char* s = name ? PyUnicode_AsUTF8(name) : nullptr;
++            threads.addMain(s ? s : "?");
++            if (nativeId && PyLong_Check(nativeId)) {
++                seen.insert(PyLong_AsUnsignedLong(nativeId));
++            }
++        }
++        Py_XDECREF(daemon);
++        Py_XDECREF(alive);
++        Py_XDECREF(name);
++        Py_XDECREF(nativeId);
++        PyErr_Clear();
++    }
++    Py_XDECREF(seq);
++    Py_XDECREF(all);
++    Py_XDECREF(mainThread);
++    Py_DECREF(threading);
++    PyErr_Clear();
++}
++
++/// Sub-interpreters: every thread state bound to another OS thread. Py_EndInterpreter() waits for such a thread's
++/// end when it is a non-daemon threading thread; CPython's isolated sub-interpreters (concurrent.interpreters)
++/// allow no daemon threads, and for legacy ones the public API does not tell, so each is counted. Threads already
++/// counted for the main interpreter (a worker of an InterpreterPoolExecutor running in a sub-interpreter) are not
++/// counted twice.
++inline void addSubInterpreterThreads(PythonThreads& threads, std::set<unsigned long>& seen)
++{
++    PyInterpreterState* mainInterp = PyInterpreterState_Main();
++    const unsigned long self = PyThread_get_thread_ident();
++    for (PyInterpreterState* interp = PyInterpreterState_Head(); interp; interp = PyInterpreterState_Next(interp)) {
++        if (interp == mainInterp) {
++            continue;
++        }
++        for (PyThreadState* ts = PyInterpreterState_ThreadHead(interp); ts; ts = PyThreadState_Next(ts)) {
++            if (ts->thread_id == 0 || ts->thread_id == self) {
++                continue;  // not bound to a thread, or bound to this one (nothing to wait for)
++            }
++            if (!seen.insert(ts->native_thread_id).second) {
++                continue;
++            }
++            const long long id = PyInterpreterState_GetID(interp);
++            PyErr_Clear();
++            threads.addSub(osThreadName(ts->native_thread_id) + " (sub-interpreter " + std::to_string(id) + ")");
++        }
++    }
++}
++
++/// The Python threads, of every interpreter, still running at an exit. Must be called with Python initialised and
++/// without the GIL.
++inline PythonThreads pythonThreadsExitWaitsFor()
++{
++    PythonThreads threads;
++    std::set<unsigned long> seen;
++    PyGILState_STATE gil = PyGILState_Ensure();
++    addMainInterpreterThreads(threads, seen);
++    addSubInterpreterThreads(threads, seen);
++    PyErr_Clear();
++    PyGILState_Release(gil);
++    return threads;
++}
++
++/// The Python thread state attached to the calling thread, or null when this thread does not run Python code.
++/// Independent of PyGILState_Check(), which CPython disables for good once a sub-interpreter exists.
++inline PyThreadState* attachedPythonThreadState()
++{
++#if PY_VERSION_HEX >= 0x030D0000
++    return PyThreadState_GetUnchecked();
++#else
++    return _PyThreadState_UncheckedGet();
++#endif
++}
++
++/// True when this thread may finalise Python: Python is initialised, this is the main thread and it does not run
++/// Python code (no thread state of any interpreter is attached to it).
++inline bool mayFinalizePython()
++{
++    return Py_IsInitialized()  // else: the normal end of main() or Python's own Py_Exit() already did it
++        && std::this_thread::get_id() == exitPathMainThread()  // another thread: main may still run Python
++        && attachedPythonThreadState() == nullptr;  // called from inside Python code, which holds the interpreter
++}
++
++/// True once CPython has left the exit phase (joins, atexit functions, sub-interpreters) and tears the interpreter
++/// down. Lock-free; needs neither the GIL nor a thread state. Stays true after Py_Finalize() has returned.
++inline bool pythonPastExitPhase()
++{
++#if PY_VERSION_HEX >= 0x030D0000
++    return Py_IsFinalizing() != 0;
++#else
++    return _Py_IsFinalizing() != 0;
++#endif
++}
++
++/// How an early exit treats Python's finalisation (see the file comment).
++enum class ThreadWait
++{
++    Join,     ///< SystemExit: Python semantics, wait for the whole finalisation
++    Bounded,  ///< FreeCAD's own error exits: wait at most finalisationBound, then leave as before this exit path
++};
++
++/// Bound of the whole finalisation (exit phase + teardown) for ThreadWait::Bounded and for the fallback (decisions
++/// D-030r3-2 and D-030r5-1, changeable): about three times the longest legitimate finalisation measured at an error
++/// exit under full machine load (a non-daemon thread importing a FreeCAD module while the exit waits: 16.2 s wall at
++/// 100 % CPU against 7.5 s unloaded, review R-030 r2 member cmdexcthr; x3 of the ~9 s by which the load stretched
++/// it, rounded to 30 s). That measurement is the wall time of the whole error exit, teardown included.
++constexpr std::chrono::seconds finalisationBound {30};
++
++/// How long the watchdog lets the C streams flush before it ends the process (see endProcessNow()): a flush of
++/// buffered stdout/stderr text takes milliseconds; the bound only covers a stream whose lock is never released.
++constexpr std::chrono::milliseconds endFlushBound {2000};
++
++/// How the watchdog ends the process when the bound has passed in the exit phase.
++enum class WatchdogEnd
++{
++    Exit,       ///< exit(code): the exiting thread is outside exit() (exitProcess)
++    Terminate,  ///< end the process directly: the exiting thread holds the C runtime's exit lock (fallback)
++};
++
++/// One line to stderr without the C runtime's stream lock (the main thread may hold it while it is stuck).
++inline void writeStderrLine(const char* text)
++{
++#ifdef _WIN32
++    if (HANDLE err = GetStdHandle(STD_ERROR_HANDLE); err && err != INVALID_HANDLE_VALUE) {
++        DWORD written = 0;
++        WriteFile(err, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
++    }
++#else
++    std::fputs(text, stderr);
++    std::fflush(stderr);
++#endif
++}
++
++/// Ends the process with 'code' without running anything more of it: no atexit function, no static destructor, no
++/// DLL detach code (they would run next to a half torn-down interpreter). The C streams are flushed first by a
++/// helper thread, so that buffered output is not lost; the watchdog waits for that at most endFlushBound, because a
++/// stream lock may be held by the stuck main thread.
++[[noreturn]] inline void endProcessNow(int code)
++{
++    auto flushed = std::make_shared<std::atomic<bool>>(false);
++    try {
++        std::thread([flushed]() {
++            std::fflush(nullptr);
++            flushed->store(true);
++        }).detach();
++    }
++    catch (...) {
++    }
++    const auto until = std::chrono::steady_clock::now() + endFlushBound;
++    while (!flushed->load() && std::chrono::steady_clock::now() < until) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    }
++#ifdef _WIN32
++    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
++#endif
++    std::_Exit(code);
++}
++
++/// Set by the watchdog right before it calls exit(code) (see finalizePythonAtExit()).
++inline std::atomic<bool>& watchdogExitStarted()
++{
++    static std::atomic<bool> started {false};
++    return started;
++}
++
++inline std::atomic<int>& watchdogExitCode()
++{
++    static std::atomic<int> code {0};
++    return code;
++}
++
++constexpr const char* teardownExpiredMessage =
++    "Python's finalisation is still in its teardown (finalizers, weakref callbacks) after the exit bound: ending "
++    "the process\n";
++
++/// State shared by the exiting main thread and its watchdog.
++struct BoundedExitState
++{
++    std::mutex mutex;
++    std::condition_variable changed;
++    bool finalized {false};
++};
++
++inline void markFinalized(BoundedExitState& state)
++{
++    {
++        std::lock_guard<std::mutex> lock(state.mutex);
++        state.finalized = true;
++    }
++    state.changed.notify_all();
++}
++
++/// Starts the watchdog of a bounded finalisation. It never touches Python (other than the lock-free
++/// Py_IsFinalizing()) or the console: the main thread is inside Py_Finalize(), and GUI console observers are not
++/// thread-safe. It writes one line to stderr when it ends the process.
++inline std::shared_ptr<BoundedExitState> startFinalisationWatchdog(int code, WatchdogEnd end)
++{
++    auto state = std::make_shared<BoundedExitState>();
++    std::thread([state, code, end]() {
++        std::unique_lock<std::mutex> lock(state->mutex);
++        if (state->changed.wait_for(lock, finalisationBound, [&state]() { return state->finalized; })) {
++            return;
++        }
++        lock.unlock();
++        if (!pythonPastExitPhase()) {
++            char line[200];
++            std::snprintf(
++                line,
++                sizeof(line),
++                "Python's exit phase (threads, atexit functions, sub-interpreters) still runs after %lld s: leaving "
++                "without finalising Python\n",
++                static_cast<long long>(finalisationBound.count())
++            );
++            writeStderrLine(line);
++            if (end == WatchdogEnd::Exit) {
++                watchdogExitCode().store(code);
++                watchdogExitStarted().store(true);
++                if (!pythonPastExitPhase()) {
++                    // the fallback inside exit() leaves Python alone on this thread (mayFinalizePython()) and
++                    // checks once more for the teardown (D-030r5-2)
++                    std::exit(code);
++                }
++            }
++            else {
++                endProcessNow(code);  // fallback: the exiting thread holds the exit lock
++            }
++        }
++        {
++            std::lock_guard<std::mutex> relock(state->mutex);
++            if (state->finalized) {
++                return;  // Py_Finalize() returned in the meantime: the exit goes on normally
++            }
++        }
++        writeStderrLine(teardownExpiredMessage);
++        endProcessNow(code);
++    }).detach();
++    return state;
++}
++
++/// Finalises Python before the process leaves (see the file comment). The Python threads still running are named
++/// in the log first, so that a thread that never ends is visible instead of looking like a hang. Nothing is printed
++/// when no such thread runs.
++inline void finalizePythonBeforeExit(int code, ThreadWait wait)
++{
++    if (!mayFinalizePython()) {
++        return;
++    }
++    if (wait == ThreadWait::Join) {
++        const PythonThreads threads = pythonThreadsExitWaitsFor();
++        if (threads.count) {
++            Base::Console().warning("Exit waits for {}\n", threads.describe());
++        }
++        Base::Interpreter().finalize();
++        return;
++    }
++    // The watchdog starts first: the count below takes the GIL, which is part of the bounded wait too.
++    auto state = startFinalisationWatchdog(code, WatchdogEnd::Exit);
++    const PythonThreads threads = pythonThreadsExitWaitsFor();
++    if (threads.count) {
++        Base::Console().warning(
++            "Exit waits up to {} s for {}. After that it leaves without finalising Python\n",
++            static_cast<long long>(finalisationBound.count()),
++            threads.describe()
++        );
++    }
++    Base::Interpreter().finalize();
++    markFinalized(*state);
++}
++
++/// The one way main() leaves early: finalise Python outside the C runtime's exit lock, then exit().
++[[noreturn]] inline void exitProcess(int code, ThreadWait wait)
++{
++    finalizePythonBeforeExit(code, wait);
++    std::exit(code);
++}
++
++/// Exit code the fallback's watchdog ends the process with (decision D-030r4-3, changeable): an atexit function does
++/// not see the code a foreign exit() was called with, so a foreign exit whose finalisation is still blocked after
++/// the bound ends with the conventional failure code instead of hanging.
++constexpr int foreignExitWatchdogCode = 1;
++
++/// Fallback for an exit() that did not come through exitProcess() (runs inside exit(), under the C runtime's exit
++/// lock, before the DLLs' static destructors). Never waits for a thread there, and bounds the rest of the
++/// finalisation (see the file comment).
++inline void finalizePythonAtExit()
++{
++    if (watchdogExitStarted().load() && std::this_thread::get_id() != exitPathMainThread()
++        && pythonPastExitPhase()) {
++        // the watchdog's exit(): the main thread entered the teardown after the watchdog's check (D-030r5-2)
++        writeStderrLine(teardownExpiredMessage);
++        endProcessNow(watchdogExitCode().load());
++    }
++    if (!mayFinalizePython()) {
++        return;
++    }
++    if (exitPathGuiRunning().load()) {
++        Base::Console().log("exit() was called while the GUI runs: Python is left to the C runtime\n");
++        return;
++    }
++    const PythonThreads threads = pythonThreadsExitWaitsFor();
++    if (threads.count) {
++        Base::Console().warning(
++            "exit() was called outside FreeCAD's exit path while {} Python thread(s) still run: {}. Python is not "
++            "finalised: waiting for them inside exit() could hang the process\n",
++            threads.count,
++            threads.mainNames + (threads.mainCount && threads.subCount ? ", " : "") + threads.subNames
++        );
++        return;
++    }
++    auto state = startFinalisationWatchdog(foreignExitWatchdogCode, WatchdogEnd::Terminate);
++    Base::Interpreter().finalize();
++    markFinalized(*state);
++}
++
++/// Call first thing in main().
++inline void installExitPath()
++{
++    exitPathMainThread() = std::this_thread::get_id();
++    std::atexit(&finalizePythonAtExit);
++}
++
++}  // namespace FreeCADMain
++
++#endif  // FREECAD_MAIN_EXITPATH_H
+diff --git a/src/Main/MainCmd.cpp b/src/Main/MainCmd.cpp
+index 207d5c312e7505c3b3ce575dceca9071e63dfd58..6ae5806ba8855c9e3702af5328ac9ad3fa1a15f3 100644
+--- a/src/Main/MainCmd.cpp
++++ b/src/Main/MainCmd.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2008 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -45,6 +46,8 @@
+ #include <App/Application.h>
+ #include <App/ProgramInformation.h>
+ 
++#include "ExitPath.h"
++
+ using App::Application;
+ using Base::Console;
+ 
+@@ -56,6 +59,8 @@ const auto sBanner = std::format(
+ 
+ int main(int argc, char** argv)
+ {
++    FreeCADMain::installExitPath();  // main() leaves through exitProcess(); fallback for foreign exit()
++
+     // Make sure that we use '.' as decimal point
+     setlocale(LC_ALL, "");
+     setlocale(LC_NUMERIC, "C");
+@@ -93,7 +98,7 @@ int main(int argc, char** argv)
+     }
+     catch (const Base::UnknownProgramOption& e) {
+         std::cerr << e.what();
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (const Base::ProgramInformation& e) {
+         if (std::strcmp(e.what(), App::ProgramInformation::verboseVersionEmitMessage) == 0) {
+@@ -108,7 +113,7 @@ int main(int argc, char** argv)
+         else {
+             std::cout << e.what();
+         }
+-        exit(0);
++        FreeCADMain::exitProcess(0, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (const Base::Exception& e) {
+         std::string appName = App::Application::getExecutableName();
+@@ -127,14 +132,14 @@ int main(int argc, char** argv)
+             std::cout << "\nPlease contact the application's support team for more information.";
+         }
+         std::cout << std::endl;
+-        exit(100);
++        FreeCADMain::exitProcess(100, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (...) {
+         std::string appName = App::Application::getExecutableName();
+         std::cout << "Unknown runtime error occurred while initializing " << appName << ".\n\n";
+         std::cout << "Please contact the application's support team for more information.";
+         std::cout << std::endl;
+-        exit(101);
++        FreeCADMain::exitProcess(101, FreeCADMain::ThreadWait::Bounded);
+     }
+ 
+     // Run phase ===========================================================
+@@ -142,15 +147,16 @@ int main(int argc, char** argv)
+         Application::runApplication();
+     }
+     catch (const Base::SystemExitException& e) {
+-        exit(e.getExitCode());
++        // Python is finalised before exit() (ExitPath.h)
++        FreeCADMain::exitProcess(e.getExitCode(), FreeCADMain::ThreadWait::Join);
+     }
+     catch (const Base::Exception& e) {
+         e.reportException();
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (...) {
+         Console().error("Application unexpectedly terminated\n");
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+ 
+     // Destruction phase ===========================================================
+diff --git a/src/Main/MainGui.cpp b/src/Main/MainGui.cpp
+index fba42a625831b006721f5e259ef8110c928f098c..00aa26f5e37bad1d23be45a4d90cb3cb0441666a 100644
+--- a/src/Main/MainGui.cpp
++++ b/src/Main/MainGui.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2008 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -55,9 +56,132 @@
+ #include <Gui/Application.h>
+ #include <Gui/ProgramInformation.h>
+ 
++#include <atomic>
++#include <cstring>
++#include <memory>
++
++#include <QCoreApplication>
++#include <QMetaObject>
++
++#include "ExitPath.h"
++
+ 
+ void PrintInitHelp();
+ 
++namespace
++{
++// ---------------------------------------------------------------------------------------------
++// SystemExit reported by PyErr_Print() while the GUI runs.
++//
++// Python code called from C++ that does not handle the exception itself - a PySide slot, a Qt
++// virtual overridden in Python (eventFilter, QThread.run, ...), a FreeCAD callback such as a
++// Python workbench's ContextMenu - ends with the caller reporting the error through
++// PyErr_Print(). For a SystemExit, CPython's PyErr_Print() does not report: it calls Py_Exit(),
++// which finalises Python in the middle of the event loop, with every window, document and
++// Python-holding FreeCAD object still alive, and then exit(): the DLL static destructors then
++// run into the finalised interpreter and the process aborts ("Abnormal program termination").
++//
++// While the GUI runs, such a SystemExit takes FreeCAD's own route instead, the one a SystemExit
++// raised in any Qt event handler takes (GUIApplication::notify): the event loop is asked to exit
++// with the code, runApplication() unwinds the GUI and main() leaves through the exit path
++// (ExitPath.h), which finalises Python before exit().
++//
++// Mechanism (CPython): with PyConfig 'inspect' set, PyErr_Print() does not call Py_Exit() for a
++// SystemExit (the rule of the -i flag) and reports it like any other exception. The report first
++// raises the audit event 'sys.excepthook'; this hook takes the SystemExit over there, and a
++// RuntimeError raised by an audit hook suppresses the traceback (documented for sys.excepthook).
++// An audit hook, unlike sys.excepthook itself, cannot be replaced by Python code.
++std::atomic<bool> routeReportedSystemExit {false};
++std::atomic<bool> reportedSystemExit {false};
++std::atomic<int> reportedExitCode {0};
++
++int reportedSystemExitHook(const char* event, PyObject* args, void* /*userData*/)
++{
++    if (!routeReportedSystemExit.load() || std::strcmp(event, "sys.excepthook") != 0) {
++        return 0;
++    }
++    // args = (hook, type, value, traceback) of the exception PyErr_Print() reports
++    PyObject* type = PyTuple_Check(args) && PyTuple_Size(args) == 4 ? PyTuple_GetItem(args, 1)
++                                                                     : nullptr;
++    if (!type || !PyType_Check(type)
++        || !PyType_IsSubtype(
++            reinterpret_cast<PyTypeObject*>(type),
++            reinterpret_cast<PyTypeObject*>(PyExc_SystemExit)
++        )) {
++        return 0;
++    }
++    PyObject* value = PyTuple_GetItem(args, 2);
++    PyObject* traceback = PyTuple_GetItem(args, 3);
++    if (traceback == Py_None) {
++        traceback = nullptr;
++    }
++    Py_INCREF(type);
++    Py_XINCREF(value);
++    Py_XINCREF(traceback);
++    PyErr_Restore(type, value, traceback);
++    // exit code and message exactly as for every other SystemExit in FreeCAD
++    auto request = std::make_shared<Base::SystemExitException>();
++    PyErr_Clear();
++    reportedExitCode.store(static_cast<int>(request->getExitCode()));
++    reportedSystemExit.store(true);
++    if (QCoreApplication* app = QCoreApplication::instance()) {
++        // Delivered by the event loop on the main thread, also when the SystemExit was reported
++        // by a worker thread or before the loop runs. GUIApplication::notify() handles it like
++        // a SystemExit raised in any other event handler.
++        QMetaObject::invokeMethod(
++            app,
++            [request]() { throw Base::SystemExitException(*request); },
++            Qt::QueuedConnection
++        );
++    }
++    PyErr_SetString(PyExc_RuntimeError, "SystemExit is handled by FreeCAD");
++    return -1;
++}
++
++/// Routes reported SystemExits while the GUI application runs (the lifetime of this object) and marks that time for
++/// the exit path's fallback (ExitPath.h).
++class ReportedSystemExitRoute
++{
++public:
++    ReportedSystemExitRoute()
++    {
++        FreeCADMain::markGuiRunning(true);
++#if PY_VERSION_HEX >= 0x030E0000  // PyConfig_Set()
++        static bool hookAdded = false;
++        PyGILState_STATE gil = PyGILState_Ensure();
++        if (!hookAdded) {
++            hookAdded = PySys_AddAuditHook(&reportedSystemExitHook, nullptr) == 0;
++        }
++        PyObject* on = PyLong_FromLong(1);
++        if (hookAdded && on && PyConfig_Set("inspect", on) == 0) {
++            routeReportedSystemExit.store(true);
++        }
++        Py_XDECREF(on);
++        PyErr_Clear();
++        PyGILState_Release(gil);
++#endif
++    }
++    ~ReportedSystemExitRoute()
++    {
++#if PY_VERSION_HEX >= 0x030E0000
++        if (routeReportedSystemExit.exchange(false) && Py_IsInitialized()) {
++            PyGILState_STATE gil = PyGILState_Ensure();
++            PyObject* off = PyLong_FromLong(0);
++            if (off) {
++                PyConfig_Set("inspect", off);
++            }
++            Py_XDECREF(off);
++            PyErr_Clear();
++            PyGILState_Release(gil);
++        }
++#endif
++        FreeCADMain::markGuiRunning(false);
++    }
++    ReportedSystemExitRoute(const ReportedSystemExitRoute&) = delete;
++    ReportedSystemExitRoute& operator=(const ReportedSystemExitRoute&) = delete;
++};
++}  // namespace
++
+ const auto sBanner = std::format(
+     "(C) 2001-{} FreeCAD contributors\n"
+     "FreeCAD is free and open-source software licensed under the terms of LGPL2+ license.\n\n",
+@@ -147,6 +271,8 @@ static void displayCritical(const QString& msg, bool preformatted = true)
+ 
+ int main(int argc, char** argv)
+ {
++    FreeCADMain::installExitPath();  // main() leaves through exitProcess(); fallback for foreign exit()
++
+ #if defined(FC_OS_LINUX) || defined(FC_OS_BSD)
+     setlocale(LC_ALL, "");       // use native environment settings
+     setlocale(LC_NUMERIC, "C");  // except for numbers to not break XML import
+@@ -272,7 +398,7 @@ int main(int argc, char** argv)
+         QApplication app(argc, argv);
+         QString msg = QString::fromLatin1(e.what());
+         displayCritical(msg);
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (const Base::ProgramInformation& e) {
+         QApplication app(argc, argv);
+@@ -282,7 +408,7 @@ int main(int argc, char** argv)
+         else {
+             displayInfo(e.what());
+         }
+-        exit(0);
++        FreeCADMain::exitProcess(0, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (const Base::Exception& e) {
+         // Popup an own dialog box instead of that one of Windows
+@@ -315,7 +441,7 @@ int main(int argc, char** argv)
+         }
+ 
+         displayCritical(msg, false);
+-        exit(100);
++        FreeCADMain::exitProcess(100, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (...) {
+         // Popup an own dialog box instead of that one of Windows
+@@ -327,7 +453,7 @@ int main(int argc, char** argv)
+         )
+                           .arg(appName);
+         displayCritical(msg, false);
+-        exit(101);
++        FreeCADMain::exitProcess(101, FreeCADMain::ThreadWait::Bounded);
+     }
+ 
+     // Run phase ===========================================================
+@@ -340,6 +466,7 @@ int main(int argc, char** argv)
+ 
+     try {
+         if (inGuiMode()) {
++            ReportedSystemExitRoute route;
+             Gui::Application::runApplication();
+         }
+         else {
+@@ -347,19 +474,22 @@ int main(int argc, char** argv)
+         }
+     }
+     catch (const Base::SystemExitException& e) {
+-        exit(e.getExitCode());
++        // sys.exit() (the -t test runner, the Python console, a macro, a reported SystemExit)
++        // leaves the event loop through this exception. Python is finalised before exit(), as the
++        // normal end of main() does (ExitPath.h).
++        FreeCADMain::exitProcess(e.getExitCode(), FreeCADMain::ThreadWait::Join);
+     }
+     catch (const Base::Exception& e) {
+         e.reportException();
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (const std::exception& e) {
+         Base::Console().error("Application unexpectedly terminated: {}\n", e.what());
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+     catch (...) {
+         Base::Console().error("Application unexpectedly terminated\n");
+-        exit(1);
++        FreeCADMain::exitProcess(1, FreeCADMain::ThreadWait::Bounded);
+     }
+ 
+     std::cout.rdbuf(oldcout);
+@@ -374,5 +504,6 @@ int main(int argc, char** argv)
+ 
+     Base::Console().log("{} completely terminated\n", App::Application::getExecutableName());
+ 
+-    return 0;
++    // a SystemExit reported after the event loop had ended (while the GUI was torn down) keeps its code
++    return reportedSystemExit.load() ? reportedExitCode.load() : 0;
+ }

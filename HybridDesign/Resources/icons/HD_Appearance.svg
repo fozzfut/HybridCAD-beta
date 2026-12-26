@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <radialGradient id="core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="0.12" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="0.4" stop-color="#FFFFFF" stop-opacity="0.2"/>
+      <stop offset="0.7" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path d="M32 32 L32.00 4.00 A28 28 0 0 1 37.44 4.53 Z" fill="#E6CA40"/>
+  <path d="M32 32 L36.86 4.43 A28 28 0 0 1 42.13 5.89 Z" fill="#E6E640"/>
+  <path d="M32 32 L41.58 5.69 A28 28 0 0 1 46.50 8.05 Z" fill="#CAE640"/>
+  <path d="M32 32 L46.00 7.75 A28 28 0 0 1 50.44 10.93 Z" fill="#AEE640"/>
+  <path d="M32 32 L50.00 10.55 A28 28 0 0 1 53.82 14.46 Z" fill="#93E640"/>
+  <path d="M32 32 L53.45 14.00 A28 28 0 0 1 56.54 18.51 Z" fill="#77E640"/>
+  <path d="M32 32 L56.25 18.00 A28 28 0 0 1 58.51 22.98 Z" fill="#5CE640"/>
+  <path d="M32 32 L58.31 22.42 A28 28 0 0 1 59.67 27.72 Z" fill="#40E640"/>
+  <path d="M32 32 L59.57 27.14 A28 28 0 0 1 59.99 32.59 Z" fill="#40E65C"/>
+  <path d="M32 32 L60.00 32.00 A28 28 0 0 1 59.47 37.44 Z" fill="#40E677"/>
+  <path d="M32 32 L59.57 36.86 A28 28 0 0 1 58.11 42.13 Z" fill="#40E693"/>
+  <path d="M32 32 L58.31 41.58 A28 28 0 0 1 55.95 46.50 Z" fill="#40E6AE"/>
+  <path d="M32 32 L56.25 46.00 A28 28 0 0 1 53.07 50.44 Z" fill="#40E6CA"/>
+  <path d="M32 32 L53.45 50.00 A28 28 0 0 1 49.54 53.82 Z" fill="#40E6E6"/>
+  <path d="M32 32 L50.00 53.45 A28 28 0 0 1 45.49 56.54 Z" fill="#40CAE6"/>
+  <path d="M32 32 L46.00 56.25 A28 28 0 0 1 41.02 58.51 Z" fill="#40AEE6"/>
+  <path d="M32 32 L41.58 58.31 A28 28 0 0 1 36.28 59.67 Z" fill="#4093E6"/>
+  <path d="M32 32 L36.86 59.57 A28 28 0 0 1 31.41 59.99 Z" fill="#4077E6"/>
+  <path d="M32 32 L32.00 60.00 A28 28 0 0 1 26.56 59.47 Z" fill="#405CE6"/>
+  <path d="M32 32 L27.14 59.57 A28 28 0 0 1 21.87 58.11 Z" fill="#4040E6"/>
+  <path d="M32 32 L22.42 58.31 A28 28 0 0 1 17.50 55.95 Z" fill="#5C40E6"/>
+  <path d="M32 32 L18.00 56.25 A28 28 0 0 1 13.56 53.07 Z" fill="#7740E6"/>
+  <path d="M32 32 L14.00 53.45 A28 28 0 0 1 10.18 49.54 Z" fill="#9340E6"/>
+  <path d="M32 32 L10.55 50.00 A28 28 0 0 1 7.46 45.49 Z" fill="#AE40E6"/>
+  <path d="M32 32 L7.75 46.00 A28 28 0 0 1 5.49 41.02 Z" fill="#CA40E6"/>
+  <path d="M32 32 L5.69 41.58 A28 28 0 0 1 4.33 36.28 Z" fill="#E640E6"/>
+  <path d="M32 32 L4.43 36.86 A28 28 0 0 1 4.01 31.41 Z" fill="#E640CA"/>
+  <path d="M32 32 L4.00 32.00 A28 28 0 0 1 4.53 26.56 Z" fill="#E640AE"/>
+  <path d="M32 32 L4.43 27.14 A28 28 0 0 1 5.89 21.87 Z" fill="#E64093"/>
+  <path d="M32 32 L5.69 22.42 A28 28 0 0 1 8.05 17.50 Z" fill="#E64077"/>
+  <path d="M32 32 L7.75 18.00 A28 28 0 0 1 10.93 13.56 Z" fill="#E6405C"/>
+  <path d="M32 32 L10.55 14.00 A28 28 0 0 1 14.46 10.18 Z" fill="#E64040"/>
+  <path d="M32 32 L14.00 10.55 A28 28 0 0 1 18.51 7.46 Z" fill="#E65C40"/>
+  <path d="M32 32 L18.00 7.75 A28 28 0 0 1 22.98 5.49 Z" fill="#E67740"/>
+  <path d="M32 32 L22.42 5.69 A28 28 0 0 1 27.72 4.33 Z" fill="#E69340"/>
+  <path d="M32 32 L27.14 4.43 A28 28 0 0 1 32.59 4.01 Z" fill="#E6AE40"/>
+  <circle cx="32" cy="32" r="28" fill="url(#core)"/>
+</svg>

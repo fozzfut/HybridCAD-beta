@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Draw: tests of TKGeomCert
+
+- Commands of Draw, the test program of OCCT, that check TKGeomCert.
+---
+ resources/DrawResources/DrawPlugin            |   1 +
+ src/Draw/TKGeomCertTest/CMakeLists.txt        |   3 +
+ src/Draw/TKGeomCertTest/EXTERNLIB.cmake       |  10 +
+ src/Draw/TKGeomCertTest/FILES.cmake           |   3 +
+ .../TKGeomCertTest/GeomCertTest/FILES.cmake   |   3 +
+ .../GeomCertTest/GeomCertTest.cxx             | 196 ++++++++++++++++++
+ .../GeomCertTest/GeomCertTest.hxx             |  13 ++
+ src/Draw/TKGeomCertTest/PACKAGES.cmake        |   2 +
+ src/Draw/TOOLKITS.cmake                       |   2 +
+ 9 files changed, 233 insertions(+)
+ create mode 100644 src/Draw/TKGeomCertTest/CMakeLists.txt
+ create mode 100644 src/Draw/TKGeomCertTest/EXTERNLIB.cmake
+ create mode 100644 src/Draw/TKGeomCertTest/FILES.cmake
+ create mode 100644 src/Draw/TKGeomCertTest/GeomCertTest/FILES.cmake
+ create mode 100644 src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.cxx
+ create mode 100644 src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.hxx
+ create mode 100644 src/Draw/TKGeomCertTest/PACKAGES.cmake
+
+diff --git a/resources/DrawResources/DrawPlugin b/resources/DrawResources/DrawPlugin
+index c14bbb8117f5519c6aac7dc83cf0e406330c7d8c..70531121b7219c4b83d5d921cfa4c6d1af72a420 100755
+--- a/resources/DrawResources/DrawPlugin
++++ b/resources/DrawResources/DrawPlugin
+@@ -40,6 +40,7 @@ XDE                : DATAEXCHANGEKERNEL, XDEDRAW, STEP, IGES, GLTF, OBJ, PLY, ST
+ ALL                : MODELING, OCAFKERNEL, DATAEXCHANGE
+ 
+ TOPTEST            : TKTopTest
++GEOMCERT           : TKGeomCertTest
+ DCAF               : TKDCAF
+ AISV               : TKViewerTest
+ GL                 : TKOpenGlTest
+diff --git a/src/Draw/TKGeomCertTest/CMakeLists.txt b/src/Draw/TKGeomCertTest/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ab024ac471dafd9b56fad7060542b39128d3e8d
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/CMakeLists.txt
+@@ -0,0 +1,3 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++project(TKGeomCertTest)
++OCCT_INCLUDE_CMAKE_FILE (adm/cmake/occt_toolkit)
+diff --git a/src/Draw/TKGeomCertTest/EXTERNLIB.cmake b/src/Draw/TKGeomCertTest/EXTERNLIB.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f18b3b5c1219ccb25bec2904b3f98086fc8ffbc
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/EXTERNLIB.cmake
+@@ -0,0 +1,10 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++set(OCCT_TKGeomCertTest_EXTERNAL_LIBS
++  TKernel
++  TKMath
++  TKG2d
++  TKG3d
++  TKBRep
++  TKGeomCertBRep
++  TKDraw
++)
+diff --git a/src/Draw/TKGeomCertTest/FILES.cmake b/src/Draw/TKGeomCertTest/FILES.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ef6167e56e01086687f72138decc13734ebeee8
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/FILES.cmake
+@@ -0,0 +1,3 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++set(OCCT_TKGeomCertTest_FILES_LOCATION "${CMAKE_CURRENT_LIST_DIR}")
++set(OCCT_TKGeomCertTest_FILES)
+diff --git a/src/Draw/TKGeomCertTest/GeomCertTest/FILES.cmake b/src/Draw/TKGeomCertTest/GeomCertTest/FILES.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9e89aa0601bd53b3d899caadff68f1d41855e73
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/GeomCertTest/FILES.cmake
+@@ -0,0 +1,3 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++set(OCCT_GeomCertTest_FILES_LOCATION "${CMAKE_CURRENT_LIST_DIR}")
++set(OCCT_GeomCertTest_FILES GeomCertTest.cxx GeomCertTest.hxx)
+diff --git a/src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.cxx b/src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.cxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c2b02b5db8605d791e0b0b1175026012be4e18f
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.cxx
+@@ -0,0 +1,196 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// Copyright (c) 2026. Distributed under LGPL-2.1 with the OCCT exception.
++#include <GeomCertTest.hxx>
++#include <GeomCertBRep_EdgeDeviation.hxx>
++#include <BRep_Tool.hxx>
++#include <DBRep.hxx>
++#include <Draw_Interpretor.hxx>
++#include <Draw_PluginMacro.hxx>
++#include <Geom_Curve.hxx>
++#include <Geom_Surface.hxx>
++#include <Geom2d_Curve.hxx>
++#include <Standard_Failure.hxx>
++#include <TCollection_AsciiString.hxx>
++#include <TopExp.hxx>
++#include <TopLoc_Location.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Edge.hxx>
++#include <TopoDS_Face.hxx>
++#include <TopoDS_Vertex.hxx>
++#include <NCollection_IndexedMap.hxx>
++#include <TopTools_ShapeMapHasher.hxx>
++#include <chrono>
++#include <cerrno>
++#include <cmath>
++#include <cstdlib>
++#include <exception>
++#include <iomanip>
++#include <limits>
++#include <sstream>
++#include <string>
++
++// A named (not anonymous) namespace: MSVC decorates anonymous namespaces with a hash of the
++// source path, which made the DLL depend on the checkout path (review r2). Internal linkage is
++// not needed: nothing here is exported.
++namespace GeomCertTest_Internal
++{
++const char* statusName(GeomCertBRep_DeviationStatus s)
++{
++  switch (s)
++  {
++    case GeomCertBRep_Deviation_Done: return "Done";
++    case GeomCertBRep_Deviation_BudgetExhausted: return "BudgetExhausted";
++    case GeomCertBRep_Deviation_MinWidthReached: return "MinWidthReached";
++    case GeomCertBRep_Deviation_Unsupported: return "Unsupported";
++    case GeomCertBRep_Deviation_MissingGeometry: return "MissingGeometry";
++    case GeomCertBRep_Deviation_InvalidRange: return "InvalidRange";
++    case GeomCertBRep_Deviation_DegenerateEdge: return "DegenerateEdge";
++    default: return "Unresolved";
++  }
++}
++
++//! Floating-point diagnostic only. Never used to replace a certified endpoint.
++double sampled23(const TopoDS_Edge& edge, const TopoDS_Face& face)
++{
++  TopLoc_Location lc, ls;
++  double ca = 0, cb = 0;
++  Handle(Geom_Curve) curve = BRep_Tool::Curve(edge, lc, ca, cb);
++  Handle(Geom_Surface) surface = BRep_Tool::Surface(face, ls);
++  const bool degenerate = BRep_Tool::Degenerated(edge);
++  gp_Pnt constant;
++  if (surface.IsNull()) return std::numeric_limits<double>::quiet_NaN();
++  if (degenerate)
++  {
++    TopoDS_Vertex vertex = TopExp::FirstVertex(edge);
++    if (vertex.IsNull()) return std::numeric_limits<double>::quiet_NaN();
++    constant = BRep_Tool::Pnt(vertex);
++  }
++  else if (curve.IsNull()) return std::numeric_limits<double>::quiet_NaN();
++  const int count = BRep_Tool::IsClosed(edge, face) ? 2 : 1;
++  double maximum = 0;
++  for (int side = 0; side < count; ++side)
++  {
++    TopoDS_Edge oriented = TopoDS::Edge(edge.Oriented(side ? TopAbs_REVERSED : TopAbs_FORWARD));
++    double a = 0, b = 0;
++    Handle(Geom2d_Curve) pc = BRep_Tool::CurveOnSurface(oriented, face, a, b);
++    if (pc.IsNull() || !std::isfinite(a) || !std::isfinite(b) || a > b)
++      return std::numeric_limits<double>::quiet_NaN();
++    for (int i = 0; i < 23; ++i)
++    {
++      const double t = a * (1.0 - i / 22.0) + b * (i / 22.0);
++      const gp_Pnt2d uv = pc->Value(t);
++      gp_Pnt p = degenerate ? constant : curve->Value(t).Transformed(lc.Transformation());
++      const gp_Pnt q = surface->Value(uv.X(), uv.Y()).Transformed(ls.Transformation());
++      const double value = p.Distance(q);
++      if (!std::isfinite(value)) return std::numeric_limits<double>::quiet_NaN();
++      maximum = std::max(maximum, value);
++    }
++  }
++  return maximum;
++}
++
++bool printPair(Draw_Interpretor& di, const TopoDS_Edge& e, const TopoDS_Face& f,
++               const GeomCertBRep_DeviationParams& params, const std::string& faceLabel,
++               const std::string& edgeLabel)
++{
++  const auto start = std::chrono::steady_clock::now();
++  const auto result = GeomCertBRep_EdgeDeviation::Perform(e, f, params);
++  const auto end = std::chrono::steady_clock::now();
++  double sampled = std::numeric_limits<double>::quiet_NaN();
++  try { sampled = sampled23(e, f); } catch (const Standard_Failure&) {}
++  const auto sampleEnd = std::chrono::steady_clock::now();
++  std::ostringstream out;
++  out << std::setprecision(17) << "edgedev face=" << faceLabel << " edge=" << edgeLabel
++      << " lower=" << result.Lower << " upper=" << result.Upper
++      << " sample23=" << sampled << " tolerance=" << BRep_Tool::Tolerance(e)
++      << " status=" << statusName(result.Status) << " parameter=" << result.Parameter
++      << " pcurves=" << result.NbPCurves << " witness_pcurve=" << result.WorstPCurve
++      << " bounds=" << result.NbBounds << " values=" << result.NbValues
++      << " degenerate=" << (result.IsDegenerate ? 1 : 0)
++      << " microseconds=" << std::chrono::duration<double, std::micro>(end - start).count()
++      << " sample23_microseconds=" << std::chrono::duration<double, std::micro>(sampleEnd - end).count()
++      << '\n';
++  di << out.str().c_str();
++  return result.Status == GeomCertBRep_Deviation_Done;
++}
++
++int edgeDeviation(Draw_Interpretor& di, int argc, const char** argv)
++{
++  const bool verify = argc > 1 && std::string(argv[1]) == "-verify";
++  if (argc < 3 || argc > 5)
++  {
++    di << "Usage: edgedev edge face [absolute_gap [max_bounds]]\n"
++          "   or: edgedev -verify shape [absolute_gap [max_bounds]]\n";
++    return 1;
++  }
++  GeomCertBRep_DeviationParams params;
++  if (argc >= 4)
++  {
++    char* end = nullptr;
++    params.AbsTol = std::strtod(argv[3], &end);
++    if (!end || end == argv[3] || *end || !std::isfinite(params.AbsTol) || params.AbsTol < 0)
++    { di << "absolute_gap must be a finite nonnegative number\n"; return 1; }
++  }
++  if (argc >= 5)
++  {
++    char* end = nullptr;
++    errno = 0;
++    const long count = std::strtol(argv[4], &end, 10);
++    if (errno == ERANGE || !end || end == argv[4] || *end || count < 1 || count > std::numeric_limits<int>::max())
++    { di << "max_bounds must be a positive integer\n"; return 1; }
++    params.MaxBounds = static_cast<int>(count);
++  }
++  try
++  {
++    if (!verify)
++    {
++      const char* edgeName = argv[1]; const char* faceName = argv[2];
++      const TopoDS_Shape e = DBRep::GetExisting(edgeName, TopAbs_EDGE);
++      const TopoDS_Shape f = DBRep::GetExisting(faceName, TopAbs_FACE);
++      if (e.IsNull() || f.IsNull()) { di << "Expected an existing edge and face\n"; return 1; }
++      // pair mode names the DRAW variables (r3: was a constant face=1 edge=1)
++      return printPair(di, TopoDS::Edge(e), TopoDS::Face(f), params, faceName, edgeName) ? 0 : 1;
++    }
++    const TopoDS_Shape shape = DBRep::GetExisting(argv[2]);
++    if (shape.IsNull()) { di << "Expected an existing shape\n"; return 1; }
++    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> faces, allEdges;
++    TopExp::MapShapes(shape, TopAbs_FACE, faces);
++    TopExp::MapShapes(shape, TopAbs_EDGE, allEdges);
++    if (faces.IsEmpty()) { di << "Shape has no faces\n"; return 1; }
++    int pairs = 0, unresolved = 0;
++    for (int i = 1; i <= faces.Extent(); ++i)
++    {
++      const TopoDS_Face face = TopoDS::Face(faces(i));
++      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> edges;
++      TopExp::MapShapes(face, TopAbs_EDGE, edges);
++      for (int j = 1; j <= edges.Extent(); ++j)
++      {
++        ++pairs;
++        if (!printPair(di, TopoDS::Edge(edges(j)), face, params, std::to_string(i),
++                       std::to_string(allEdges.FindIndex(edges(j)))))
++          ++unresolved;
++      }
++    }
++    di << "edgedev pairs=" << pairs << " unresolved=" << unresolved << "\n";
++    if (pairs == 0) { di << "Shape has no edge/face pairs\n"; return 1; }
++    return pairs > 0 && unresolved == 0 ? 0 : 1;
++  }
++  catch (const Standard_Failure& ex) { di << "edgedev: " << ex.GetMessageString() << "\n"; return 1; }
++  catch (const std::exception& ex) { di << "edgedev: " << ex.what() << "\n"; return 1; }
++}
++} // namespace GeomCertTest_Internal
++
++using namespace GeomCertTest_Internal;
++
++void GeomCertTest::Factory(Draw_Interpretor& di)
++{
++  di.Add("edgedev",
++         "edgedev edge face [absolute_gap [max_bounds]]\n"
++         "edgedev -verify shape [absolute_gap [max_bounds]]\n"
++         "Read-only certified edge/pcurve deviation, both seam pcurves.\n"
++         "Prints lower/upper bounds, diagnostic 23-point maximum and status.\n"
++         "Default absolute gap = 0.1 * edge tolerance. Non-Done status returns Tcl error.",
++         // a fixed file name instead of __FILE__: the DLL must not depend on the checkout path (review r3)
++         "GeomCertTest.cxx", edgeDeviation, "GeomCert measurements");
++}
++DPLUGIN(GeomCertTest)
+diff --git a/src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.hxx b/src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.hxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..87d2066454120d55fa6511dc9fb20795abf2657e
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.hxx
+@@ -0,0 +1,13 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// Copyright (c) 2026. Distributed under LGPL-2.1 with the OCCT exception.
++#ifndef _GeomCertTest_HeaderFile
++#define _GeomCertTest_HeaderFile
++#include <Standard_Macro.hxx>
++class Draw_Interpretor;
++//! Optional measurement-only DRAW commands. No modelling algorithms are changed.
++class GeomCertTest
++{
++public:
++  Standard_EXPORT static void Factory(Draw_Interpretor& theDI);
++};
++#endif
+diff --git a/src/Draw/TKGeomCertTest/PACKAGES.cmake b/src/Draw/TKGeomCertTest/PACKAGES.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a54b8a16eddb05d3c2b3ec66e9363333135f0d2
+--- /dev/null
++++ b/src/Draw/TKGeomCertTest/PACKAGES.cmake
+@@ -0,0 +1,2 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++set(OCCT_TKGeomCertTest_LIST_OF_PACKAGES GeomCertTest)
+diff --git a/src/Draw/TOOLKITS.cmake b/src/Draw/TOOLKITS.cmake
+index cdc5dbbb91404e3510bd4abb6e1d24efac8d878d..9d7202fbd8ed4e95faadd17521884af0c6c63c16 100644
+--- a/src/Draw/TOOLKITS.cmake
++++ b/src/Draw/TOOLKITS.cmake
+@@ -1,6 +1,8 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # Auto-generated list of toolkits for Draw module
+ set(OCCT_Draw_LIST_OF_TOOLKITS
+   TKDraw
++  TKGeomCertTest
+   TKTopTest
+   TKOpenGlTest
+   TKOpenGlesTest

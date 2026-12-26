@@ -1,0 +1,861 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Sketcher: sketches of another document edited in place, the
+ same result on every run
+
+- Editing a sketch of another document in place uses the transform and
+  the view of the document where the edit lives, so points are
+  highlighted and constraints are suggested.
+- The solver orders its unknowns by the sketch, not by their addresses
+  in memory; geometry is numbered per sketch.
+- The diagnosis of a system that has not changed is reused.
+
+Taken from: FreeCAD pull requests #32891 (construction mode of external geometry) and #32804 (crash on entering a sketch).
+---
+ .../Sketcher/App/SketchGeometryExtension.cpp  |   7 +-
+ src/Mod/Sketcher/App/SketchObject.cpp         |  23 ++-
+ .../Sketcher/App/SketchObjectConstraints.cpp  |   8 +
+ src/Mod/Sketcher/App/SketchObjectGeometry.cpp |  27 ++-
+ src/Mod/Sketcher/App/planegcs/GCS.cpp         | 180 +++++++++++++++++-
+ src/Mod/Sketcher/App/planegcs/SubSystem.cpp   |  22 ++-
+ src/Mod/Sketcher/Gui/CommandConstraints.cpp   |  29 +--
+ src/Mod/Sketcher/Gui/EditModeCoinManager.cpp  |  13 +-
+ .../Gui/EditModeGeometryCoinManager.cpp       |   7 +
+ src/Mod/Sketcher/Gui/ViewProviderSketch.cpp   | 105 ++++++----
+ 10 files changed, 342 insertions(+), 79 deletions(-)
+
+diff --git a/src/Mod/Sketcher/App/SketchGeometryExtension.cpp b/src/Mod/Sketcher/App/SketchGeometryExtension.cpp
+index f498d7b75e97df0edf0549be796c3d07480a28db..6e08d15dd6d542d750a88527cfe851cf2a3843ac 100644
+--- a/src/Mod/Sketcher/App/SketchGeometryExtension.cpp
++++ b/src/Mod/Sketcher/App/SketchGeometryExtension.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2019 Abdullah Tahiri <abdullah.tahiri.yo@gmail.com>     *
+@@ -36,11 +37,13 @@ using namespace Sketcher;
+ 
+ TYPESYSTEM_SOURCE(Sketcher::SketchGeometryExtension, Part::GeometryMigrationPersistenceExtension)
+ 
+-// scoped within the class, multithread ready
++// scoped within the class, multithread ready. No longer used to number geometry (kept for the ABI): a new
++// extension has id 0 = "not numbered yet", and the sketch it enters numbers it (SketchObject::onChanged). A
++// process-global counter made the ids - and the element names g<id> - depend on what the process had done before.
+ std::atomic<long> SketchGeometryExtension::_GeometryID;
+ 
+ SketchGeometryExtension::SketchGeometryExtension()
+-    : Id(++SketchGeometryExtension::_GeometryID)
++    : Id(0)
+     , InternalGeometryType(InternalType::None)
+     , GeometryLayer(0)
+ {}
+diff --git a/src/Mod/Sketcher/App/SketchObject.cpp b/src/Mod/Sketcher/App/SketchObject.cpp
+index 44dc8d24405db4a2bf920f627545d6761fadd57a..6fba179cfa781623a4e075a4db3b273d7cb09058 100644
+--- a/src/Mod/Sketcher/App/SketchObject.cpp
++++ b/src/Mod/Sketcher/App/SketchObject.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /****************************************************************************
+  *                                                                          *
+@@ -1061,6 +1062,13 @@ void SketchObject::onGeometryChanged()
+     }
+     geoMap.clear();
+     const auto &vals = getInternalGeometry();
++    if (std::any_of(vals.begin(), vals.end(), [](const Part::Geometry* g) {
++            return GeometryFacade::getFacade(g)->getId() == 0;
++        })) {
++        for (auto geo : vals) {
++            geoLastId = std::max(geoLastId, GeometryFacade::getFacade(geo)->getId());
++        }
++    }
+     for (long i = 0; i < (long)vals.size(); ++i) {
+         auto geo = vals[i];
+         auto gf = GeometryFacade::getFacade(geo);
+@@ -1217,6 +1225,16 @@ void SketchObject::onExternalGeoChanged()
+     externalGeoRefMap.clear();
+     externalGeoMap.clear();
+     std::set<std::string> detached;
++    bool hasUnnumberedExternal = false;
++    for (int i = 0; i < ExternalGeo.getSize(); ++i) {
++        const long id = ExternalGeometryFacade::getFacade(ExternalGeo[i])->getId();
++        hasUnnumberedExternal = hasUnnumberedExternal || id == 0;
++    }
++    if (hasUnnumberedExternal) {
++        for (int i = 0; i < ExternalGeo.getSize(); ++i) {
++            geoLastId = std::max(geoLastId, ExternalGeometryFacade::getFacade(ExternalGeo[i])->getId());
++        }
++    }
+     for(int i=0; i<ExternalGeo.getSize(); ++i) {
+         auto geo = ExternalGeo[i];
+         auto egf = ExternalGeometryFacade::getFacade(geo);
+@@ -1228,7 +1246,10 @@ void SketchObject::onExternalGeoChanged()
+             egf->setFlag(ExternalGeometryExtension::Detached,false);
+             egf->setFlag(ExternalGeometryExtension::Missing,false);
+         }
+-        if (egf->getId() > geoLastId) {
++        if (egf->getId() == 0) {
++            egf->setId(++geoLastId);
++        }
++        else if (egf->getId() > geoLastId) {
+             geoLastId = egf->getId();
+         }
+         if (!externalGeoMap.emplace(egf->getId(), i).second) {
+diff --git a/src/Mod/Sketcher/App/SketchObjectConstraints.cpp b/src/Mod/Sketcher/App/SketchObjectConstraints.cpp
+index 1bc9f2921f55bbc3fcf66caaa4b0f205e69a33f7..4ede2ab5336c15b46caf50f98b5d733a02730fb7 100644
+--- a/src/Mod/Sketcher/App/SketchObjectConstraints.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectConstraints.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /****************************************************************************
+  *                                                                          *
+@@ -2331,6 +2332,13 @@ std::string SketchObject::validateExpression(const App::ObjectIdentifier& path,
+ 
+     geoMap.clear();
+     const auto &vals = getInternalGeometry();
++    if (std::any_of(vals.begin(), vals.end(), [](const Part::Geometry* g) {
++            return GeometryFacade::getFacade(g)->getId() == 0;
++        })) {
++        for (auto geo : vals) {
++            geoLastId = std::max(geoLastId, GeometryFacade::getFacade(geo)->getId());
++        }
++    }
+     for(long i=0; i<(long)vals.size(); ++i) {
+         auto geo = vals[i];
+         auto gf = GeometryFacade::getFacade(geo);
+diff --git a/src/Mod/Sketcher/App/SketchObjectGeometry.cpp b/src/Mod/Sketcher/App/SketchObjectGeometry.cpp
+index 4ec5a88e063d90441095bc8df55582832102796a..f64d0107c0ccf528d7f363144442a2df72947506 100644
+--- a/src/Mod/Sketcher/App/SketchObjectGeometry.cpp
++++ b/src/Mod/Sketcher/App/SketchObjectGeometry.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /****************************************************************************
+  *                                                                          *
+@@ -427,24 +428,30 @@ int SketchObject::toggleConstruction(int GeoId)
+     return 0;
+ }
+ 
++// clang-format on
+ int SketchObject::setConstruction(int GeoId, bool on)
+ {
+     // no need to check input data validity as this is an sketchobject managed operation.
+     Base::StateLocker lock(managedoperation, true);
+ 
+-   Part::PropertyGeometryList *prop;
++    Part::PropertyGeometryList* prop;
+     int idx;
+     if (GeoId >= 0) {
+         prop = &Geometry;
+-        if (GeoId < Geometry.getSize())
++        if (GeoId < Geometry.getSize()) {
+             idx = GeoId;
+-        else
++        }
++        else {
+             return -1;
+-    }else if (GeoId <= GeoEnum::RefExt && -GeoId-1 < ExternalGeo.getSize()) {
++        }
++    }
++    else if (GeoId <= GeoEnum::RefExt && -GeoId - 1 < ExternalGeo.getSize()) {
+         prop = &ExternalGeo;
+-        idx = -GeoId-1;
+-    }else
++        idx = -GeoId - 1;
++    }
++    else {
+         return -1;
++    }
+ 
+     // While it may seem that there is not a need to trigger an update at this time, because the
+     // solver has its own copy of the geometry, and updateColors of the viewprovider may be
+@@ -452,17 +459,19 @@ int SketchObject::setConstruction(int GeoId, bool on)
+     // the accumulative of actions it is judged that it is worth to trigger an update here.
+ 
+     std::unique_ptr<Part::Geometry> geo(prop->getValues()[idx]->clone());
+-    if(prop == &Geometry)
++    if (prop == &Geometry) {
+         GeometryFacade::setConstruction(geo.get(), on);
++    }
+     else {
+         auto egf = ExternalGeometryFacade::getFacade(geo.get());
+-        egf->setFlag(ExternalGeometryExtension::Defining, on);
++        egf->setFlag(ExternalGeometryExtension::Defining, !on);
+     }
+ 
+-    prop->set1Value(idx,std::move(geo));
++    prop->set1Value(idx, std::move(geo));
+     solverNeedsUpdate = true;
+     return 0;
+ }
++// clang-format off
+ 
+ template <>
+ int SketchObject::exposeInternalGeometryForType<Part::GeomEllipse>(const int GeoId)
+diff --git a/src/Mod/Sketcher/App/planegcs/GCS.cpp b/src/Mod/Sketcher/App/planegcs/GCS.cpp
+index e6327c665bd33167b0bbefb86a2a6cee320dda9d..171412f3d1f2e53e419e69431e57686182f48cc1 100644
+--- a/src/Mod/Sketcher/App/planegcs/GCS.cpp
++++ b/src/Mod/Sketcher/App/planegcs/GCS.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2011 Konstantinos Poulios <logari81@gmail.com>          *
+@@ -49,10 +50,15 @@
+ #endif
+ 
+ #include <algorithm>
++#include <cstdint>
++#include <cstring>
+ #include <future>
+ #include <iostream>
+ #include <limits>
++#include <list>
++#include <mutex>
+ #include <numbers>
++#include <unordered_map>
+ #include <utility>
+ 
+ #include <Base/Tools.h>
+@@ -4533,18 +4539,21 @@ SolveStatus System::solve(SubSystem* subsysA, SubSystem* subsysB, bool isRedunda
+     int xsizeB = subsysB->pSize();
+     int csizeA = subsysA->cSize();
+ 
+-    VEC_pD plistAB(xsizeA + xsizeB);
++    VEC_pD plistAB;
+     {
++        // union of the two parameter lists in a DETERMINISTIC order (DET F8b): A's order, then B's parameters
++        // that are not in A. Sorting the double* pointers (set_union) ordered the unknowns by heap address.
+         VEC_pD plistA, plistB;
+         subsysA->getParamList(plistA);
+         subsysB->getParamList(plistB);
+-
+-        std::sort(plistA.begin(), plistA.end());
+-        std::sort(plistB.begin(), plistB.end());
+-
+-        VEC_pD::const_iterator it;
+-        it = std::set_union(plistA.begin(), plistA.end(), plistB.begin(), plistB.end(), plistAB.begin());
+-        plistAB.resize(it - plistAB.begin());
++        plistAB.reserve(xsizeA + xsizeB);
++        SET_pD inA(plistA.begin(), plistA.end());  // membership only
++        plistAB = plistA;
++        for (double* param : plistB) {
++            if (inA.insert(param).second) {
++                plistAB.push_back(param);
++            }
++        }
+     }
+     int xsize = plistAB.size();
+ 
+@@ -4770,6 +4779,91 @@ void System::makeReducedJacobian(
+     }
+ }
+ 
++namespace
++{
++// Lane F (22.10.2026): results of the dense QR diagnosis, kept process-wide.
++//
++// Restoring a document diagnoses every sketch (SketchObject::onDocumentRestored -> setUpSketch ->
++// initSolution -> diagnose). A copy of a document made in memory (App::duplicateDocument, which
++// HybridDesign's Cut uses for every shared part) and a document opened again diagnose the same
++// sketches with the same Jacobian once more: two full pivoting QR decompositions of the same
++// matrix, the largest part of restoring a sketch with hundreds of constraints.
++//
++// What the dense path computes when no constraint is conflicting or redundant (rank equals the
++// number of driving rows) depends only on the driving rows of the reduced Jacobian, their order,
++// the pivot threshold and the order of the diagnosed parameters: the DoF count and the dependent
++// parameters (as positions in the parameter list). A result is kept for exactly these inputs, the
++// Jacobian compared coefficient by coefficient (bytes), and handed out only for a bit-identical
++// Jacobian, so it is the result the decompositions would compute. Not kept or used: systems with
++// conflicting or redundant constraints (that path solves sub-systems), QR logging requested
++// (IterationLevel), dependent-parameter lists that are not empty on entry. Small systems (cheap
++// to decompose) are not kept; the total is bounded, least recently used first out.
++struct DenseDiagnosis
++{
++    Eigen::Index rows = 0;  // driving rows of the Jacobian
++    Eigen::Index cols = 0;  // diagnosed parameters
++    double threshold = 0.0;
++    std::uint64_t hash = 0;
++    std::vector<double> coefficients;  // the driving rows, column by column
++    int dofs = 0;
++    std::vector<std::vector<int>> groups;  // dependent parameters per group (positions)
++};
++
++constexpr std::size_t denseDiagnosisMinCoefficients = 4096;
++constexpr std::size_t denseDiagnosisMaxCoefficients = std::size_t(2) << 20;  // 16 MB of doubles
++
++std::mutex denseDiagnosisMutex;
++std::list<DenseDiagnosis> denseDiagnoses;  // most recently used first
++std::size_t denseDiagnosisCoefficients = 0;
++
++void collectDrivingRows(const Eigen::MatrixXd& J, Eigen::Index rows, std::vector<double>& out)
++{
++    out.resize(std::size_t(rows) * std::size_t(J.cols()));
++    std::size_t k = 0;
++    for (Eigen::Index c = 0; c < J.cols(); ++c) {
++        for (Eigen::Index r = 0; r < rows; ++r) {
++            out[k++] = J(r, c);
++        }
++    }
++}
++
++std::uint64_t hashDiagnosisInput(const std::vector<double>& coefficients,
++                                 Eigen::Index rows,
++                                 Eigen::Index cols,
++                                 double threshold)
++{
++    std::uint64_t h = 1469598103934665603ULL;  // FNV-1a
++    auto mix = [&h](const void* data, std::size_t size) {
++        auto p = static_cast<const unsigned char*>(data);
++        for (std::size_t i = 0; i < size; ++i) {
++            h ^= p[i];
++            h *= 1099511628211ULL;
++        }
++    };
++    mix(&rows, sizeof(rows));
++    mix(&cols, sizeof(cols));
++    mix(&threshold, sizeof(threshold));
++    mix(coefficients.data(), coefficients.size() * sizeof(double));
++    return h;
++}
++
++bool sameDiagnosisInput(const DenseDiagnosis& d,
++                        const std::vector<double>& coefficients,
++                        Eigen::Index rows,
++                        Eigen::Index cols,
++                        double threshold,
++                        std::uint64_t hash)
++{
++    return d.hash == hash && d.rows == rows && d.cols == cols
++        && std::memcmp(&d.threshold, &threshold, sizeof(double)) == 0
++        && d.coefficients.size() == coefficients.size()
++        && std::memcmp(d.coefficients.data(),
++                       coefficients.data(),
++                       coefficients.size() * sizeof(double))
++        == 0;
++}
++}  // namespace
++
+ int System::diagnose(Algorithm alg)
+ {
+     // Analyses the constrainess grad of the system and provides feedback
+@@ -4916,6 +5010,35 @@ int System::diagnose(Algorithm alg)
+     emptyDiagnoseMatrix = false;
+ 
+     if (qrAlgorithm == EigenDenseQR) {
++        // lane F: a bit-identical Jacobian diagnosed before (see DenseDiagnosis above)
++        const Eigen::Index drivingRows = Eigen::Index(jacobianconstraintmap.size());
++        std::vector<double> memoInput;
++        std::uint64_t memoHash = 0;
++        const bool memoUsable = debugMode != IterationLevel && pDependentParameters.empty()
++            && pDependentParametersGroups.empty() && drivingRows > 0 && J.cols() > 0
++            && J.cols() == Eigen::Index(pdiagnoselist.size())
++            && std::size_t(drivingRows) * std::size_t(J.cols()) >= denseDiagnosisMinCoefficients;
++        if (memoUsable) {
++            collectDrivingRows(J, drivingRows, memoInput);
++            memoHash = hashDiagnosisInput(memoInput, drivingRows, J.cols(), qrpivotThreshold);
++            std::lock_guard<std::mutex> lock(denseDiagnosisMutex);
++            for (auto it = denseDiagnoses.begin(); it != denseDiagnoses.end(); ++it) {
++                if (!sameDiagnosisInput(*it, memoInput, drivingRows, J.cols(), qrpivotThreshold, memoHash)) {
++                    continue;
++                }
++                denseDiagnoses.splice(denseDiagnoses.begin(), denseDiagnoses, it);
++                const DenseDiagnosis& known = denseDiagnoses.front();
++                pDependentParametersGroups.resize(known.groups.size());
++                for (std::size_t g = 0; g < known.groups.size(); ++g) {
++                    for (int position : known.groups[g]) {
++                        pDependentParametersGroups[g].push_back(pdiagnoselist[position]);
++                        pDependentParameters.push_back(pdiagnoselist[position]);
++                    }
++                }
++                dofs = known.dofs;
++                return dofs;
++            }
++        }
+ #ifdef PROFILE_DIAGNOSE
+         Base::TimeElapsed DenseQR_start_time;
+ #endif
+@@ -4959,6 +5082,47 @@ int System::diagnose(Algorithm alg)
+ 
+         dofs = paramsNum - rank;  // unless overconstraint, which will be overridden below
+ 
++        // lane F: keep the diagnosis of a system without conflicting or redundant constraints
++        if (memoUsable && constrNum <= rank) {
++            std::unordered_map<const double*, int> positions;
++            for (int i = 0; i < int(pdiagnoselist.size()); ++i) {
++                positions.emplace(pdiagnoselist[i], i);
++            }
++            DenseDiagnosis known;
++            known.rows = drivingRows;
++            known.cols = J.cols();
++            known.threshold = qrpivotThreshold;
++            known.hash = memoHash;
++            known.dofs = dofs;
++            known.groups.resize(pDependentParametersGroups.size());
++            std::size_t flat = 0;
++            bool complete = positions.size() == pdiagnoselist.size();
++            for (std::size_t g = 0; complete && g < pDependentParametersGroups.size(); ++g) {
++                for (double* p : pDependentParametersGroups[g]) {
++                    auto found = positions.find(p);
++                    if (found == positions.end() || flat >= pDependentParameters.size()
++                        || pDependentParameters[flat] != p) {
++                        complete = false;
++                        break;
++                    }
++                    known.groups[g].push_back(found->second);
++                    ++flat;
++                }
++            }
++            if (complete && flat == pDependentParameters.size()
++                && memoInput.size() <= denseDiagnosisMaxCoefficients) {
++                known.coefficients = std::move(memoInput);
++                std::lock_guard<std::mutex> lock(denseDiagnosisMutex);
++                denseDiagnosisCoefficients += known.coefficients.size();
++                denseDiagnoses.push_front(std::move(known));
++                while (denseDiagnosisCoefficients > denseDiagnosisMaxCoefficients
++                       && denseDiagnoses.size() > 1) {
++                    denseDiagnosisCoefficients -= denseDiagnoses.back().coefficients.size();
++                    denseDiagnoses.pop_back();
++                }
++            }
++        }
++
+         // Detecting conflicting or redundant constraints
+         if (constrNum > rank) {
+             // conflicting or redundant constraints
+diff --git a/src/Mod/Sketcher/App/planegcs/SubSystem.cpp b/src/Mod/Sketcher/App/planegcs/SubSystem.cpp
+index d3cf35e3df89b77d55c51c48a1453cd38159e1ab..259ca494fd08cc691b3622b0ff2764ecd054b494 100644
+--- a/src/Mod/Sketcher/App/planegcs/SubSystem.cpp
++++ b/src/Mod/Sketcher/App/planegcs/SubSystem.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2011 Konstantinos Poulios <logari81@gmail.com>          *
+@@ -57,18 +58,24 @@ void SubSystem::initialize(VEC_pD& params, MAP_pD_pD& reductionmap)
+     csize = static_cast<int>(clist.size());
+ 
+     // tmpplist will contain the subset of parameters from params that are
+-    // relevant for the constraints listed in clist
++    // relevant for the constraints listed in clist - in the ORDER OF params (DET F8: a set_intersection of two
++    // std::set<double*> ordered them by the heap addresses of the doubles, so the Jacobian columns and with them the
++    // last digits of every solution depended on the allocation history of the process)
+     VEC_pD tmpplist;
+     {
+-        SET_pD s1(params.begin(), params.end());
+-        SET_pD s2;
++        SET_pD s2;  // membership only
+         for (std::vector<Constraint*>::iterator constr = clist.begin(); constr != clist.end();
+              ++constr) {
+             (*constr)->revertParams();  // ensure that the constraint points to the original parameters
+             VEC_pD constr_params = (*constr)->params();
+             s2.insert(constr_params.begin(), constr_params.end());
+         }
+-        std::set_intersection(s1.begin(), s1.end(), s2.begin(), s2.end(), std::back_inserter(tmpplist));
++        SET_pD taken;  // membership only: params may list a parameter once
++        for (double* param : params) {
++            if (s2.count(param) != 0 && taken.insert(param).second) {
++                tmpplist.push_back(param);
++            }
++        }
+     }
+ 
+     plist.clear();
+@@ -136,9 +143,10 @@ void SubSystem::initialize(VEC_pD& params, MAP_pD_pD& reductionmap)
+ 
+ void SubSystem::redirectParams()
+ {
+-    // copying values to pvals
+-    for (MAP_pD_pD::const_iterator p = pmap.begin(); p != pmap.end(); ++p) {
+-        *(p->second) = *(p->first);
++    // copying values to pvals: every slot from its representative parameter (DET F8c). Iterating pmap (address
++    // order) let the LAST of several reduced parameters sharing a slot decide its value.
++    for (int j = 0; j < psize; j++) {
++        pvals[j] = *plist[j];
+     }
+ 
+     // redirect constraints to point to pvals
+diff --git a/src/Mod/Sketcher/Gui/CommandConstraints.cpp b/src/Mod/Sketcher/Gui/CommandConstraints.cpp
+index 186e948654c6ff6930cf03cec733bbcb97b47074..c0a02dbb21c3d054b4dce68ee8561a1e307fd53b 100644
+--- a/src/Mod/Sketcher/Gui/CommandConstraints.cpp
++++ b/src/Mod/Sketcher/Gui/CommandConstraints.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2010 Jürgen Riegel <juergen.riegel@web.de>              *
+@@ -1339,19 +1340,21 @@ void setViewerSelectionEnabled(const ViewProviderSketch* vp, bool enable)
+         return;
+     }
+ 
+-    Gui::Document* document = vp->getDocument();
+-    if (!document) {
+-        return;
+-    }
+-
+-    auto* view = freecad_cast<Gui::View3DInventor*>(document->getActiveView());
+-    if (!view) {
+-        return;
+-    }
+-
+-    Gui::View3DInventorViewer* viewer = view->getViewer();
+-    if (viewer->getEditingViewProvider() == vp) {
+-        viewer->setSelectionEnabled(enable);
++    // The viewer that edits vp may belong to another document than vp's own (a sketch of a part file edited in
++    // place through a link of an assembly): look in every document that holds an edit, then in vp's own.
++    std::vector<Gui::Document*> documents = Gui::Application::Instance->editDocuments();
++    documents.push_back(vp->getDocument());
++    for (Gui::Document* document : documents) {
++        if (!document) {
++            continue;
++        }
++        for (Gui::MDIView* mdi : document->getMDIViewsOfType(Gui::View3DInventor::getClassTypeId())) {
++            Gui::View3DInventorViewer* viewer = static_cast<Gui::View3DInventor*>(mdi)->getViewer();
++            if (viewer && viewer->getEditingViewProvider() == vp) {
++                viewer->setSelectionEnabled(enable);
++                return;
++            }
++        }
+     }
+ }
+ 
+diff --git a/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp b/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
+index 59c00661f443124ae9c9ff5912e4f449c9f5770d..9734f54cef21720da0dc5d05b9527d41000bdd51 100644
+--- a/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
++++ b/src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2021 Abdullah Tahiri <abdullah.tahiri.yo@gmail.com>     *
+@@ -1769,7 +1770,8 @@ void EditModeCoinManager::createEditModeInventorNodes()
+ 
+     editModeScenegraphNodes.RootCrossHCoordinate = new SoCoordinate3;
+     editModeScenegraphNodes.RootCrossHCoordinate->setName("RootCrossHCoordinate");
+-    editModeScenegraphNodes.RootCrossHCoordinate->point.setNum(2);
++    editModeScenegraphNodes.RootCrossHCoordinate->point.set1Value(0, SbVec3f(0.0f, 0.0f, 0.0f));
++    editModeScenegraphNodes.RootCrossHCoordinate->point.set1Value(1, SbVec3f(0.0f, 0.0f, 0.0f));
+     visibleAxes->addChild(editModeScenegraphNodes.RootCrossHCoordinate);
+ 
+     editModeScenegraphNodes.RootCrossHSet = new SoLineSet;
+@@ -1787,7 +1789,8 @@ void EditModeCoinManager::createEditModeInventorNodes()
+ 
+     editModeScenegraphNodes.RootCrossVCoordinate = new SoCoordinate3;
+     editModeScenegraphNodes.RootCrossVCoordinate->setName("RootCrossVCoordinate");
+-    editModeScenegraphNodes.RootCrossVCoordinate->point.setNum(2);
++    editModeScenegraphNodes.RootCrossVCoordinate->point.set1Value(0, SbVec3f(0.0f, 0.0f, 0.0f));
++    editModeScenegraphNodes.RootCrossVCoordinate->point.set1Value(1, SbVec3f(0.0f, 0.0f, 0.0f));
+     visibleAxes->addChild(editModeScenegraphNodes.RootCrossVCoordinate);
+ 
+     editModeScenegraphNodes.RootCrossVSet = new SoLineSet;
+@@ -1851,7 +1854,8 @@ void EditModeCoinManager::createEditModeInventorNodes()
+     // Occluded horizontal axis
+     editModeScenegraphNodes.RootCrossHCoordinateOccluded = new SoCoordinate3;
+     editModeScenegraphNodes.RootCrossHCoordinateOccluded->setName("RootCrossHCoordinateOccluded");
+-    editModeScenegraphNodes.RootCrossHCoordinateOccluded->point.setNum(2);
++    editModeScenegraphNodes.RootCrossHCoordinateOccluded->point.set1Value(0, SbVec3f(0.0f, 0.0f, 0.0f));
++    editModeScenegraphNodes.RootCrossHCoordinateOccluded->point.set1Value(1, SbVec3f(0.0f, 0.0f, 0.0f));
+     occludedOverlayRoot->addChild(editModeScenegraphNodes.RootCrossHCoordinateOccluded);
+ 
+     editModeScenegraphNodes.RootCrossMaterialsOccludedH = new SoMaterial;
+@@ -1872,7 +1876,8 @@ void EditModeCoinManager::createEditModeInventorNodes()
+     // Occluded vertical axis
+     editModeScenegraphNodes.RootCrossVCoordinateOccluded = new SoCoordinate3;
+     editModeScenegraphNodes.RootCrossVCoordinateOccluded->setName("RootCrossVCoordinateOccluded");
+-    editModeScenegraphNodes.RootCrossVCoordinateOccluded->point.setNum(2);
++    editModeScenegraphNodes.RootCrossVCoordinateOccluded->point.set1Value(0, SbVec3f(0.0f, 0.0f, 0.0f));
++    editModeScenegraphNodes.RootCrossVCoordinateOccluded->point.set1Value(1, SbVec3f(0.0f, 0.0f, 0.0f));
+     occludedOverlayRoot->addChild(editModeScenegraphNodes.RootCrossVCoordinateOccluded);
+ 
+     editModeScenegraphNodes.RootCrossMaterialsOccludedV = new SoMaterial;
+diff --git a/src/Mod/Sketcher/Gui/EditModeGeometryCoinManager.cpp b/src/Mod/Sketcher/Gui/EditModeGeometryCoinManager.cpp
+index 5db7af0a91c70a0dde061203ef643d762709fc49..c62ff96e676ab29c4584b61dbe92705edaf582ef 100644
+--- a/src/Mod/Sketcher/Gui/EditModeGeometryCoinManager.cpp
++++ b/src/Mod/Sketcher/Gui/EditModeGeometryCoinManager.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2021 Abdullah Tahiri <abdullah.tahiri.yo@gmail.com>     *
+@@ -681,6 +682,10 @@ void EditModeGeometryCoinManager::createEditModePointInventorNodes()
+         sep->addChild(MtlBind);
+ 
+         auto coords = new SoCoordinate3;
++        // A freshly constructed SoCoordinate3 carries a default (0,0,0) vertex,
++        // so point.getNum() is 1 even though the CoinMapping tables are still empty.
++        // Start explicitly empty to not index a mapping that has not been populated yet.
++        coords->point.setNum(0);
+         editModeScenegraphNodes.PointsCoordinate.push_back(coords);
+         editModeScenegraphNodes.PointsCoordinate[i]->setName(concat("PointsCoordinate", i).c_str());
+         sep->addChild(editModeScenegraphNodes.PointsCoordinate[i]);
+@@ -764,6 +769,7 @@ void EditModeGeometryCoinManager::createEditModeCurveInventorNodes()
+             sep->addChild(MtlBind);
+ 
+             auto coords = new SoCoordinate3;
++            coords->point.setNum(0);
+             coords->setName(concat("CurvesCoordinate", i * 10 + t).c_str());
+             editModeScenegraphNodes.CurvesCoordinate[i].push_back(coords);
+             sep->addChild(editModeScenegraphNodes.CurvesCoordinate[i][t]);
+@@ -785,6 +791,7 @@ void EditModeGeometryCoinManager::createEditModeCurveInventorNodes()
+             }
+ 
+             auto solineset = new SoLineSet;
++            solineset->numVertices.setNum(0);
+             solineset->setName(concat("CurvesLineSet", i * 10 + t).c_str());
+             editModeScenegraphNodes.CurveSet[i].push_back(solineset);
+             sep->addChild(editModeScenegraphNodes.CurveSet[i][t]);
+diff --git a/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp b/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
+index 894934f552f7f194ba01a4083b0e54f78a008d05..ea1b3a821535b643add9bb6433cda615786c47f1 100644
+--- a/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
++++ b/src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2009 Juergen Riegel <juergen.riegel@web.de>             *
+@@ -113,6 +114,42 @@ using namespace SketcherGui;
+ using namespace Sketcher;
+ namespace sp = std::placeholders;
+ 
++namespace
++{
++// A sketch can be edited in place in the 3D view of ANOTHER document: the sketch of a part file edited through an
++// App::Link (or a container) of an assembly. Then the sketch's own Gui document (getDocument()) has no editing
++// transform for this edit and, usually, no 3D view at all; the edit lives in the document that holds it
++// (Gui::Application::editDocument()) and in that document's 3D view. getEditingPlacement() already takes the
++// editing document; every edit-time use of an editing transform or of a 3D view goes through these helpers.
++
++/// The Gui document that holds the edit of vp (the document whose view shows the edit), else vp's own document.
++Gui::Document* editingDocumentOf(const SketcherGui::ViewProviderSketch* vp)
++{
++    auto editDoc = Gui::Application::Instance->editDocument([vp](Gui::Document* editdoc) {
++        return editdoc->getInEdit() == vp;
++    });
++    return editDoc ? editDoc : vp->getDocument();
++}
++
++/// The 3D view that shows the edit of vp: the view of the editing document whose viewer edits vp, else the active
++/// view of the editing document (vp's own document outside an edit). May be null.
++Gui::View3DInventor* editingViewOf(const SketcherGui::ViewProviderSketch* vp)
++{
++    if (Gui::Document* doc = editingDocumentOf(vp)) {
++        for (Gui::MDIView* mdi : doc->getMDIViewsOfType(Gui::View3DInventor::getClassTypeId())) {
++            auto view = static_cast<Gui::View3DInventor*>(mdi);
++            if (view->getViewer() && view->getViewer()->getEditingViewProvider() == vp) {
++                return view;
++            }
++        }
++        if (auto view = qobject_cast<Gui::View3DInventor*>(doc->getActiveView())) {
++            return view;
++        }
++    }
++    return nullptr;
++}
++}  // namespace
++
+ namespace
+ {
+ bool isFiniteVector(const SbVec3f& vector)
+@@ -786,13 +823,7 @@ void ViewProviderSketch::purgeHandler()
+     Gui::Selection().clearSelection();
+ 
+     // ensure that we are in sketch only selection mode
+-    auto editDoc = Gui::Application::Instance->editDocument([this](Gui::Document* editdoc) {
+-        return editdoc->getEditViewProvider() == this;
+-    });
+-    Gui::View3DInventor* view = nullptr;
+-    if (editDoc) {
+-        view = dynamic_cast<Gui::View3DInventor*>(editDoc->getActiveView());
+-    }
++    Gui::View3DInventor* view = editingViewOf(this);
+ 
+     if(view) {
+         Gui::View3DInventorViewer* viewer;
+@@ -813,10 +844,11 @@ void ViewProviderSketch::setAxisPickStyle(bool on)
+ void ViewProviderSketch::moveCursorToSketchPoint(Base::Vector2d point)
+ {
+ 
+-    SbVec3f sbpoint(point.x, point.y, 0.f);
++    Base::Vector3d world;
++    getEditingPlacement().multVec(Base::Vector3d(point.x, point.y, 0.0), world);
++    SbVec3f sbpoint(static_cast<float>(world.x), static_cast<float>(world.y), static_cast<float>(world.z));
+ 
+-    Gui::MDIView* mdi = this->getActiveView();
+-    Gui::View3DInventor* view = qobject_cast<Gui::View3DInventor*>(mdi);
++    Gui::View3DInventor* view = editingViewOf(this);
+ 
+     if (!view)
+         return;
+@@ -837,8 +869,15 @@ void ViewProviderSketch::moveCursorToSketchPoint(Base::Vector2d point)
+ 
+ void ViewProviderSketch::ensureFocus()
+ {
+-    Gui::MDIView* mdi = Gui::Application::Instance->activeDocument()->getActiveView();
+-    mdi->setFocus();
++    Gui::MDIView* mdi = editingViewOf(this);
++    if (!mdi) {
++        if (Gui::Document* doc = Gui::Application::Instance->activeDocument()) {
++            mdi = doc->getActiveView();
++        }
++    }
++    if (mdi) {
++        mdi->setFocus();
++    }
+ }
+ 
+ void ViewProviderSketch::preselectAtPoint(Base::Vector2d point)
+@@ -848,8 +887,7 @@ void ViewProviderSketch::preselectAtPoint(Base::Vector2d point)
+         && Mode != STATUS_SKETCH_DragConstraint
+         && Mode != STATUS_SKETCH_UseRubberBand) {
+ 
+-        Gui::MDIView* mdi = this->getActiveView();
+-        Gui::View3DInventor* view = qobject_cast<Gui::View3DInventor*>(mdi);
++        Gui::View3DInventor* view = editingViewOf(this);
+ 
+         if (!view)
+             return;
+@@ -902,7 +940,7 @@ SoPickedPointList ViewProviderSketch::getPickedPointsOnRay(
+ 
+     auto trans = new SoTransform;
+     trans->ref();
+-    trans->setMatrix(Base::convertTo<SbMatrix>(getDocument()->getEditingTransform()));
++    trans->setMatrix(Base::convertTo<SbMatrix>(editingDocumentOf(this)->getEditingTransform()));
+     root->addChild(trans);
+     root->addChild(editCoinManager->getRootEditNode());
+ 
+@@ -2460,7 +2498,7 @@ void ViewProviderSketch::moveConstraint(Sketcher::Constraint* Constr, int constN
+ 
+         double offsetVal = 0.0;
+         if (offset == OffsetConstraint) {
+-            if (auto* view = qobject_cast<Gui::View3DInventor*>(this->getActiveView())) {
++            if (auto* view = editingViewOf(this)) {
+                 Gui::View3DInventorViewer* viewer = view->getViewer();
+                 float fHeight = -1.0;
+                 float fWidth = -1.0;
+@@ -2904,7 +2942,7 @@ bool ViewProviderSketch::detectAndShowPreselection(
+     static ToolTipFilter filter;
+ 
+     auto updateToolTip = [this](const QString& text = QString()) {
+-        auto* view = qobject_cast<Gui::View3DInventor*>(this->getActiveView());
++        auto* view = editingViewOf(this);
+         QWidget* widget = view ? view->getViewer()->getGLWidget() : nullptr;
+ 
+         if (!widget) return;
+@@ -3102,8 +3140,7 @@ bool ViewProviderSketch::detectAndShowPreselection(
+ 
+ void ViewProviderSketch::centerSelection()
+ {
+-    Gui::MDIView* mdi = this->getActiveView();
+-    Gui::View3DInventor* view = qobject_cast<Gui::View3DInventor*>(mdi);
++    Gui::View3DInventor* view = editingViewOf(this);
+     if (!view || !isInEditMode())
+         return;
+ 
+@@ -3375,9 +3412,8 @@ void ViewProviderSketch::setGeometryCreationMode(GeometryCreationMode newMode)
+ 
+     editCoinManager->updateEditCurveAppearance(newMode);
+ 
+-    Gui::MDIView* mdi = getActiveView();
+-    if (mdi && mdi->isDerivedFrom<Gui::View3DInventor>()) {
+-        static_cast<Gui::View3DInventor*>(mdi)->getViewer()->redraw();
++    if (Gui::View3DInventor* view = editingViewOf(this)) {
++        view->getViewer()->redraw();
+     }
+ }
+ 
+@@ -3767,9 +3803,8 @@ void ViewProviderSketch::draw(bool temp /*=false*/, bool rebuildinformationoverl
+         editCoinManager->updateColor(geolistfacade);
+     }
+ 
+-    Gui::MDIView* mdi = this->getActiveView();
+-    if (mdi && mdi->isDerivedFrom<Gui::View3DInventor>()) {
+-        static_cast<Gui::View3DInventor*>(mdi)->getViewer()->redraw();
++    if (Gui::View3DInventor* view = editingViewOf(this)) {
++        view->getViewer()->redraw();
+     }
+ }
+ 
+@@ -3817,8 +3852,7 @@ bool ViewProviderSketch::isLineExtensionAutoConstraintHintVisible(
+     const std::vector<Base::Vector2d>& HintCurve
+ ) const
+ {
+-    Gui::MDIView* mdi = this->getActiveView();
+-    Gui::View3DInventor* view = qobject_cast<Gui::View3DInventor*>(mdi);
++    Gui::View3DInventor* view = editingViewOf(this);
+     if (!view || !isInEditMode()) {
+         return false;
+     }
+@@ -3898,10 +3932,12 @@ void ViewProviderSketch::slotSolverUpdate()
+             + getSketchObject()->getHighestCurveIndex() + 1
+         == getSolvedSketch().getGeometrySize()) {
+ 
++        draw(false, true);
++
+         Gui::MDIView* mdi =
+             Gui::Application::Instance->editViewOfNode(editCoinManager->getRootEditNode());
+         if (mdi && mdi->isDerivedFrom<Gui::View3DInventor>()) {
+-            draw(false, true);
++            static_cast<Gui::View3DInventor*>(mdi)->getViewer()->redraw();
+         }
+ 
+         signalConstraintsChanged();
+@@ -4745,7 +4781,7 @@ void ViewProviderSketch::camSensCB(void* data, SoSensor*)
+ 
+ void ViewProviderSketch::onCameraChanged(SoCamera* cam)
+ {
+-    auto rotSk = Base::Rotation(getDocument()->getEditingTransform());// sketch orientation
++    auto rotSk = Base::Rotation(editingDocumentOf(this)->getEditingTransform());// sketch orientation
+     auto rotc = cam->orientation.getValue().getValue();
+     auto rotCam =
+         Base::Rotation(rotc[0],
+@@ -4770,7 +4806,7 @@ void ViewProviderSketch::onCameraChanged(SoCamera* cam)
+     }
+ 
+     // Stretch the axes to cover the whole viewport.
+-    Gui::View3DInventor* view = qobject_cast<Gui::View3DInventor*>(this->getActiveView());
++    Gui::View3DInventor* view = editingViewOf(this);
+     if (view) {
+         Base::Placement plc = getEditingPlacement();
+         const Base::BoundBox2d vpBBox = view->getViewer()
+@@ -5242,8 +5278,7 @@ SbVec2f ViewProviderSketch::getScreenCoordinates(SbVec3f sketchcoordinates) cons
+     sketchRot.multVec(pos, pos);
+     pos = pos + sketchPos;
+ 
+-    Gui::MDIView* mdi = this->getActiveView();
+-    Gui::View3DInventor* view = qobject_cast<Gui::View3DInventor*>(mdi);
++    Gui::View3DInventor* view = editingViewOf(this);
+     if (!view || !isInEditMode())
+         return SbVec2f(0, 0);
+ 
+@@ -5269,7 +5304,7 @@ int ViewProviderSketch::defaultFontSizePixels() const
+ 
+ qreal ViewProviderSketch::getDevicePixelRatio() const
+ {
+-    if (auto activeView = qobject_cast<Gui::View3DInventor*>(this->getActiveView())) {
++    if (auto activeView = editingViewOf(this)) {
+         auto glWidget = activeView->getViewer()->getGLWidget();
+         return glWidget->devicePixelRatio();
+     }
+@@ -5636,8 +5671,8 @@ void ViewProviderSketch::generateContextMenu()
+     }
+     // create context menu
+     Gui::Application::Instance->setupContextMenu("Sketch", &menu);
+-    QMenu contextMenu(
+-        qobject_cast<Gui::View3DInventor*>(this->getActiveView())->getViewer()->getGLWidget());
++    Gui::View3DInventor* menuView = editingViewOf(this);
++    QMenu contextMenu(menuView ? menuView->getViewer()->getGLWidget() : nullptr);
+     Gui::MenuManager::getInstance()->setupContextMenu(&menu, contextMenu);
+     contextMenu.exec(QCursor::pos());
+ }

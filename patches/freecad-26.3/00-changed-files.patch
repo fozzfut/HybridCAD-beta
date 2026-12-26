@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] HybridCAD: list of the changed files
+
+- Every changed file carries a notice on its first lines (LGPL 2.1,
+  section 2b); the notice refers to this list.
+---
+ CHANGES-HybridCAD.txt | 181 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 181 insertions(+)
+ create mode 100644 CHANGES-HybridCAD.txt
+
+diff --git a/CHANGES-HybridCAD.txt b/CHANGES-HybridCAD.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..a25f885a2003b5af66ca745433e074f1ee4b6ffd
+--- /dev/null
++++ b/CHANGES-HybridCAD.txt
+@@ -0,0 +1,181 @@
++Changes of HybridCAD in FreeCAD, https://github.com/FreeCAD/FreeCAD, commit 019f5c50a945743b89cabf422ac5f5f1e297d890
++
++Every changed file carries a notice on its first lines. A = added, M = changed, D = removed.
++Files with a star have no place for a comment.
++
++ViewProviderCircularPattern, ViewProviderPathPattern and ViewProviderPointPattern (.h, .cpp) in src/Mod/PartDesign/Gui come from FreeCAD's own main branch, commit 3d63110805bb9737c58601569cd3c2f58dd40e8b; only the export macro of the three classes was removed.
++
++src/3rdParty/OndselSolver is a changed library too: its sources are in ondselsolver-hybridcad.tar.xz, unpack them there.
++
++M   src/3rdParty/OndselSolver
++M   src/App/Application.cpp
++M   src/App/Application.h
++M   src/App/ApplicationPy.cpp
++M   src/App/ApplicationPy.h
++M   src/App/ComplexGeoData.h
++M   src/App/Document.cpp
++M   src/App/Document.h
++A   src/App/DocumentCopy.h
++M   src/App/DocumentObject.cpp
++M   src/App/DocumentObserverPython.cpp
++M   src/App/ElementMap.cpp
++M   src/App/IndexedName.cpp
++M   src/App/MainThreadSignal.h
++M   src/App/ObjectIdentifier.cpp
++M   src/App/ObjectIdentifier.h
++M   src/App/PropertyExpressionEngine.cpp
++M   src/App/PropertyExpressionEngine.h
++M   src/App/PropertyLinks.cpp
++M   src/App/PropertyLinks.h
++M   src/App/StringHasher.cpp
++M   src/App/StringHasher.h
++M   src/App/VRMLObject.cpp
++M   src/Base/Console.cpp
++M   src/Base/Console.h
++M   src/Base/Sequencer.cpp
++A   src/Base/ThreadJob.h
++M   src/Base/Writer.cpp
++M   src/Gui/Application.cpp
++M   src/Gui/ApplicationPy.cpp
++M   src/Gui/BitmapFactory.cpp
++M   src/Gui/CommandView.cpp
++M   src/Gui/Document.cpp
++M   src/Gui/DocumentObserverPython.cpp
++M   src/Gui/ManualAlignment.cpp
++M   src/Gui/Navigation/NavigationAnimator.cpp
++M   src/Gui/Navigation/NavigationAnimator.h
++M   src/Gui/Navigation/NavigationStyle.cpp
++M   src/Gui/Navigation/NavigationStyle.h
++M   src/Gui/ProgressBar.cpp
++M   src/Gui/Quarter/QuarterWidget.cpp
++M   src/Gui/Quarter/QuarterWidgetP.cpp
++M   src/Gui/Quarter/QuarterWidgetP.h
++M   src/Gui/Quarter/SoQTQuarterAdaptor.cpp
++M   src/Gui/Quarter/SoQTQuarterAdaptor.h
++M   src/Gui/Thumbnail.cpp
++M   src/Gui/Tree.cpp
++M   src/Gui/View3DInventorViewer.cpp
++M   src/Gui/View3DInventorViewer.h
++M   src/Gui/View3DPy.cpp
++M   src/Gui/View3DViewerPy.cpp
++M   src/Gui/ViewProviderLink.cpp
++A   src/Gui/VisibilityTransaction.h
++M   src/Gui/propertyeditor/PropertyItem.cpp
++A   src/Main/ExitPath.h
++M   src/Main/MainCmd.cpp
++M   src/Main/MainGui.cpp
++M   src/Mod/Assembly/App/AssemblyLink.cpp
++M   src/Mod/Assembly/App/AssemblyLink.h
++M   src/Mod/Assembly/App/AssemblyObject.cpp
++M   src/Mod/Assembly/App/AssemblyObject.h
++M   src/Mod/Assembly/App/AssemblyObject.pyi
++M   src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
++M   src/Mod/Assembly/App/AssemblyUtils.h
++M   src/Mod/Assembly/CommandCreateJoint.py
++M   src/Mod/Assembly/Gui/Commands.cpp
++M   src/Mod/Assembly/Gui/Resources/Assembly.qrc
++A   src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointMotionLink.svg
++A   src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointPinSlot.svg
++M   src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
++M   src/Mod/Assembly/InitGui.py
++M   src/Mod/Assembly/JointObject.py
++M   src/Mod/Import/App/WriterGltf.cpp
++M   src/Mod/Measure/Gui/TaskMeasure.cpp
++M   src/Mod/MeshPart/App/Mesher.cpp
++M   src/Mod/Part/App/AppPartPy.cpp
++M   src/Mod/Part/App/AttachExtension.cpp
++M   src/Mod/Part/App/Attacher.cpp
++M   src/Mod/Part/App/Attacher.h
++M   src/Mod/Part/App/BRepOffsetAPI_MakePipeShell.pyi
++M   src/Mod/Part/App/BRepOffsetAPI_MakePipeShellPyImp.cpp
++M   src/Mod/Part/App/CMakeLists.txt
++A   src/Mod/Part/App/DressUpValidity.h
++A   src/Mod/Part/App/ElementSources.cpp
++A   src/Mod/Part/App/ElementSources.h
++M   src/Mod/Part/App/FeatureChamfer.cpp
++A   src/Mod/Part/App/InputGuard.cpp
++A   src/Mod/Part/App/InputGuard.h
++M   src/Mod/Part/App/PartFeature.cpp
++M   src/Mod/Part/App/PartFeature.h
++A   src/Mod/Part/App/PipeShellStatus.h
++M   src/Mod/Part/App/PropertyTopoShape.cpp
++A   src/Mod/Part/App/ResultTolerance.h
++A   src/Mod/Part/App/SuccessorScoring.cpp
++A   src/Mod/Part/App/SuccessorScoring.h
++M   src/Mod/Part/App/Tools.cpp
++M   src/Mod/Part/App/TopoShape.cpp
++M   src/Mod/Part/App/TopoShape.h
++M   src/Mod/Part/App/TopoShape.pyi
++M   src/Mod/Part/App/TopoShapeEdgePyImp.cpp
++M   src/Mod/Part/App/TopoShapeExpansion.cpp
++M   src/Mod/Part/App/TopoShapeFacePyImp.cpp
++M   src/Mod/Part/App/TopoShapePyImp.cpp
++M   src/Mod/Part/App/TopoShapeShellPyImp.cpp
++M   src/Mod/Part/App/TopoShapeWirePyImp.cpp
++M   src/Mod/Part/Gui/AppPartGui.cpp
++M   src/Mod/Part/Gui/CMakeLists.txt
++A   src/Mod/Part/Gui/DisplayMeshReuse.cpp
++A   src/Mod/Part/Gui/DisplayMeshReuse.h
++M   src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++M   src/Mod/Part/Gui/SoBrepEdgeSet.h
++M   src/Mod/Part/Gui/SoBrepFaceSet.cpp
++A   src/Mod/Part/Gui/SoBrepPickAccel.cpp
++A   src/Mod/Part/Gui/SoBrepPickAccel.h
++M   src/Mod/Part/Gui/ViewProviderExt.cpp
++M   src/Mod/Part/Gui/ViewProviderExt.h
++M   src/Mod/PartDesign/App/AppPartDesignPy.cpp
++M   src/Mod/PartDesign/App/Body.cpp
++A   src/Mod/PartDesign/App/ExtrudePrecompute.cpp
++A   src/Mod/PartDesign/App/ExtrudePrecompute.h
++M   src/Mod/PartDesign/App/Feature.cpp
++M   src/Mod/PartDesign/App/Feature.h
++M   src/Mod/PartDesign/App/FeatureChamfer.cpp
++M   src/Mod/PartDesign/App/FeatureChamfer.h
++M   src/Mod/PartDesign/App/FeatureDraft.cpp
++M   src/Mod/PartDesign/App/FeatureDressUp.h
++M   src/Mod/PartDesign/App/FeatureExtrude.cpp
++M   src/Mod/PartDesign/App/FeatureExtrude.h
++M   src/Mod/PartDesign/App/FeatureFillet.cpp
++M   src/Mod/PartDesign/App/FeatureHole.cpp
++M   src/Mod/PartDesign/App/FeaturePipe.cpp
++M   src/Mod/PartDesign/App/FeatureRefine.cpp
++M   src/Mod/PartDesign/App/FeatureRefine.h
++M   src/Mod/PartDesign/App/FeatureSketchBased.cpp
++M   src/Mod/PartDesign/App/FeatureSketchBased.h
++M   src/Mod/PartDesign/App/FeatureThickness.cpp
++M   src/Mod/PartDesign/App/FeatureThickness.h
++M   src/Mod/PartDesign/App/ShapeBinder.cpp
++M   src/Mod/PartDesign/Gui/AppPartDesignGui.cpp
++M   src/Mod/PartDesign/Gui/CMakeLists.txt
++M   src/Mod/PartDesign/Gui/CommandBody.cpp
++M   src/Mod/PartDesign/Gui/CommandPrimitive.cpp
++M   src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
++M   src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
++M   src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
++M   src/Mod/PartDesign/Gui/Utils.cpp
++M   src/Mod/PartDesign/Gui/Utils.h
++M   src/Mod/PartDesign/Gui/ViewProviderBody.cpp
++A   src/Mod/PartDesign/Gui/ViewProviderCircularPattern.cpp
++A   src/Mod/PartDesign/Gui/ViewProviderCircularPattern.h
++A   src/Mod/PartDesign/Gui/ViewProviderPathPattern.cpp
++A   src/Mod/PartDesign/Gui/ViewProviderPathPattern.h
++A   src/Mod/PartDesign/Gui/ViewProviderPointPattern.cpp
++A   src/Mod/PartDesign/Gui/ViewProviderPointPattern.h
++M   src/Mod/Show/SceneDetails/Camera.py
++M   src/Mod/Show/SceneDetails/ClipPlane.py
++M   src/Mod/Show/ShowUtils.py
++M   src/Mod/Sketcher/App/SketchGeometryExtension.cpp
++M   src/Mod/Sketcher/App/SketchObject.cpp
++M   src/Mod/Sketcher/App/SketchObjectConstraints.cpp
++M   src/Mod/Sketcher/App/SketchObjectGeometry.cpp
++M   src/Mod/Sketcher/App/planegcs/GCS.cpp
++M   src/Mod/Sketcher/App/planegcs/SubSystem.cpp
++M   src/Mod/Sketcher/Gui/CommandConstraints.cpp
++M   src/Mod/Sketcher/Gui/EditModeCoinManager.cpp
++M   src/Mod/Sketcher/Gui/EditModeGeometryCoinManager.cpp
++M   src/Mod/Sketcher/Gui/ViewProviderSketch.cpp
++M   src/Mod/Spreadsheet/App/Cell.cpp
++M   src/Mod/Spreadsheet/App/Cell.h
++M   src/Mod/Spreadsheet/App/PropertySheet.cpp
++M   src/Mod/Test/GuiDocument.py
++M   tests/src/App/VRMLObject.cpp

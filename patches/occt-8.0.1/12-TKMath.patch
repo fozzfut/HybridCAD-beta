@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TKMath: products and inverses of locations are remembered
+
+- TopLoc_Location remembers products and inverses, per thread.
+---
+ .../TKMath/TopLoc/TopLoc_Location.cxx         | 84 +++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/src/FoundationClasses/TKMath/TopLoc/TopLoc_Location.cxx b/src/FoundationClasses/TKMath/TopLoc/TopLoc_Location.cxx
+index a862abe23db6b073493a07bc9bb28ca59e877dd4..09c422cdee7ae1d2d7d60a6f496d6ed1cd72e776 100644
+--- a/src/FoundationClasses/TKMath/TopLoc/TopLoc_Location.cxx
++++ b/src/FoundationClasses/TKMath/TopLoc/TopLoc_Location.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1991-01-21
+ // Created by: Christophe MARION
+ // Copyright (c) 1991-1999 Matra Datavision
+@@ -22,6 +23,62 @@
+ #include <TopLoc_Location.hxx>
+ #include <TopLoc_SListOfItemLocation.hxx>
+ 
++#include <cstdint>
++#include <memory>
++
++//=======================================================================
++// Memo of the location algebra (lane K-BOP-LOCAL, 17.10.2026).
++// A location is a chain of immutable nodes (each node holds a datum, a power and the cumulative transformation
++// computed once when the node is made). Multiplied() and Inverted() are pure functions of the node identities of
++// their operands: the result is the same chain, node for node and bit for bit, whenever the operands are the same
++// nodes. Topology traversal composes the same pairs again and again (TopoDS_Iterator moves every sub-shape by the
++// location of its parent), and with located sub-shapes - as in FreeCAD shapes, where most sub-shapes carry a
++// location - every step allocated new nodes and multiplied matrices. The memo returns the chain built the first
++// time. Its entries keep their operands alive, so a node address in the memo is never reused by another chain.
++// One memo per thread: no locking, and the parallel algorithms see the same results as before.
++//=======================================================================
++namespace
++{
++inline const void* chainId(const TopLoc_SListOfItemLocation& theList)
++{
++  // the list is a single handle to its first node (the same trick as TopLoc_Location::IsEqual)
++  return *reinterpret_cast<const void* const*>(&theList);
++}
++
++struct LocMemoEntry
++{
++  TopLoc_SListOfItemLocation myA;
++  TopLoc_SListOfItemLocation myB;
++  TopLoc_SListOfItemLocation myResult;
++};
++
++struct LocMemo
++{
++  static constexpr size_t THE_NB_MUL = 16384; // power of 2
++  static constexpr size_t THE_NB_INV = 4096;  // power of 2
++  LocMemoEntry            myMul[THE_NB_MUL];
++  LocMemoEntry            myInv[THE_NB_INV];
++
++  static size_t slot(const void* theA, const void* theB, const size_t theSize)
++  {
++    uint64_t aH = (uint64_t)(uintptr_t)theA * 0x9E3779B97F4A7C15ULL;
++    aH ^= (uint64_t)(uintptr_t)theB * 0xC2B2AE3D27D4EB4FULL;
++    aH ^= aH >> 29;
++    return (size_t)(aH & (theSize - 1));
++  }
++};
++
++LocMemo& threadMemo()
++{
++  thread_local std::unique_ptr<LocMemo> aMemo;
++  if (!aMemo)
++  {
++    aMemo.reset(new LocMemo());
++  }
++  return *aMemo;
++}
++} // namespace
++
+ //=================================================================================================
+ 
+ TopLoc_Location::TopLoc_Location(const occ::handle<TopLoc_Datum3D>& D)
+@@ -65,6 +122,14 @@ TopLoc_Location TopLoc_Location::Inverted() const
+   {
+     return *this;
+   }
++  LocMemoEntry& anEntry =
++    threadMemo().myInv[LocMemo::slot(chainId(myItems), nullptr, LocMemo::THE_NB_INV)];
++  if (chainId(anEntry.myA) == chainId(myItems))
++  {
++    TopLoc_Location aMemoResult;
++    aMemoResult.myItems = anEntry.myResult;
++    return aMemoResult;
++  }
+ 
+   //
+   // the inverse of a Location is a chain in revert order
+@@ -77,6 +142,8 @@ TopLoc_Location TopLoc_Location::Inverted() const
+     result.myItems.Construct(TopLoc_ItemLocation(items.Value().myDatum, -items.Value().myPower));
+     items.Next();
+   }
++  anEntry.myA      = myItems;
++  anEntry.myResult = result.myItems;
+   return result;
+ }
+ 
+@@ -100,6 +167,16 @@ TopLoc_Location TopLoc_Location::Multiplied(const TopLoc_Location& Other) const
+     return *this;
+   }
+ 
++  LocMemoEntry& anEntry = threadMemo().myMul[LocMemo::slot(chainId(myItems),
++                                                          chainId(Other.myItems),
++                                                          LocMemo::THE_NB_MUL)];
++  if (chainId(anEntry.myA) == chainId(myItems) && chainId(anEntry.myB) == chainId(Other.myItems))
++  {
++    TopLoc_Location aMemoResult;
++    aMemoResult.myItems = anEntry.myResult;
++    return aMemoResult;
++  }
++
+   // prepend the queue of Other
+   TopLoc_Location result = Multiplied(Other.NextLocation());
+   // does the head of Other cancel the head of result
+@@ -117,6 +194,13 @@ TopLoc_Location TopLoc_Location::Multiplied(const TopLoc_Location& Other) const
+   {
+     result.myItems.Construct(TopLoc_ItemLocation(Other.FirstDatum(), p));
+   }
++  // the recursive call above may have reused this slot: store the result now
++  LocMemoEntry& aStore = threadMemo().myMul[LocMemo::slot(chainId(myItems),
++                                                         chainId(Other.myItems),
++                                                         LocMemo::THE_NB_MUL)];
++  aStore.myA      = myItems;
++  aStore.myB      = Other.myItems;
++  aStore.myResult = result.myItems;
+   return result;
+ }
+ 

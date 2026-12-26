@@ -1,0 +1,2 @@
+# a patch has the line ends of the file it changes: Git must not touch them
+*.patch -text

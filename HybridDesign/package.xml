@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>HybridDesign</name>
+  <description>HybridCAD on top of FreeCAD: one design space, a ribbon, Extrude with Objects to Cut, Hole by point, Combine, Joints, automatic cross-body references.</description>
+  <version>0.3.1-perf</version>
+  <date>2026-12-26</date>
+  <maintainer email="14357576+fozzfut@users.noreply.github.com">Ilia Sidorov</maintainer>
+  <license file="LICENSE">LicenseRef-Proprietary</license>
+  <url type="repository" branch="main">https://github.com/fozzfut/HybridCAD-beta</url>
+  <icon>Resources/icons/HybridDesign.svg</icon>
+  <freecadmin>1.1.0</freecadmin>
+  <content>
+    <workbench>
+      <name>HybridDesign</name>
+      <classname>HybridDesignWorkbench</classname>
+      <subdirectory>./</subdirectory>
+      <icon>Resources/icons/HybridDesign.svg</icon>
+      <tag>design</tag>
+    </workbench>
+    <preferencepack>
+      <name>HybridDesign_Light</name>
+      <description>HybridDesign light theme: neutral chrome (#F5F5F5 chrome, white canvas and panels), text at 7:1 or better, teal accent.</description>
+      <tag>HybridDesign</tag>
+      <type>Theme</type>
+      <tag>light</tag>
+      <subdirectory>./HybridDesign_Light/</subdirectory>
+      <file>HybridDesign_Light.qss</file>
+    </preferencepack>
+    <preferencepack>
+      <name>HybridDesign_Dark</name>
+      <description>HybridDesign dark theme: the same Material 3 roles re-picked for a dark ladder, not inverted.</description>
+      <tag>HybridDesign</tag>
+      <type>Theme</type>
+      <tag>dark</tag>
+      <subdirectory>./HybridDesign_Dark/</subdirectory>
+      <file>HybridDesign_Dark.qss</file>
+    </preferencepack>
+  </content>
+</package>

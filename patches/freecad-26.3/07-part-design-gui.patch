@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] PartDesignGui: failed results are shown before OK, bodies
+ keep the colours of their features
+
+- The panels of Fillet, Chamfer, Draft and Thickness show an error of
+  the preview and do not accept it.
+- New Body and dropping onto a body share one test for what can be a
+  base feature.
+- A body keeps the colours of its features.
+
+Taken from: the view providers of the circular, path and point patterns: FreeCAD's main branch, commit 3d63110805bb9737c58601569cd3c2f58dd40e8b.
+---
+ src/Mod/PartDesign/Gui/AppPartDesignGui.cpp   |  7 +++
+ src/Mod/PartDesign/Gui/CMakeLists.txt         |  7 +++
+ src/Mod/PartDesign/Gui/CommandBody.cpp        | 14 +++++
+ src/Mod/PartDesign/Gui/CommandPrimitive.cpp   |  7 +++
+ .../PartDesign/Gui/TaskChamferParameters.cpp  | 22 +++++++-
+ .../PartDesign/Gui/TaskDressUpParameters.cpp  | 52 +++++++++++++++----
+ .../PartDesign/Gui/TaskFeatureParameters.cpp  | 10 ++++
+ src/Mod/PartDesign/Gui/Utils.cpp              | 36 +++++++++++++
+ src/Mod/PartDesign/Gui/Utils.h                | 11 ++++
+ src/Mod/PartDesign/Gui/ViewProviderBody.cpp   | 11 +++-
+ .../Gui/ViewProviderCircularPattern.cpp       | 20 +++++++
+ .../Gui/ViewProviderCircularPattern.h         | 27 ++++++++++
+ .../Gui/ViewProviderPathPattern.cpp           | 20 +++++++
+ .../PartDesign/Gui/ViewProviderPathPattern.h  | 27 ++++++++++
+ .../Gui/ViewProviderPointPattern.cpp          | 20 +++++++
+ .../PartDesign/Gui/ViewProviderPointPattern.h | 27 ++++++++++
+ 16 files changed, 307 insertions(+), 11 deletions(-)
+ create mode 100644 src/Mod/PartDesign/Gui/ViewProviderCircularPattern.cpp
+ create mode 100644 src/Mod/PartDesign/Gui/ViewProviderCircularPattern.h
+ create mode 100644 src/Mod/PartDesign/Gui/ViewProviderPathPattern.cpp
+ create mode 100644 src/Mod/PartDesign/Gui/ViewProviderPathPattern.h
+ create mode 100644 src/Mod/PartDesign/Gui/ViewProviderPointPattern.cpp
+ create mode 100644 src/Mod/PartDesign/Gui/ViewProviderPointPattern.h
+
+diff --git a/src/Mod/PartDesign/Gui/AppPartDesignGui.cpp b/src/Mod/PartDesign/Gui/AppPartDesignGui.cpp
+index c666060ff1070b6d9abc2a386b8fa1e218c3f1fd..e281c0bebe09c6aba2a6fa397382eec0636c73f1 100644
+--- a/src/Mod/PartDesign/Gui/AppPartDesignGui.cpp
++++ b/src/Mod/PartDesign/Gui/AppPartDesignGui.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2008 Jürgen Riegel <juergen.riegel@web.de>              *
+@@ -49,6 +50,9 @@
+ #include "ViewProviderHelix.h"
+ #include "ViewProviderHole.h"
+ #include "ViewProviderLinearPattern.h"
++#include "ViewProviderCircularPattern.h"
++#include "ViewProviderPathPattern.h"
++#include "ViewProviderPointPattern.h"
+ #include "ViewProviderLoft.h"
+ #include "ViewProviderMirrored.h"
+ #include "ViewProviderMultiTransform.h"
+@@ -146,7 +150,10 @@ PyMOD_INIT_FUNC(PartDesignGui)
+     PartDesignGui::ViewProviderTransformed   ::init();
+     PartDesignGui::ViewProviderMirrored      ::init();
+     PartDesignGui::ViewProviderLinearPattern ::init();
++    PartDesignGui::ViewProviderPathPattern    ::init();
++    PartDesignGui::ViewProviderPointPattern   ::init();
+     PartDesignGui::ViewProviderPolarPattern  ::init();
++    PartDesignGui::ViewProviderCircularPattern::init();
+     PartDesignGui::ViewProviderScaled        ::init();
+     PartDesignGui::ViewProviderMultiTransform::init();
+     PartDesignGui::ViewProviderDatum         ::init();
+diff --git a/src/Mod/PartDesign/Gui/CMakeLists.txt b/src/Mod/PartDesign/Gui/CMakeLists.txt
+index 1a4f1716c9c04e020cdcaebb40086c27e40e4cbf..730069f43e6f7f901063571de9a64a794a2c2d31 100644
+--- a/src/Mod/PartDesign/Gui/CMakeLists.txt
++++ b/src/Mod/PartDesign/Gui/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ include_directories(
+     SYSTEM
+@@ -92,6 +93,12 @@ SET(PartDesignGuiViewProvider_SRCS
+     ViewProviderMirrored.h
+     ViewProviderLinearPattern.cpp
+     ViewProviderLinearPattern.h
++    ViewProviderCircularPattern.cpp
++    ViewProviderCircularPattern.h
++    ViewProviderPathPattern.cpp
++    ViewProviderPathPattern.h
++    ViewProviderPointPattern.cpp
++    ViewProviderPointPattern.h
+     ViewProviderPolarPattern.cpp
+     ViewProviderPolarPattern.h
+     ViewProviderScaled.cpp
+diff --git a/src/Mod/PartDesign/Gui/CommandBody.cpp b/src/Mod/PartDesign/Gui/CommandBody.cpp
+index 2d2a48d9ebf869fe0d8e7791a1fd2b11075f76d1..1dce21ba7eef00ff93c12112b0cfcdbcbafaf969 100644
+--- a/src/Mod/PartDesign/Gui/CommandBody.cpp
++++ b/src/Mod/PartDesign/Gui/CommandBody.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (C) 2015 Alexander Golubev (Fat-Zer) <fatzer2@gmail.com>    *
+@@ -23,6 +24,8 @@
+  ***************************************************************************/
+ 
+ 
++#include <algorithm>
++
+ #include <QApplication>
+ #include <QInputDialog>
+ #include <QMessageBox>
+@@ -123,6 +126,17 @@ void CmdPartDesignBody::activated(int iMsg)
+     std::vector<App::DocumentObject*> features = getSelection().getObjectsOfType(
+         App::DocumentObject::getClassTypeId()
+     );
++    // Only objects that can be a base feature count (canBeBaseFeature(), shared with dropping onto a
++    // body); the rest of the selection (spreadsheets, variable sets, containers, origin elements,
++    // ...) is left out silently, as while only Part::Feature objects were looked at.
++    features.erase(
++        std::remove_if(
++            features.begin(),
++            features.end(),
++            [](const App::DocumentObject* obj) { return !PartDesignGui::canBeBaseFeature(obj); }
++        ),
++        features.end()
++    );
+     App::DocumentObject* baseFeature = nullptr;
+     bool addtogroup = false;
+ 
+diff --git a/src/Mod/PartDesign/Gui/CommandPrimitive.cpp b/src/Mod/PartDesign/Gui/CommandPrimitive.cpp
+index 10b12a80fe04f07de3ca82d23f38376341d49b34..078211abb4d0c00dc40f6df934baf3a80a634b00 100644
+--- a/src/Mod/PartDesign/Gui/CommandPrimitive.cpp
++++ b/src/Mod/PartDesign/Gui/CommandPrimitive.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2015 Stefan Tröger (stefantroeger@gmx.net)              *
+@@ -106,6 +107,9 @@ void CmdPrimtiveCompAdditive::activated(int iMsg)
+         }
+     }
+ 
++    if (!_pcAction) {
++        createAction();
++    }
+     Gui::ActionGroup* pcAction = qobject_cast<Gui::ActionGroup*>(_pcAction);
+     pcAction->setIcon(pcAction->actions().at(iMsg)->icon());
+ 
+@@ -297,6 +301,9 @@ void CmdPrimtiveCompSubtractive::activated(int iMsg)
+         return;
+     }
+ 
++    if (!_pcAction) {
++        createAction();
++    }
+     Gui::ActionGroup* pcAction = qobject_cast<Gui::ActionGroup*>(_pcAction);
+     pcAction->setIcon(pcAction->actions().at(iMsg)->icon());
+ 
+diff --git a/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp b/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
+index 110affea9462005df4af2dc773ba99188301958b..0a543eb61b0cc99b9e9b7b8e6c2519fb7988a133 100644
+--- a/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskChamferParameters.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2011 Juergen Riegel <FreeCAD@juergen-riegel.net>        *
+@@ -222,6 +223,8 @@ void TaskChamferParameters::onTypeChanged(int index)
+         chamfer->recomputeFeature();
+         // hide the chamfer if there was a computation error
+         hideOnError();
++        // the recompute has just (re)written ReferenceFaces, which decides the gizmos' faces
++        setGizmoPositions();
+     }
+ }
+ 
+@@ -413,9 +416,26 @@ void TaskChamferParameters::setGizmoPositions()
+     Part::TopoShape edge = shapes[0];
+     auto [face1, face2] = getAdjacentFacesFromEdge(edge, baseShape);
+ 
++    // The feature records the face it measured Size (and the Angle) on for every edge
++    // ("EdgeN:FaceM", FlipDirection already applied): put the first gizmo on that face. Without the
++    // record (Equal distance, or an older feature) fall back to the first adjacent face + Flip.
++    bool fromRecord = false;
++    const std::string edgeKey = "Edge" + std::to_string(baseShape.findShape(edge.getShape())) + ":";
++    for (const auto& rec : chamfer->ReferenceFaces.getValues()) {
++        if (rec.rfind(edgeKey, 0) != 0) {
++            continue;
++        }
++        TopoDS_Shape ref = baseShape.getSubShape(rec.substr(edgeKey.size()).c_str(), true);
++        if (!ref.IsNull() && ref.IsSame(face2) && !face1.IsSame(face2)) {
++            std::swap(face1, face2);
++        }
++        fromRecord = !ref.IsNull();
++        break;
++    }
++
+     DraggerPlacementProps props = getDraggerPlacementFromEdgeAndFace(edge, face1);
+     DraggerPlacementProps props2 = getDraggerPlacementFromEdgeAndFace(edge, face2);
+-    if (ui->flipDirection->isChecked()) {
++    if (!fromRecord && ui->flipDirection->isChecked()) {
+         std::swap(props, props2);
+     }
+ 
+diff --git a/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp b/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
+index 7dd78a13505177238ef27dcc6459bbdc4f88b624..e4d1212ae33bed9477e7677c33d457638a7cfca8 100644
+--- a/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskDressUpParameters.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2012 Jan Rheinländer                                    *
+@@ -25,17 +26,22 @@
+ 
+ 
+ #include <QAction>
+-#include <QApplication>
+-#include <QKeyEvent>
++#include <QApplication>
++#include <QDialogButtonBox>
++#include <QKeyEvent>
++#include <QLabel>
+ #include <QListWidget>
+ #include <QListWidgetItem>
+-#include <QTimer>
++#include <QTimer>
++#include <QPushButton>
++#include <QVBoxLayout>
+ 
+ 
+ #include <App/Application.h>
+ #include <App/Document.h>
+ #include <App/DocumentObject.h>
+-#include <App/Transactions.h>
++#include <App/Transactions.h>
++#include <Base/Console.h>
+ #include <Gui/BitmapFactory.h>
+ #include <Gui/Command.h>
+ #include <Gui/Selection/Selection.h>
+@@ -418,11 +424,39 @@ void TaskDressUpParameters::removeItemFromListWidget(QListWidget* widget, const
+     }
+ }
+ 
+-void TaskDressUpParameters::hideOnError()
+-{
+-    App::DocumentObject* dressup = DressUpView->getObject();
+-    DressUpView->setErrorState(dressup->isError());
+-}
++void TaskDressUpParameters::hideOnError()
++{
++    App::DocumentObject* dressup = DressUpView->getObject();
++    const bool failed = dressup->isError();
++    DressUpView->setErrorState(failed);
++    auto* status = findChild<QLabel*>(QStringLiteral("dressUpErrorStatus"));
++    if (!status) {
++        status = new QLabel(this);
++        status->setObjectName(QStringLiteral("dressUpErrorStatus"));
++        status->setAccessibleName(tr("Operation status"));
++        status->setWordWrap(true);
++        status->setTextFormat(Qt::PlainText);
++        groupLayout()->addWidget(status);
++    }
++    const QString message = failed
++        ? tr("Operation failed: %1. Change the radius or size, or select another edge.")
++              .arg(QString::fromUtf8(dressup->getStatusString()))
++        : QString();
++    if (failed && status->text() != message) {
++        Base::Console().error("{}\n", message.toUtf8().constData());
++    }
++    status->setText(message);
++    status->setVisible(failed);
++    // The task view can be a QWidget container rather than a QDockWidget.
++    // Change only the visible task dialog; retain normal Cancel handling.
++    for (auto* box : window()->findChildren<QDialogButtonBox*>()) {
++        if (box->isVisible()) {
++            if (auto* button = box->button(QDialogButtonBox::Ok)) {
++                button->setEnabled(!failed);
++            }
++        }
++    }
++}
+ 
+ ViewProviderDressUp* TaskDressUpParameters::getDressUpView() const
+ {
+diff --git a/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp b/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
+index fbad7b39bae7c7ee0e083df3fa029aeac06f9a54..5bf6591e7c4fb61be40fdde5966875f05639611e 100644
+--- a/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
++++ b/src/Mod/PartDesign/Gui/TaskFeatureParameters.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (C) 2015 Alexander Golubev (Fat-Zer) <fatzer2@gmail.com>    *
+@@ -53,6 +54,15 @@ TaskPreviewParameters::TaskPreviewParameters(ViewProvider* vp, QWidget* parent)
+     , vp(vp)
+     , ui(std::make_unique<Ui_TaskPreviewParameters>())
+ {
++    // The preview changes feature/base visibility before derived parameter
++    // widgets exist. Include those first changes in the common edit so both
++    // Cancel and a later Undo restore the pre-panel document state.
++    auto* object = vp->getObject();
++    auto* document = object->getDocument();
++    if (document->getBookedTransactionID() == App::NullTransaction) {
++        const std::string name = std::string("Edit ") + object->Label.getValue();
++        document->openTransaction(name.c_str());
++    }
+     vp->showPreviousFeature(!hGrp->GetBool("ShowFinal", false));
+     vp->showPreview(hGrp->GetBool("ShowTransparentPreview", true));
+ 
+diff --git a/src/Mod/PartDesign/Gui/Utils.cpp b/src/Mod/PartDesign/Gui/Utils.cpp
+index 34a4401a21c60f6f6ed1f5b940e4cbb13dbcddde..4222b95b78f92cfc68cd18c00e318f2fe961ec10 100644
+--- a/src/Mod/PartDesign/Gui/Utils.cpp
++++ b/src/Mod/PartDesign/Gui/Utils.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (C) 2015 Alexander Golubev (Fat-Zer) <fatzer2@gmail.com>    *
+@@ -23,11 +24,15 @@
+  ***************************************************************************/
+ 
+ 
++#include <algorithm>
++
+ #include <QMessageBox>
+ #include <gp_Pln.hxx>
+ #include <Precision.hxx>
+ 
+ 
++#include <App/GeoFeature.h>
++#include <App/Link.h>
+ #include <App/Origin.h>
+ #include <App/Datums.h>
+ #include <App/Part.h>
+@@ -35,6 +40,7 @@
+ #include <Gui/CommandT.h>
+ #include <Gui/MainWindow.h>
+ #include <Gui/MDIView.h>
++#include <Mod/Part/App/PropertyTopoShape.h>
+ #include <Mod/PartDesign/App/Body.h>
+ #include <Mod/PartDesign/App/Feature.h>
+ #include <Mod/PartDesign/App/FeatureSketchBased.h>
+@@ -540,6 +546,36 @@ void relinkToBody(PartDesign::Feature* feature)
+     }
+ }
+ 
++bool canBeBaseFeature(const App::DocumentObject* object)
++{
++    auto ownsPartShape = [](const App::DocumentObject* obj) {
++        return obj->isDerivedFrom<Part::Feature>()
++            || freecad_cast<const Part::PropertyPartShape*>(
++                App::GeoFeature::getPropertyOfGeometry(obj)
++            );
++    };
++    // Follow links to the object that holds the geometry. DocumentObject::getLinkedObject() stops
++    // at a link array (LinkBaseExtension::extensionGetLinkedObject() returns the array itself while
++    // ElementCount > 0), so a link step goes through LinkBaseExtension::getTrueLinkedObject(), which
++    // also resolves the array to its target. A link group has no target and ends the walk.
++    std::vector<const App::DocumentObject*> visited;
++    while (object && std::ranges::find(visited, object) == visited.end()) {
++        if (ownsPartShape(object)) {
++            return true;
++        }
++        visited.push_back(object);
++        const App::DocumentObject* next = nullptr;
++        if (auto* link = object->getExtensionByType<App::LinkBaseExtension>(true)) {
++            next = link->getTrueLinkedObject(true);
++        }
++        else {
++            next = object->getLinkedObject(true);
++        }
++        object = next;
++    }
++    return false;
++}
++
+ bool isFeatureMovable(App::DocumentObject* const feat)
+ {
+     if (!feat) {
+diff --git a/src/Mod/PartDesign/Gui/Utils.h b/src/Mod/PartDesign/Gui/Utils.h
+index 894a901de7c827a3d26c08cdc6ed7e2cd355b0f6..347249b1e9dcf89f081c9de5deb0cc084c5fcc19 100644
+--- a/src/Mod/PartDesign/Gui/Utils.h
++++ b/src/Mod/PartDesign/Gui/Utils.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (C) 2015 Alexander Golubev (Fat-Zer) <fatzer2@gmail.com>    *
+@@ -122,4 +123,14 @@ std::vector<App::DocumentObject*> collectMovableDependencies(
+ /// Relink sketches and datums to target body's origin
+ void relinkToOrigin(App::DocumentObject* feature, PartDesign::Body* body);
+ 
++/**
++ * Returns true if the object can become the BaseFeature of a body: it owns Part geometry (a
++ * Part::Feature, or a GeoFeature whose geometry property is a Part shape), directly or as the final
++ * target of a link, a link array or a chain of them. Objects without Part geometry of their own
++ * (spreadsheets, variable sets, meshes, points, App::Part and group containers, link groups, origin
++ * and App datum elements, links to any of them) are not base feature candidates. Whether the shape
++ * is empty is not checked here.
++ */
++bool canBeBaseFeature(const App::DocumentObject* object);
++
+ }  // namespace PartDesignGui
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderBody.cpp b/src/Mod/PartDesign/Gui/ViewProviderBody.cpp
+index e5ff77243d8987af67a340a05c08b544484674bf..0e560d2258503ab044fd1bff43b3812a0df661d4 100644
+--- a/src/Mod/PartDesign/Gui/ViewProviderBody.cpp
++++ b/src/Mod/PartDesign/Gui/ViewProviderBody.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2011 Juergen Riegel <FreeCAD@juergen-riegel.net>        *
+@@ -408,6 +409,12 @@ void ViewProviderBody::onChanged(const App::Property* prop)
+ 
+ void ViewProviderBody::unifyVisualProperty(const App::Property* prop)
+ {
++    // A notification that must not mark the document modified (Property::NoModify: the base view provider
++    // re-applying its own materials after a real rebuild of its nodes, ViewProviderExt.cpp) is not a change of
++    // the body's appearance, so it must not modify the features either.
++    if (prop->testStatus(App::Property::NoModify)) {
++        return;
++    }
+ 
+     if (!pcObject || isRestoring()) {
+         return;
+@@ -548,7 +555,9 @@ bool ViewProviderBody::canDropObject(App::DocumentObject* obj) const
+     else if (obj->isDerivedFrom<Part::Part2DObject>()) {
+         return true;
+     }
+-    else if (!hasBaseFeatureShape(obj)) {
++    // The rest can only be moved into the body or become its BaseFeature: accept objects that can
++    // be a base feature (the same test PartDesign_Body applies to the selection) with a shape.
++    else if (!PartDesignGui::canBeBaseFeature(obj) || !hasBaseFeatureShape(obj)) {
+         return false;
+     }
+     else if (PartDesign::Body::findBodyOf(obj)) {
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderCircularPattern.cpp b/src/Mod/PartDesign/Gui/ViewProviderCircularPattern.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..432e27adee009fe66cd4c0136538abcb545fb7d5
+--- /dev/null
++++ b/src/Mod/PartDesign/Gui/ViewProviderCircularPattern.cpp
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++#include "ViewProviderCircularPattern.h"
++
++using namespace PartDesignGui;
++
++PROPERTY_SOURCE(PartDesignGui::ViewProviderCircularPattern, PartDesignGui::ViewProviderPolarPattern)
++
++void ViewProviderCircularPattern::setupContextMenu(QMenu* menu, QObject* receiver, const char* member)
++{
++    addDefaultAction(menu, tr("Edit Circular Pattern"));
++    PartDesignGui::ViewProvider::setupContextMenu(menu, receiver, member);
++}
++
++const std::string& ViewProviderCircularPattern::featureName() const
++{
++    static const std::string name = "CircularPattern";
++    return name;
++}
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderCircularPattern.h b/src/Mod/PartDesign/Gui/ViewProviderCircularPattern.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f79812b18d97fad7616ea03cb16c4308722a517b
+--- /dev/null
++++ b/src/Mod/PartDesign/Gui/ViewProviderCircularPattern.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++#pragma once
++
++#include "ViewProviderPolarPattern.h"
++
++namespace PartDesignGui
++{
++
++class ViewProviderCircularPattern: public ViewProviderPolarPattern
++{
++    Q_DECLARE_TR_FUNCTIONS(PartDesignGui::ViewProviderCircularPattern)
++    PROPERTY_HEADER_WITH_OVERRIDE(PartDesignGui::ViewProviderCircularPattern);
++
++public:
++    ViewProviderCircularPattern()
++    {
++        menuName = tr("Circular Pattern Parameters");
++        sPixmap = "PartDesign_CircularPattern.svg";
++    }
++
++    const std::string& featureName() const override;
++    void setupContextMenu(QMenu*, QObject*, const char*) override;
++};
++
++}  // namespace PartDesignGui
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderPathPattern.cpp b/src/Mod/PartDesign/Gui/ViewProviderPathPattern.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..458a15dc7c15882999a995b42191a6522023371a
+--- /dev/null
++++ b/src/Mod/PartDesign/Gui/ViewProviderPathPattern.cpp
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++#include "ViewProviderPathPattern.h"
++
++using namespace PartDesignGui;
++
++PROPERTY_SOURCE(PartDesignGui::ViewProviderPathPattern, PartDesignGui::ViewProviderLinearPattern)
++
++void ViewProviderPathPattern::setupContextMenu(QMenu* menu, QObject* receiver, const char* member)
++{
++    addDefaultAction(menu, tr("Edit Path Pattern"));
++    PartDesignGui::ViewProvider::setupContextMenu(menu, receiver, member);
++}
++
++const std::string& ViewProviderPathPattern::featureName() const
++{
++    static const std::string name = "PathPattern";
++    return name;
++}
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderPathPattern.h b/src/Mod/PartDesign/Gui/ViewProviderPathPattern.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e45fbf3edf9df71d19e87b3c43f97ce1dab0164
+--- /dev/null
++++ b/src/Mod/PartDesign/Gui/ViewProviderPathPattern.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++#pragma once
++
++#include "ViewProviderLinearPattern.h"
++
++namespace PartDesignGui
++{
++
++class ViewProviderPathPattern: public ViewProviderLinearPattern
++{
++    Q_DECLARE_TR_FUNCTIONS(PartDesignGui::ViewProviderPathPattern)
++    PROPERTY_HEADER_WITH_OVERRIDE(PartDesignGui::ViewProviderPathPattern);
++
++public:
++    ViewProviderPathPattern()
++    {
++        menuName = tr("Path Pattern Parameters");
++        sPixmap = "PartDesign_PathPattern.svg";
++    }
++
++    const std::string& featureName() const override;
++    void setupContextMenu(QMenu*, QObject*, const char*) override;
++};
++
++}  // namespace PartDesignGui
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderPointPattern.cpp b/src/Mod/PartDesign/Gui/ViewProviderPointPattern.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5f4404ffd30173d1a230349dadde787a8d9d1cb
+--- /dev/null
++++ b/src/Mod/PartDesign/Gui/ViewProviderPointPattern.cpp
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++#include "ViewProviderPointPattern.h"
++
++using namespace PartDesignGui;
++
++PROPERTY_SOURCE(PartDesignGui::ViewProviderPointPattern, PartDesignGui::ViewProviderLinearPattern)
++
++void ViewProviderPointPattern::setupContextMenu(QMenu* menu, QObject* receiver, const char* member)
++{
++    addDefaultAction(menu, tr("Edit Point Pattern"));
++    PartDesignGui::ViewProvider::setupContextMenu(menu, receiver, member);
++}
++
++const std::string& ViewProviderPointPattern::featureName() const
++{
++    static const std::string name = "PointPattern";
++    return name;
++}
+diff --git a/src/Mod/PartDesign/Gui/ViewProviderPointPattern.h b/src/Mod/PartDesign/Gui/ViewProviderPointPattern.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dbb5d665b1c09df9306ae379c519592d23cf3c8
+--- /dev/null
++++ b/src/Mod/PartDesign/Gui/ViewProviderPointPattern.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++#pragma once
++
++#include "ViewProviderLinearPattern.h"
++
++namespace PartDesignGui
++{
++
++class ViewProviderPointPattern: public ViewProviderLinearPattern
++{
++    Q_DECLARE_TR_FUNCTIONS(PartDesignGui::ViewProviderPointPattern)
++    PROPERTY_HEADER_WITH_OVERRIDE(PartDesignGui::ViewProviderPointPattern);
++
++public:
++    ViewProviderPointPattern()
++    {
++        menuName = tr("Point Pattern Parameters");
++        sPixmap = "PartDesign_PointPattern.svg";
++    }
++
++    const std::string& featureName() const override;
++    void setupContextMenu(QMenu*, QObject*, const char*) override;
++};
++
++}  // namespace PartDesignGui

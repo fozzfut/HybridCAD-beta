@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] HybridCAD: list of the changed files
+
+- Every changed file carries a notice on its first lines (LGPL 2.1,
+  section 2b); the notice refers to this list.
+---
+ CHANGES-HybridCAD.txt | 161 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 161 insertions(+)
+ create mode 100644 CHANGES-HybridCAD.txt
+
+diff --git a/CHANGES-HybridCAD.txt b/CHANGES-HybridCAD.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f4877510f209d03dfa4870f76be5338ab302771
+--- /dev/null
++++ b/CHANGES-HybridCAD.txt
+@@ -0,0 +1,161 @@
++Changes of HybridCAD in Open CASCADE Technology, https://github.com/Open-Cascade-SAS/OCCT, tag V8_0_1
++
++Every changed file carries a notice on its first lines. A = added, M = changed, D = removed.
++Files with a star have no place for a comment.
++
++M   adm/MODULES
++M*  resources/DrawResources/DrawPlugin
++A   src/Draw/TKGeomCertTest/CMakeLists.txt
++A   src/Draw/TKGeomCertTest/EXTERNLIB.cmake
++A   src/Draw/TKGeomCertTest/FILES.cmake
++A   src/Draw/TKGeomCertTest/GeomCertTest/FILES.cmake
++A   src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.cxx
++A   src/Draw/TKGeomCertTest/GeomCertTest/GeomCertTest.hxx
++A   src/Draw/TKGeomCertTest/PACKAGES.cmake
++M   src/Draw/TOOLKITS.cmake
++M   src/FoundationClasses/TKMath/TopLoc/TopLoc_Location.cxx
++M   src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Builder.cxx
++M   src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_Builder_3.cxx
++M   src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_RemoveFeatures.cxx
++M   src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_RemoveFeatures.hxx
++M   src/ModelingAlgorithms/TKBO/BOPAlgo/BOPAlgo_ShellSplitter.cxx
++M   src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools.hxx
++M   src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools2D.cxx
++M   src/ModelingAlgorithms/TKBO/BOPTools/BOPTools_AlgoTools_1.cxx
++M   src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Defeaturing.cxx
++M   src/ModelingAlgorithms/TKBO/BRepAlgoAPI/BRepAlgoAPI_Defeaturing.hxx
++M   src/ModelingAlgorithms/TKBO/IntTools/IntTools_Context.cxx
++M   src/ModelingAlgorithms/TKBO/IntTools/IntTools_Context.hxx
++M   src/ModelingAlgorithms/TKBO/IntTools/IntTools_FClass2d.cxx
++M   src/ModelingAlgorithms/TKBO/IntTools/IntTools_FaceFace.cxx
++M   src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_OffsetWire.cxx
++M   src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.cxx
++M   src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.hxx
++M   src/ModelingAlgorithms/TKBool/EXTERNLIB.cmake
++M   src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_FREGU.cxx
++M   src/ModelingAlgorithms/TKFillet/BRepBlend/BRepBlend_Walking.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder.hxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_0.hxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_1.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_C1.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Builder_SpKP.cxx
++A   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_RidgeIntersection.pxx
++A   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Unfold.cxx
++A   src/ModelingAlgorithms/TKFillet/ChFi3d/ChFi3d_Unfold.hxx
++M   src/ModelingAlgorithms/TKFillet/ChFi3d/FILES.cmake
++M   src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCon.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChAsymPlnCyl.cxx
++M   src/ModelingAlgorithms/TKFillet/ChFiKPart/ChFiKPart_ComputeData_ChPlnCyl.cxx
++M   src/ModelingAlgorithms/TKGeomAlgo/EXTERNLIB.cmake
++M   src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/FILES.cmake
++A   src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.cxx
++A   src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.pxx
++M   src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_TheQuadCurvExactHInter.cxx
++A   src/ModelingAlgorithms/TKGeomCertBRep/CMakeLists.txt
++A   src/ModelingAlgorithms/TKGeomCertBRep/EXTERNLIB.cmake
++A   src/ModelingAlgorithms/TKGeomCertBRep/FILES.cmake
++A*  src/ModelingAlgorithms/TKGeomCertBRep/GeomCertBRep/API.md
++A   src/ModelingAlgorithms/TKGeomCertBRep/GeomCertBRep/FILES.cmake
++A   src/ModelingAlgorithms/TKGeomCertBRep/GeomCertBRep/GeomCertBRep_EdgeDeviation.cxx
++A   src/ModelingAlgorithms/TKGeomCertBRep/GeomCertBRep/GeomCertBRep_EdgeDeviation.hxx
++A   src/ModelingAlgorithms/TKGeomCertBRep/GeomCertBRep/GeomCertBRep_Extension.pxx
++A   src/ModelingAlgorithms/TKGeomCertBRep/GeomCertBRep/GeomCertBRep_TaylorModel.pxx
++A   src/ModelingAlgorithms/TKGeomCertBRep/PACKAGES.cmake
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
++A   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BucketClass2d.hxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.cxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.hxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FaceChecker.cxx
++A   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FreeEdgeRetry.pxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_IncrementalMesh.cxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.cxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.hxx
++M   src/ModelingAlgorithms/TKMesh/BRepMesh/FILES.cmake
++A   src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_Cav034.pxx
++M   src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_Inter3d.cxx
++M   src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_MakeOffset.cxx
++M   src/ModelingAlgorithms/TKOffset/BRepOffset/BRepOffset_Tool.cxx
++M   src/ModelingAlgorithms/TKOffset/BRepOffset/FILES.cmake
++M   src/ModelingAlgorithms/TKOffset/BRepOffsetAPI/BRepOffsetAPI_DraftAngle.cxx
++M   src/ModelingAlgorithms/TKOffset/BRepOffsetAPI/BRepOffsetAPI_MakePipeShell.cxx
++M   src/ModelingAlgorithms/TKOffset/BRepOffsetAPI/BRepOffsetAPI_MakePipeShell.hxx
++M   src/ModelingAlgorithms/TKOffset/Draft/Draft_ErrorStatus.hxx
++M   src/ModelingAlgorithms/TKOffset/Draft/Draft_Modification.cxx
++M   src/ModelingAlgorithms/TKOffset/Draft/Draft_Modification.hxx
++M   src/ModelingAlgorithms/TKOffset/Draft/Draft_Modification_1.cxx
++M   src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_IntersectionTool.cxx
++M   src/ModelingAlgorithms/TKShHealing/ShapeFix/ShapeFix_Shell.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepBndLib/BRepBndLib.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepBuilderAPI/BRepBuilderAPI_PipeError.hxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Analyzer.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_BoxPairs.hxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Edge.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Face.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_FaceCache.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_FaceCache.hxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Shell.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_SubShapeIndex.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_SubShapeIndex.hxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Vertex.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_Wire.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_WireClass2d.cxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/BRepCheck_WireClass2d.hxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepCheck/FILES.cmake
++M   src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepClass3d/BRepClass3d_SolidExplorer.hxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/BRepGProp.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/BRepGProp_Gauss.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/BRepGProp_Gauss.hxx
++A   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/BRepGProp_PiecewiseQuadrature.pxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/BRepGProp_Sinert.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/BRepGProp_Vinert.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepGProp/FILES.cmake
++M   src/ModelingAlgorithms/TKTopAlgo/BRepLib/BRepLib.cxx
++M   src/ModelingAlgorithms/TKTopAlgo/BRepLib/BRepLib_MakeSolid.cxx
++M   src/ModelingAlgorithms/TOOLKITS.cmake
++M   src/ModelingData/TKBRep/BRepGraph/BRepGraph_ShapesView.cxx
++M   src/ModelingData/TKBRep/BRepGraphInc/BRepGraphInc_Populate.cxx
++M   src/ModelingData/TKBRep/BRepGraphInc/BRepGraphInc_Storage.cxx
++M   src/ModelingData/TKBRep/BRepGraphInc/BRepGraphInc_Storage.hxx
++M   src/ModelingData/TKGeomBase/Extrema/Extrema_GenExtPS.cxx
++A   src/ModelingData/TKGeomCert/CMakeLists.txt
++A   src/ModelingData/TKGeomCert/EXTERNLIB.cmake
++A   src/ModelingData/TKGeomCert/FILES.cmake
++A*  src/ModelingData/TKGeomCert/GeomCert/API.md
++A   src/ModelingData/TKGeomCert/GeomCert/FILES.cmake
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Bezier.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Bezier.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Cone.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Cone.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Curvature.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Curvature.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_CurveEnclosure.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_CurveEnclosure.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_CurveSurfaceRoots.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_CurveSurfaceRoots.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_CurveWindow.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_CurveWindow.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Domain.pxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Extraction.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Extraction.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_IVec3.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Interval.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Jet.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Jet3.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Mutant.pxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_SolverN.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_SolverN.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Subdivision.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_Subdivision.hxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_SurfaceEnclosure.cxx
++A   src/ModelingData/TKGeomCert/GeomCert/GeomCert_SurfaceEnclosure.hxx
++A   src/ModelingData/TKGeomCert/PACKAGES.cmake
++M   src/ModelingData/TOOLKITS.cmake
++A   tools/GeomCertBRepC/GeomCertBRepC.cxx
++A   tools/GeomCertBRepC/README.txt

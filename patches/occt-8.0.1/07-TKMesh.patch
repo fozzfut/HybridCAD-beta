@@ -1,0 +1,3681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TKMesh: meshes without quadratic passes, two meshers on
+ shared faces
+
+- A classifier with buckets and a growing grid of circles take the place
+  of passes over all segments and all triangles.
+- Free-form faces get a grid by their own criteria where this is
+  cheaper.
+- A mesher owns the faces and edges it writes to: two meshers on shared
+  faces no longer spoil each other's data.
+---
+ .../TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx |  15 +
+ .../BRepMesh/BRepMesh_BucketClass2d.hxx       | 449 +++++++++
+ .../TKMesh/BRepMesh/BRepMesh_CircleTool.cxx   | 847 ++++++++++++++++-
+ .../TKMesh/BRepMesh/BRepMesh_CircleTool.hxx   |  25 +
+ .../TKMesh/BRepMesh/BRepMesh_Classifier.cxx   |  18 +-
+ .../TKMesh/BRepMesh/BRepMesh_Classifier.hxx   |   7 +-
+ .../TKMesh/BRepMesh/BRepMesh_Delaun.cxx       | 123 +++
+ ...Mesh_DelaunayDeflectionControlMeshAlgo.hxx |  89 +-
+ .../TKMesh/BRepMesh/BRepMesh_FaceChecker.cxx  | 515 +++++++++-
+ .../BRepMesh/BRepMesh_FreeEdgeRetry.pxx       |  30 +
+ .../BRepMesh/BRepMesh_IncrementalMesh.cxx     | 117 +++
+ .../BRepMesh/BRepMesh_NURBSRangeSplitter.cxx  | 899 +++++++++++++++++-
+ .../BRepMesh/BRepMesh_NURBSRangeSplitter.hxx  |  35 +-
+ .../TKMesh/BRepMesh/FILES.cmake               |   3 +
+ 14 files changed, 3120 insertions(+), 52 deletions(-)
+ create mode 100644 src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BucketClass2d.hxx
+ create mode 100644 src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FreeEdgeRetry.pxx
+
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
+index 97b0eaefe2df4363b07f730d0364aac057687566..8e3752ed8bed8da449887b4fe6cdcad5e7772e40 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BaseMeshAlgo.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-04-19
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -14,6 +15,7 @@
+ // commercial license or contractual agreement.
+ 
+ #include <BRepMesh_BaseMeshAlgo.hxx>
++#include <BRepMesh_FreeEdgeRetry.pxx>
+ #include <IMeshData_Wire.hxx>
+ #include <IMeshData_Edge.hxx>
+ #include <IMeshData_PCurve.hxx>
+@@ -38,6 +40,19 @@ void BRepMesh_BaseMeshAlgo::Perform(const IMeshData::IFaceHandle& theDFace,
+                                     const IMeshTools_Parameters&  theParameters,
+                                     const Message_ProgressRange&  theRange)
+ {
++  // K-MESH-PREVIEW: the stock Delaunay insertion unless this face's splitter turns the retry on;
++  // the flag is cleared again on every way out of this call (return, any exception) by the guard
++  // (review round 2, R2-2: the thread may next run another BRepMesh_Delaun user)
++  struct FreeEdgeRetryGuard
++  {
++    FreeEdgeRetryGuard() { BRepMesh_SetFreeEdgeRetry(false); }
++
++    ~FreeEdgeRetryGuard() { BRepMesh_SetFreeEdgeRetry(false); }
++
++    FreeEdgeRetryGuard(const FreeEdgeRetryGuard&)            = delete;
++    FreeEdgeRetryGuard& operator=(const FreeEdgeRetryGuard&) = delete;
++  } aFreeEdgeRetryGuard;
++
+   try
+   {
+     OCC_CATCH_SIGNALS
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BucketClass2d.hxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BucketClass2d.hxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..1211d536b8f978f358999e5edfbcf1d4a4409aea
+--- /dev/null
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_BucketClass2d.hxx
+@@ -0,0 +1,449 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// Copyright (c) 2026 — modification of Open CASCADE Technology 8.0.1 for FreeCAD (defect 012,
++// https://github.com/fozzfut/freecad-kernel-fixes). Distributed under GNU LGPL 2.1 with the Open
++// CASCADE exception, as the rest of OCCT.
++//
++// Point-in-polygon with EXACTLY the answers of CSLib_Class2d::SiDans (OCCT 8.0.1, TKMath,
++// CSLib_Class2d.cxx: init, SiDans, internalSiDans, internalSiDansOuOn, transformToNormalized) -
++// every per-segment predicate uses the same floating-point expressions - but a query visits only
++// the segments/vertices that can change its answer, found through uniform buckets over the
++// normalized polygon:
++//   parity (ray to +x)  : segments whose y-interval contains Py   -> y-buckets of segments
++//   ON test 1 (vertex)  : vertices within the open box of Tolu/Tolv -> y-buckets of vertices
++//   ON test 2 (x-cross) : segments whose x-interval strictly contains Px -> x-buckets of segments
++// CSLib_Class2d scans all N segments for every query; on the face of a ball screw (14 149
++// boundary segments) that scan was 35-39 % of the meshing time
++// (<work>/cad-perf-research/tessellation).
++//
++// 8.0.1 semantics (resynced 26.09.2026 from CSLib_Class2d.cxx of V8_0_1; the 7.8.1 copy differed):
++//  - ON test 2 skips nearly vertical segments: std::abs(aEdgeDx) > Precision::PConfusion()
++//    (CSLib_Class2d.cxx:305-306);
++//  - the four tolerance-corner checks run only when myTolU > 0.0 || myTolV > 0.0 (7.8.1: any
++//    non-zero tolerance, i.e. also a negative or NaN one);
++//  - the point arrays are NCollection_Array1<double> members sized by Resize(0, N, false), as
++//    8.0.1 init() sizes them, so their allocation and its failure are the stock ones.
++//
++// Why no candidate is ever missed: bucketOf() is monotone non-decreasing in its argument, and every
++// predicate that can fire implies (in exact arithmetic on the stored doubles, since a - b < 0 <=> a
++// < b and rounding is monotone) that the stored coordinate lies between the two query bounds whose
++// buckets are scanned. The extra PConfusion guard of ON test 2 only removes firings, so the x-bucket
++// candidates remain a superset. The order of the visited segments does not matter: parity is a
++// count, ON is "any segment". A polygon with a non-finite coordinate falls back to one bucket (= the
++// full scan of CSLib_Class2d). Small polygons (N < THE_MIN_BUCKETED segments) and every one-bucket
++// case skip the tables and run CSLib's own fused loops (fullSiDansOuOn / fullParity: same
++// expressions, same order), so a face with a short boundary pays no extra cost over CSLib_Class2d.
++// Identity also relies on the floating-point model: OCCT's TKMath (CSLib_Class2d) and TKMesh (this
++// class) must both be compiled with /fp:precise (or the equivalent) and WITHOUT floating-point
++// contraction into FMA (MSVC: no /fp:contract, no /fp:fast; GCC/Clang: -ffp-contract=off),
++// otherwise the same source expression may round differently in the two libraries. Out of memory:
++// the bucket tables are extra memory that stock never asks for: if they cannot be allocated
++// (std::bad_alloc), the class drops them and answers with CSLib's full scan (K = 1) - the same
++// answers, and no new exception type reaches the caller. Test hook (BREPMESH_BUCKETCLASS2D_TESTHOOKS,
++// defined only by classcmp) makes the table allocation fail for real: an impossible request to
++// operator new.
++#ifndef _BRepMesh_BucketClass2d_HeaderFile
++#define _BRepMesh_BucketClass2d_HeaderFile
++
++#include <Standard.hxx>
++#include <Standard_DefineAlloc.hxx>
++#include <gp_Pnt2d.hxx>
++#include <NCollection_Array1.hxx>
++#include <Precision.hxx>
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <new>
++#include <vector>
++
++class BRepMesh_BucketClass2d
++{
++public:
++  DEFINE_STANDARD_ALLOC
++
++  BRepMesh_BucketClass2d(const NCollection_Array1<gp_Pnt2d>& thePnts,
++                         const double                        theTolU,
++                         const double                        theTolV,
++                         const double                        theUMin,
++                         const double                        theVMin,
++                         const double                        theUMax,
++                         const double                        theVMax)
++      : myUmin(theUMin),
++        myVmin(theVMin),
++        myUmax(theUMax),
++        myVmax(theVMax),
++        myN(0),
++        myTolu(0.),
++        myTolv(0.)
++  {
++    // == CSLib_Class2d::init (8.0.1)
++    if (theUMax <= theUMin || theVMax <= theVMin || thePnts.Length() < 3)
++      return;
++    myN    = thePnts.Length();
++    myTolu = theTolU;
++    myTolv = theTolV;
++    // == myPnts2dX.Resize(0, myPointsCount, false); myPnts2dY.Resize(0, myPointsCount, false);
++    myPntsX.Resize(0, myN, false);
++    myPntsY.Resize(0, myN, false);
++    myX              = &myPntsX.ChangeFirst();
++    myY              = &myPntsY.ChangeFirst();
++    const double du  = theUMax - theUMin;
++    const double dv  = theVMax - theVMin;
++    const int aLower = thePnts.Lower();
++    for (int i = 0; i < myN; ++i)
++    {
++      const gp_Pnt2d& aP = thePnts(i + aLower);
++      myX[i]             = transform2d(aP.X(), theUMin, du);
++      myY[i]             = transform2d(aP.Y(), theVMin, dv);
++    }
++    myX[myN] = myX[0];
++    myY[myN] = myY[0];
++    constexpr double THE_MIN_RANGE = 1e-10;
++    if (du > THE_MIN_RANGE)
++      myTolu /= du;
++    if (dv > THE_MIN_RANGE)
++      myTolv /= dv;
++    build();
++  }
++
++  //! Number of buckets per axis (1 = CSLib's full scan, no tables). For tests.
++  int NbBuckets() const { return myK; }
++
++#ifdef BREPMESH_BUCKETCLASS2D_TESTHOOKS
++  //! Test only: make the next constructions fail to allocate the tables.
++  static bool& TestFailTables()
++  {
++    static bool aFlag = false;
++    return aFlag;
++  }
++
++  //! Test only: number of constructions that lost their tables to std::bad_alloc.
++  static long long& TestTableFallbacks()
++  {
++    static long long aCount = 0;
++    return aCount;
++  }
++#endif
++
++  // myX/myY point into myPntsX/myPntsY: no copies
++  BRepMesh_BucketClass2d(const BRepMesh_BucketClass2d&)            = delete;
++  BRepMesh_BucketClass2d& operator=(const BRepMesh_BucketClass2d&) = delete;
++
++  //! Same contract as CSLib_Class2d::SiDans: 1 inside, 0 on/uncertain, -1 outside.
++  int SiDans(const gp_Pnt2d& theP) const
++  {
++    if (myN == 0)
++      return 0;
++    double       x     = theP.X();
++    double       y     = theP.Y();
++    const double aTolu = myTolu * (myUmax - myUmin);
++    const double aTolv = myTolv * (myVmax - myVmin);
++    // myN != 0 implies myUmax > myUmin and myVmax > myVmin (init), as in 8.0.1
++    if (x < (myUmin - aTolu) || x > (myUmax + aTolu) || y < (myVmin - aTolv)
++        || y > (myVmax + aTolv))
++      return -1;
++    x             = transform2d(x, myUmin, myUmax - myUmin);
++    y             = transform2d(y, myVmin, myVmax - myVmin);
++    const int res = siDansOuOn(x, y);
++    if (res == -1)
++      return 0;
++    if (myTolu > 0.0 || myTolv > 0.0)
++    {
++      if (res != parity(x - myTolu, y - myTolv) || res != parity(x + myTolu, y - myTolv)
++          || res != parity(x - myTolu, y + myTolv) || res != parity(x + myTolu, y + myTolv))
++        return 0;
++    }
++    return res ? 1 : -1;
++  }
++
++private:
++  //! == transformToNormalized in CSLib_Class2d.cxx (8.0.1)
++  static double transform2d(const double u, const double umin, const double d)
++  {
++    constexpr double THE_MIN_RANGE = 1e-10;
++    if (d > THE_MIN_RANGE)
++    {
++      return (u - umin) / d;
++    }
++    return u;
++  }
++
++  //! Monotone non-decreasing in v; the bound check precedes the cast, so a huge or infinite f never
++  //! reaches the (undefined) double -> int conversion.
++  static int bucketOf(const double v, const double lo, const double inv, const int theK)
++  {
++    const double f = (v - lo) * inv;
++    if (!(f >= 0.))
++      return 0; // also NaN
++    if (f >= (double)theK)
++      return theK - 1;
++    return (int)f; // 0 <= f < theK: the conversion is defined
++  }
++
++  int bucketOf(const double v, const double lo, const double inv) const
++  {
++    return bucketOf(v, lo, inv, myK);
++  }
++
++  void build()
++  {
++    double xhi = -1e300, yhi = -1e300;
++    myXlo = myYlo = 1e300;
++    bool isFinite = true;
++    for (int i = 0; i <= myN; ++i)
++    {
++      if (!std::isfinite(myX[i]) || !std::isfinite(myY[i]))
++        isFinite = false;
++      myXlo = std::min(myXlo, myX[i]);
++      xhi   = std::max(xhi, myX[i]);
++      myYlo = std::min(myYlo, myY[i]);
++      yhi   = std::max(yhi, myY[i]);
++    }
++    myK = (isFinite && myN >= THE_MIN_BUCKETED) ? std::max(1, std::min(1 << 16, myN / 4)) : 1;
++    // Memory guard: a polygon whose segments each span many buckets (a zigzag across the whole
++    // face) would store O(N * K) entries; halve K until the tables hold at most 32 entries per
++    // segment. Answers do not depend on K.
++    const long long aLimit = 32LL * myN + 4096;
++    for (;;)
++    {
++      myXinv = (xhi > myXlo) ? myK / (xhi - myXlo) : 0.;
++      myYinv = (yhi > myYlo) ? myK / (yhi - myYlo) : 0.;
++      if (myK == 1)
++        break;
++      long long aTotal = 0;
++      for (int i = 0; i < myN && aTotal <= aLimit; ++i)
++      {
++        aTotal += bucketOf(std::max(myY[i], myY[i + 1]), myYlo, myYinv)
++                  - bucketOf(std::min(myY[i], myY[i + 1]), myYlo, myYinv)
++                  + bucketOf(std::max(myX[i], myX[i + 1]), myXlo, myXinv)
++                  - bucketOf(std::min(myX[i], myX[i + 1]), myXlo, myXinv) + 3;
++      }
++      if (aTotal <= aLimit)
++        break;
++      myK /= 2;
++    }
++    if (myK == 1)
++      return; // fullSiDansOuOn / fullParity need no tables
++    try
++    {
++#ifdef BREPMESH_BUCKETCLASS2D_TESTHOOKS
++      if (TestFailTables())
++        mySy.reserve(std::size_t(1)
++                     << 60); // operator new cannot serve 4 EiB: a real std::bad_alloc
++#endif
++      buildTables();
++    }
++    catch (const std::bad_alloc&)
++    {
++      // the tables only speed the queries up; CSLib's full scan (K = 1) gives the same answers
++      // without them
++      std::vector<int>().swap(myOy);
++      std::vector<int>().swap(myOx);
++      std::vector<int>().swap(myOv);
++      std::vector<int>().swap(mySy);
++      std::vector<int>().swap(mySx);
++      std::vector<int>().swap(mySv);
++      myK = 1;
++#ifdef BREPMESH_BUCKETCLASS2D_TESTHOOKS
++      ++TestTableFallbacks();
++#endif
++    }
++  }
++
++  void buildTables()
++  {
++    std::vector<int> cy(myK + 1, 0), cx(myK + 1, 0), cv(myK + 1, 0);
++    for (int pass = 0; pass < 2; ++pass)
++    {
++      if (pass == 1)
++      {
++        for (int k = 0; k < myK; ++k)
++        {
++          cy[k + 1] += cy[k];
++          cx[k + 1] += cx[k];
++          cv[k + 1] += cv[k];
++        }
++        myOy = cy;
++        myOx = cx;
++        myOv = cv;
++        mySy.resize(cy[myK]);
++        mySx.resize(cx[myK]);
++        mySv.resize(cv[myK]);
++      }
++      for (int i = 0; i < myN; ++i)
++      {
++        const int ya = bucketOf(std::min(myY[i], myY[i + 1]), myYlo, myYinv);
++        const int yb = bucketOf(std::max(myY[i], myY[i + 1]), myYlo, myYinv);
++        const int xa = bucketOf(std::min(myX[i], myX[i + 1]), myXlo, myXinv);
++        const int xb = bucketOf(std::max(myX[i], myX[i + 1]), myXlo, myXinv);
++        const int kv = bucketOf(myY[i + 1], myYlo, myYinv); // vertex ip1 = i + 1
++        for (int k = ya; k <= yb; ++k)
++        {
++          if (pass == 0)
++            ++cy[k + 1];
++          else
++            mySy[cy[k]++] = i;
++        }
++        for (int k = xa; k <= xb; ++k)
++        {
++          if (pass == 0)
++            ++cx[k + 1];
++          else
++            mySx[cx[k]++] = i;
++        }
++        if (pass == 0)
++          ++cv[kv + 1];
++        else
++          mySv[cv[kv]++] = i + 1;
++      }
++    }
++  }
++
++  //! One crossing of the ray from (Px, Py) to +x by the segment with end offsets (aPrevDx, aPrevDy)
++  //! and (aCurrDx, aCurrDy) whose y signs differ: == the crossing test of internalSiDans (8.0.1).
++  static bool crosses(const double aPrevDx,
++                      const double aPrevDy,
++                      const double aCurrDx,
++                      const double aCurrDy)
++  {
++    if (aPrevDx > 0.0 && aCurrDx > 0.0)
++      return true;
++    if (aPrevDx > 0.0 || aCurrDx > 0.0)
++    {
++      const double aXIntersect = aPrevDx - aPrevDy * (aCurrDx - aPrevDx) / (aCurrDy - aPrevDy);
++      return aXIntersect > 0.0;
++    }
++    return false;
++  }
++
++  //! == CSLib_Class2d::internalSiDans restricted to the segments that can cross the ray
++  int parity(const double Px, const double Py) const
++  {
++    if (myK == 1)
++      return fullParity(Px, Py);
++    const int k   = bucketOf(Py, myYlo, myYinv);
++    int       nbc = 0;
++    for (int j = myOy[k]; j < myOy[k + 1]; ++j)
++    {
++      const int    i       = mySy[j];
++      const double aPrevDx = myX[i] - Px;
++      const double aPrevDy = myY[i] - Py;
++      const double aCurrDx = myX[i + 1] - Px;
++      const double aCurrDy = myY[i + 1] - Py;
++      if ((aCurrDy < 0.0) != (aPrevDy < 0.0) && crosses(aPrevDx, aPrevDy, aCurrDx, aCurrDy))
++        ++nbc;
++    }
++    return nbc & 1;
++  }
++
++  //! == ON test 2 of CSLib_Class2d::internalSiDansOuOn for the segment ending at vertex ip1
++  bool onEdge(const int ip1, const double Px, const double Py) const
++  {
++    const double aCurrDx = myX[ip1] - Px;
++    const double aEdgeDx = myX[ip1] - myX[ip1 - 1];
++    if ((myX[ip1 - 1] - Px) * aCurrDx < 0.0 && std::abs(aEdgeDx) > Precision::PConfusion())
++    {
++      const double aInterpY = myY[ip1] - (myY[ip1] - myY[ip1 - 1]) / aEdgeDx * aCurrDx;
++      const double aDeltaY  = aInterpY - Py;
++      if (aDeltaY >= -myTolv && aDeltaY <= myTolv)
++        return true;
++    }
++    return false;
++  }
++
++  //! == ON test 1 of CSLib_Class2d::internalSiDansOuOn at vertex v
++  bool onVertex(const int v, const double Px, const double Py) const
++  {
++    const double aCurrDx = myX[v] - Px;
++    const double aCurrDy = myY[v] - Py;
++    return aCurrDx < myTolu && aCurrDx > -myTolu && aCurrDy < myTolv && aCurrDy > -myTolv;
++  }
++
++  //! == CSLib_Class2d::internalSiDansOuOn: -1 if ON (either test, any segment), else the parity
++  int siDansOuOn(const double Px, const double Py) const
++  {
++    if (myK == 1)
++      return fullSiDansOuOn(Px, Py);
++    {
++      const int a = bucketOf(Py - myTolv, myYlo, myYinv), b = bucketOf(Py + myTolv, myYlo, myYinv);
++      for (int k = a; k <= b; ++k)
++        for (int j = myOv[k]; j < myOv[k + 1]; ++j)
++          if (onVertex(mySv[j], Px, Py))
++            return -1;
++    }
++    {
++      const int k = bucketOf(Px, myXlo, myXinv);
++      for (int j = myOx[k]; j < myOx[k + 1]; ++j)
++        if (onEdge(mySx[j] + 1, Px, Py))
++          return -1;
++    }
++    return parity(Px, Py);
++  }
++
++  //! == CSLib_Class2d::internalSiDans, the same loop (all segments, one pass)
++  int fullParity(const double Px, const double Py) const
++  {
++    int    nbc              = 0;
++    double aPrevDx          = myX[0] - Px;
++    double aPrevDy          = myY[0] - Py;
++    bool   aPrevYIsNegative = (aPrevDy < 0.0);
++    for (int aNextIdx = 1; aNextIdx <= myN; ++aNextIdx)
++    {
++      const double aCurrDx          = myX[aNextIdx] - Px;
++      const double aCurrDy          = myY[aNextIdx] - Py;
++      const bool   aCurrYIsNegative = (aCurrDy < 0.0);
++      if (aCurrYIsNegative != aPrevYIsNegative)
++      {
++        if (crosses(aPrevDx, aPrevDy, aCurrDx, aCurrDy))
++          ++nbc;
++        aPrevYIsNegative = aCurrYIsNegative;
++      }
++      aPrevDx = aCurrDx;
++      aPrevDy = aCurrDy;
++    }
++    return nbc & 1;
++  }
++
++  //! == CSLib_Class2d::internalSiDansOuOn, the same loop (vertex test, edge test, parity in one
++  //! pass)
++  int fullSiDansOuOn(const double Px, const double Py) const
++  {
++    int    nbc              = 0;
++    double aPrevDx          = myX[0] - Px;
++    double aPrevDy          = myY[0] - Py;
++    bool   aPrevYIsNegative = (aPrevDy < 0.0);
++    for (int aNextIdx = 1; aNextIdx <= myN; ++aNextIdx)
++    {
++      if (onVertex(aNextIdx, Px, Py) || onEdge(aNextIdx, Px, Py))
++        return -1;
++      const double aCurrDx          = myX[aNextIdx] - Px;
++      const double aCurrDy          = myY[aNextIdx] - Py;
++      const bool   aCurrYIsNegative = (aCurrDy < 0.0);
++      if (aCurrYIsNegative != aPrevYIsNegative)
++      {
++        if (crosses(aPrevDx, aPrevDy, aCurrDx, aCurrDy))
++          ++nbc;
++        aPrevYIsNegative = aCurrYIsNegative;
++      }
++      aPrevDx = aCurrDx;
++      aPrevDy = aCurrDy;
++    }
++    return nbc & 1;
++  }
++
++  //! Below this many boundary segments the tables cost more than the scan they save.
++  static constexpr int THE_MIN_BUCKETED = 64;
++
++  double                     myUmin, myVmin, myUmax, myVmax;
++  int                        myN;
++  double                     myTolu, myTolv;
++  NCollection_Array1<double> myPntsX; // sized as CSLib_Class2d::init sizes myPnts2dX
++  NCollection_Array1<double> myPntsY;
++  double*                    myX   = nullptr; // &myPntsX.First(), indices 0..N
++  double*                    myY   = nullptr;
++  int                        myK   = 1;
++  double                     myXlo = 0., myYlo = 0., myXinv = 0., myYinv = 0.;
++  std::vector<int>           myOy, myOx, myOv, mySy, mySx, mySv;
++};
++
++#endif
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
+index a4e8abb3c7eeb8e8d85f3368b4a35f818cdfebc3..6f7e85c21e948d25e4f3f2e3272ede8cf4e2661d 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1993-06-15
+ // Created by: Didier PIFFAULT
+ // Copyright (c) 1993-1999 Matra Datavision
+@@ -21,6 +22,504 @@
+ #include <BRepMesh_Circle.hxx>
+ #include <BRepMesh_CircleInspector.hxx>
+ 
++#include <algorithm>
++#include <climits>
++#include <cmath>
++#include <functional>
++#include <memory>
++#include <new>
++#include <vector>
++
++// defect 012: fast selection of the circles shot by a node on faces with many triangles.
++//
++// Why: BRepMesh_Delaun sizes the circle grid once, from the boundary nodes (5 x 5 cells on a long
++// face), so every Select walks the circles of a whole cell - thousands on a face with 10^5..10^6
++// triangles.
++//
++// What stays the same: Select returns exactly what the stock grid returns, in the same order.
++//  - The stock grid (myCellFilter) registers circle i in every cell of the range of its box clamped
++//  to the face
++//    box; a cell's list is newest first (NCollection_CellFilter::add prepends), and Inspect appends
++//    the circles that pass BRepMesh_CircleInspector's test in list order. Circle indices are
++//    triangle indices; triangles get fresh growing indices
++//    (BRepMesh_DataStructureOfDelaun::AddElement), so "newest first" is "descending index" - this
++//    is checked on the stock lists before the fast mode starts, and every later bind must bring an
++//    index the tool has never seen, otherwise the fast mode ends on the spot.
++//  - So the stock result for a point P = the live circles registered in the stock cell of P that
++//  pass the
++//    test, in descending index order. The fast mode keeps every live circle in a finer grid
++//    (FastGrid), in every cell that its disk, grown by a margin far above the test's tolerance and
++//    rounding, reaches (a superset: every circle that can pass the test at P is in the cell of P);
++//    a circle too large for the finest level goes to a coarser one (4 x 4 times coarser each), the
++//    few largest to a list read on every Select. For P, the fast Select keeps a circle only if the
++//    stock cell of P lies in the circle's stock range (the same expressions as the stock grid),
++//    sorts by descending index and runs the stock test (BRepMesh_CircleInspector::Inspect) in that
++//    order. For a point beyond the face box in x the candidates are the disks that reach beyond it
++//    on that side (kept in two lists).
++//  - Circles bound while the fast mode is on go to the finer grid only; when it ends they are added
++//  to the
++//    stock grid in ascending index order, which gives the stock lists (minus dead entries, which
++//    the stock Inspect would purge anyway and which never pass the test).
++// The finer grid is owned by one call of BRepMesh_Delaun::createTrianglesOnNewVertices (see
++// fastSelectUpdate / fastSelectEnd) and reached through a thread_local pointer keyed by the tool's
++// address: no data member is added to any class, the structure is freed when that call returns
++// (also on an exception). Whether and when the fast mode starts (THE_FAST_* below) changes only the
++// speed, never the result.
++namespace
++{
++//! The fast mode starts only for a pass that still inserts at least this many nodes per stock cell.
++const double THE_FAST_MIN_NODES_PER_CELL = 8.;
++//! Passes that end with fewer triangles keep the stock path. K-MESH-PREVIEW: no absolute floor
++//! (was 16384). Whether the fast mode pays off is decided by the per-cell density tests of
++//! fastSelectStart (expected triangles > 4 per stock cell, >= 8 nodes still to insert per stock
++//! cell): the stock grid of a boundary-only Delaunay pass has 2 x 2 or 5 x 5 cells whatever the
++//! face size, so a planar face with a few thousand boundary nodes (a plate with holes) walked
++//! hundreds of circles per Select. The fast mode returns the same circles in the same order, so the
++//! mesh is unchanged; the start costs one pass over the stock lists.
++const int THE_FAST_MIN_TRIANGLES = 0;
++//! A circle whose range covers more fine cells than this is kept in a list checked on every Select.
++const int THE_FAST_MAX_CELLS_PER_CIRCLE = 16;
++//! Upper bound of the fine grid's cell count.
++const int THE_FAST_MAX_CELLS = 1 << 22;
++//! The grid is rebuilt when its node array holds more than this many nodes per triangle.
++const double THE_FAST_MAX_NODES_PER_TRIANGLE = 16.;
++//! Number of grid levels at most (each 4 x 4 times coarser than the previous one).
++const int THE_FAST_NB_LEVELS = 8;
++
++//! Read access to the stock cell filter (members are protected in NCollection_CellFilter).
++struct CircleCellFilterAccess : public IMeshData::CircleCellFilter
++{
++  static const NCollection_Array1<double>& CellSize(const IMeshData::CircleCellFilter& theFilter)
++  {
++    return theFilter.*(&CircleCellFilterAccess::myCellSize);
++  }
++
++  //! Calls theFunc (cellX, cellY, isFirstOfCell, index) for every entry of every cell, in list
++  //! order. theFunc returns 0 to keep the entry, 1 to purge it (unlinked as
++  //! NCollection_CellFilter::inspect does on CellFilter_Purge), -1 to stop. Returns false if
++  //! stopped.
++  template <class Func>
++  static bool ForEachEntry(IMeshData::CircleCellFilter& theFilter, Func theFunc)
++  {
++    CellMap& aCells = theFilter.*(&CircleCellFilterAccess::myCells);
++    for (CellMap::Iterator aCellIt(aCells); aCellIt.More(); aCellIt.Next())
++    {
++      Cell& aCell = (Cell&)aCellIt.Key();
++      if (aCell.index.Size() != 2)
++      {
++        return false;
++      }
++      bool      isFirst = true;
++      ListNode* aPrev   = NULL;
++      for (ListNode* aNode = aCell.Objects; aNode != NULL;)
++      {
++        ListNode* aNext    = aNode->Next;
++        const int anAction = theFunc(aCell.index[0], aCell.index[1], isFirst, aNode->Object);
++        isFirst            = false;
++        if (anAction < 0)
++        {
++          return false;
++        }
++        if (anAction == 1)
++        {
++          aNode->Object.~Target();
++          (aPrev ? aPrev->Next : aCell.Objects) = aNext;
++        }
++        else
++        {
++          aPrev = aNode;
++        }
++        aNode = aNext;
++      }
++    }
++    return true;
++  }
++};
++
++//! Cell index of the stock grid: the expression of NCollection_CellFilter::Cell.
++inline int stockCell(const double theCoord, const double theSize)
++{
++  double aVal = (double)(theCoord / theSize);
++  return int((aVal > INT_MAX - 1)   ? fmod(aVal, (double)INT_MAX)
++             : (aVal < INT_MIN + 1) ? fmod(aVal, (double)INT_MIN)
++                                    : aVal);
++}
++
++//! Stock clamped box of a circle: the expressions of BRepMesh_CircleTool::bind.
++inline void stockBox(const gp_XY& theLoc,
++                     const double theRadius,
++                     const gp_XY& theFaceMin,
++                     const gp_XY& theFaceMax,
++                     gp_XY&       theMin,
++                     gp_XY&       theMax)
++{
++  double aMaxX = std::min(theLoc.X() + theRadius, theFaceMax.X());
++  double aMinX = std::max(theLoc.X() - theRadius, theFaceMin.X());
++  double aMaxY = std::min(theLoc.Y() + theRadius, theFaceMax.Y());
++  double aMinY = std::max(theLoc.Y() - theRadius, theFaceMin.Y());
++  theMin.SetCoord(aMinX, aMinY);
++  theMax.SetCoord(aMaxX, aMaxY);
++}
++
++//! Cell index of the fine grid; monotone in theV (NaN goes to 0).
++inline int fineCell(const double theV, const double theV0, const double theInv, const int theN)
++{
++  const double aF = std::floor((theV - theV0) * theInv);
++  if (!(aF >= 0.))
++  {
++    return 0;
++  }
++  if (aF >= (double)theN)
++  {
++    return theN - 1;
++  }
++  return (int)aF;
++}
++
++//! A superset of BRepMesh_CircleInspector::Inspect's test (which the tool builds with tol =
++//! PConfusion): the same expression against a bound 10^6 x tol^2 plus 1e-12 r^2, far above any
++//! rounding difference.
++inline bool mayShoot(const BRepMesh_Circle& theCircle, const gp_XY& thePoint)
++{
++  static const double THE_SQ_TOL_BOUND = 1.e6 * Precision::PConfusion() * Precision::PConfusion();
++  const double        aRadius          = theCircle.Radius();
++  const double        aDX              = thePoint.X() - theCircle.Location().X();
++  const double        aDY              = thePoint.Y() - theCircle.Location().Y();
++  return !((aDX * aDX + aDY * aDY) - (aRadius * aRadius)
++           > THE_SQ_TOL_BOUND + 1.e-12 * (aRadius * aRadius));
++}
++
++struct FastNode
++{
++  int Circle;
++  int Next;
++};
++
++//! One level of the fine grid: NX x NY cells over the face box, each a list of nodes.
++struct FastLevel
++{
++  double           X0, Y0, InvX, InvY;
++  int              NX, NY;
++  std::vector<int> Heads; //!< first node of each cell, -1 = empty
++
++  FastLevel()
++      : X0(0.),
++        Y0(0.),
++        InvX(0.),
++        InvY(0.),
++        NX(1),
++        NY(1)
++  {
++  }
++
++  int& Head(const gp_XY& thePoint)
++  {
++    const int aX = fineCell(thePoint.X(), X0, InvX, NX);
++    const int aY = fineCell(thePoint.Y(), Y0, InvY, NY);
++    return Heads[(size_t)aY * (size_t)NX + (size_t)aX];
++  }
++};
++
++//! The fast-mode state of one BRepMesh_CircleTool during one createTrianglesOnNewVertices call.
++//! Level 0 has about one cell per two triangles; each next level is 4 x 4 times coarser. A circle
++//! lives on the finest level where it covers at most THE_FAST_MAX_CELLS_PER_CIRCLE cells, else in
++//! Big.
++struct FastGrid
++{
++  const BRepMesh_CircleTool* Owner;
++  double                     SX, SY; //!< stock cell sizes
++  gp_XY                      FaceMin, FaceMax;
++  FastLevel                  Levels[THE_FAST_NB_LEVELS];
++  int                        NbLevels;
++  std::vector<FastNode>      Nodes;
++  int                        FreeNode;
++  std::vector<int>           Big;          //!< circles covering many cells on every level
++  std::vector<int>           OutLo, OutHi; //!< circles whose grown disk reaches beyond the x range
++  std::vector<int>           Bound;        //!< circles bound while the fast mode is on, ascending
++  std::vector<int>           Candidates;   //!< scratch of Select
++  double                     DomainSlack;  //!< x range of the grid: face box +- DomainSlack
++
++  FastGrid()
++      : Owner(NULL),
++        SX(0.),
++        SY(0.),
++        NbLevels(1),
++        FreeNode(-1),
++        DomainSlack(0.)
++  {
++  }
++
++  //! True if thePoint.X() lies in the x range the grid covers (false for NaN).
++  bool InDomain(const gp_XY& thePoint) const
++  {
++    return thePoint.X() >= FaceMin.X() - DomainSlack && thePoint.X() <= FaceMax.X() + DomainSlack;
++  }
++
++  double NbCells0() const { return (double)Levels[0].NX * (double)Levels[0].NY; }
++
++  //! Sizes the grid for about theTarget cells on level 0 over the face box.
++  void Layout(const double theTarget)
++  {
++    const double aW  = FaceMax.X() - FaceMin.X();
++    const double aH  = FaceMax.Y() - FaceMin.Y();
++    const bool   isW = (aW > 0. && aW < RealLast());
++    const bool   isH = (aH > 0. && aH < RealLast());
++    double       aNX = 1., aNY = 1.;
++    if (isW && isH)
++    {
++      aNX = Ceiling(Sqrt(theTarget * (aW / aH)));
++      aNX = Max(1., Min(aNX, (double)THE_FAST_MAX_CELLS));
++      aNY = Ceiling(theTarget / aNX);
++      aNY = Max(1., Min(aNY, (double)THE_FAST_MAX_CELLS / aNX));
++      aNY = Max(1., Floor(aNY));
++    }
++    else if (isW)
++    {
++      aNX = Max(1., Min(Ceiling(theTarget), (double)THE_FAST_MAX_CELLS));
++    }
++    else if (isH)
++    {
++      aNY = Max(1., Min(Ceiling(theTarget), (double)THE_FAST_MAX_CELLS));
++    }
++    DomainSlack = 1.e-10 * (Abs(FaceMin.X()) + Abs(FaceMax.X())) + 1.e-300;
++    int aCurNX = (int)aNX, aCurNY = (int)aNY;
++    NbLevels = 0;
++    for (;;)
++    {
++      FastLevel& aLevel = Levels[NbLevels++];
++      aLevel.NX         = aCurNX;
++      aLevel.NY         = aCurNY;
++      aLevel.X0         = FaceMin.X();
++      aLevel.Y0         = FaceMin.Y();
++      aLevel.InvX       = isW ? aCurNX / aW : 0.;
++      aLevel.InvY       = isH ? aCurNY / aH : 0.;
++      aLevel.Heads.assign((size_t)aCurNX * (size_t)aCurNY, -1);
++      if ((aCurNX == 1 && aCurNY == 1) || NbLevels == THE_FAST_NB_LEVELS)
++      {
++        break;
++      }
++      aCurNX = (aCurNX + 3) / 4;
++      aCurNY = (aCurNY + 3) / 4;
++    }
++    Nodes.clear();
++    FreeNode = -1;
++    Big.clear();
++    OutLo.clear();
++    OutHi.clear();
++  }
++
++  //! Puts the circle at the head of a cell list.
++  void Link(int& theHead, const int theIndex)
++  {
++    int aNode = FreeNode;
++    if (aNode >= 0)
++    {
++      FreeNode = Nodes[aNode].Next;
++    }
++    else
++    {
++      aNode = (int)Nodes.size();
++      Nodes.push_back(FastNode());
++    }
++    Nodes[aNode].Circle = theIndex;
++    Nodes[aNode].Next   = theHead;
++    theHead             = aNode;
++  }
++
++  //! Counts (thePass == 0, stops above THE_FAST_MAX_CELLS_PER_CIRCLE) or fills (thePass == 1) the
++  //! cells of theLevel that a point passing the stock test for the circle can lie in. Returns the
++  //! count, or -1 when the circle must go to Big (NaN).
++  long long Cover(FastLevel&   theLevel,
++                  const int    thePass,
++                  const int    theIndex,
++                  const gp_XY& theLoc,
++                  const double theRadius)
++  {
++    // BRepMesh_CircleInspector::Inspect accepts |P - loc|^2 - r^2 <= tol^2 (tol = PConfusion), i.e.
++    // |P - loc| <= r + tol + a few ulps of r. The reach adds a margin of 100 x tol plus 1e-12
++    // relative.
++    const double aMargin = 1.e-7 + 1.e-12 * (Abs(theLoc.X()) + Abs(theLoc.Y()) + Abs(theRadius));
++    const double aReach  = theRadius + aMargin;
++    if (!(aReach >= 0.))
++    {
++      return -1;
++    }
++    const int aX0 = fineCell(theLoc.X() - aReach, theLevel.X0, theLevel.InvX, theLevel.NX);
++    const int aX1 = fineCell(theLoc.X() + aReach, theLevel.X0, theLevel.InvX, theLevel.NX);
++
++    // Per column of cells, only the rows the disk (grown by the margin) reaches inside that column:
++    // for a huge circle whose centre lies far outside the face (triangles of the sweep front joined
++    // to the super-triangle vertices) this is a short chord instead of the whole face. The x range
++    // of a column is widened by DomainSlack (far above the rounding of fineCell); the border
++    // columns end at the face box plus DomainSlack - Select takes points beyond that through the
++    // full list (selectOutside).
++    const double aSlack  = DomainSlack + 1.e-10 * Abs(theLoc.X());
++    const double aReach2 = aReach * aReach;
++    long long    aSpan   = 0;
++    for (int aX = aX0; aX <= aX1; ++aX)
++    {
++      const double aLo = (aX == 0 || !(theLevel.InvX > 0.))
++                           ? FaceMin.X() - DomainSlack
++                           : theLevel.X0 + aX / theLevel.InvX - aSlack;
++      const double aHi = (aX == theLevel.NX - 1 || !(theLevel.InvX > 0.))
++                           ? FaceMax.X() + DomainSlack
++                           : theLevel.X0 + (aX + 1) / theLevel.InvX + aSlack;
++      double       aDX = 0.;
++      if (theLoc.X() < aLo)
++      {
++        aDX = aLo - theLoc.X();
++      }
++      else if (theLoc.X() > aHi)
++      {
++        aDX = theLoc.X() - aHi;
++      }
++      aDX = Max(0., aDX * (1. - 1.e-10) - aSlack);
++      // h^2 = reach^2 - dx^2 rounds with an absolute error of a few ulps of reach^2 + dx^2 (large
++      // next to h^2 near the tangent column): the slack of 1e-12 of that sum keeps h^2 an upper
++      // bound
++      const double aDX2 = aDX * aDX;
++      const double aH2  = (aReach2 - aDX2) + 1.e-12 * (aReach2 + aDX2);
++      if (!(aH2 >= 0.))
++      {
++        if (aH2 < 0.)
++        {
++          continue; // the disk does not reach this column
++        }
++        return -1; // NaN
++      }
++      const double aH  = Sqrt(aH2) * (1. + 1.e-10) + aMargin;
++      const int    aY0 = fineCell(theLoc.Y() - aH, theLevel.Y0, theLevel.InvY, theLevel.NY);
++      const int    aY1 = fineCell(theLoc.Y() + aH, theLevel.Y0, theLevel.InvY, theLevel.NY);
++      aSpan += (long long)(aY1 - aY0 + 1);
++      if (thePass == 0)
++      {
++        if (aSpan > THE_FAST_MAX_CELLS_PER_CIRCLE)
++        {
++          return aSpan;
++        }
++        continue;
++      }
++      for (int aY = aY0; aY <= aY1; ++aY)
++      {
++        Link(theLevel.Heads[(size_t)aY * (size_t)theLevel.NX + (size_t)aX], theIndex);
++      }
++    }
++    return aSpan;
++  }
++
++  //! Registers a live circle on the finest level where it covers few cells, or in Big.
++  void Register(const int theIndex, const gp_XY& theLoc, const double theRadius)
++  {
++    // a point beyond the x range of the grid can only lie in these disks (Select, !InDomain)
++    {
++      const double aReach =
++        theRadius + 1.e-7 + 1.e-12 * (Abs(theLoc.X()) + Abs(theLoc.Y()) + Abs(theRadius));
++      if (!(theLoc.X() - aReach >= FaceMin.X() - DomainSlack))
++      {
++        OutLo.push_back(theIndex);
++      }
++      if (!(theLoc.X() + aReach <= FaceMax.X() + DomainSlack))
++      {
++        OutHi.push_back(theIndex);
++      }
++    }
++    // most circles are small: the cells of the box of the grown disk on level 0 (a superset of the
++    // cells Cover finds) when there are few of them
++    {
++      FastLevel&   aLevel = Levels[0];
++      const double aReach =
++        theRadius + 1.e-7 + 1.e-12 * (Abs(theLoc.X()) + Abs(theLoc.Y()) + Abs(theRadius));
++      if (aReach >= 0.)
++      {
++        const int aX0 = fineCell(theLoc.X() - aReach, aLevel.X0, aLevel.InvX, aLevel.NX);
++        const int aX1 = fineCell(theLoc.X() + aReach, aLevel.X0, aLevel.InvX, aLevel.NX);
++        const int aY0 = fineCell(theLoc.Y() - aReach, aLevel.Y0, aLevel.InvY, aLevel.NY);
++        const int aY1 = fineCell(theLoc.Y() + aReach, aLevel.Y0, aLevel.InvY, aLevel.NY);
++        if ((long long)(aX1 - aX0 + 1) * (long long)(aY1 - aY0 + 1)
++            <= THE_FAST_MAX_CELLS_PER_CIRCLE)
++        {
++          for (int aY = aY0; aY <= aY1; ++aY)
++          {
++            for (int aX = aX0; aX <= aX1; ++aX)
++            {
++              Link(aLevel.Heads[(size_t)aY * (size_t)aLevel.NX + (size_t)aX], theIndex);
++            }
++          }
++          return;
++        }
++      }
++    }
++    for (int aLevel = 0; aLevel < NbLevels; ++aLevel)
++    {
++      const long long aSpan = Cover(Levels[aLevel], 0, theIndex, theLoc, theRadius);
++      if (aSpan < 0)
++      {
++        break;
++      }
++      if (aSpan <= THE_FAST_MAX_CELLS_PER_CIRCLE)
++      {
++        Cover(Levels[aLevel], 1, theIndex, theLoc, theRadius);
++        return;
++      }
++    }
++    Big.push_back(theIndex);
++  }
++
++  //! True if the stock grid holds the circle in the stock cell (theSX, theSY).
++  bool InStockCell(const BRepMesh_Circle& theCircle, const int theSX, const int theSY) const
++  {
++    gp_XY aMin, aMax;
++    stockBox(theCircle.Location(), theCircle.Radius(), FaceMin, FaceMax, aMin, aMax);
++    return stockCell(aMin.X(), SX) <= theSX && theSX <= stockCell(aMax.X(), SX)
++           && stockCell(aMin.Y(), SY) <= theSY && theSY <= stockCell(aMax.Y(), SY);
++  }
++
++  //! Collects the live circles of the grid (each once), ascending.
++  void LiveCircles(const IMeshData::VectorOfCircle& theCircles, std::vector<int>& theOut) const
++  {
++    // every node is in a cell list or in the free list; a node is freed only when its circle is
++    // dead, so a plain pass over the node array, Big, OutLo and OutHi, followed by the liveness
++    // test, gives the registered live circles
++    std::vector<char> aSeen((size_t)Max(theCircles.Length(), 0), 0);
++    for (size_t aNode = 0; aNode < Nodes.size(); ++aNode)
++    {
++      aSeen[(size_t)Nodes[aNode].Circle] = 1;
++    }
++    for (size_t i = 0; i < Big.size(); ++i)
++    {
++      aSeen[(size_t)Big[i]] = 1;
++    }
++    // a circle whose disk lies wholly beyond the x range of the grid is linked in no cell, only in
++    // OutLo or OutHi (review t4 #1)
++    for (size_t i = 0; i < OutLo.size(); ++i)
++    {
++      aSeen[(size_t)OutLo[i]] = 1;
++    }
++    for (size_t i = 0; i < OutHi.size(); ++i)
++    {
++      aSeen[(size_t)OutHi[i]] = 1;
++    }
++    theOut.clear();
++    for (size_t anIdx = 0; anIdx < aSeen.size(); ++anIdx)
++    {
++      if (aSeen[anIdx] && !(theCircles.Value((int)anIdx).Radius() < 0.))
++      {
++        theOut.push_back((int)anIdx);
++      }
++    }
++  }
++};
++
++thread_local FastGrid* THE_FAST_GRID = NULL;
++
++//! Returns the fast grid of theTool on this thread, or NULL.
++inline FastGrid* fastGridOf(const BRepMesh_CircleTool* theTool)
++{
++  FastGrid* aGrid = THE_FAST_GRID;
++  return (aGrid != NULL && aGrid->Owner == theTool) ? aGrid : NULL;
++}
++} // namespace
++
+ //=================================================================================================
+ 
+ BRepMesh_CircleTool::BRepMesh_CircleTool(const occ::handle<NCollection_IncAllocator>& theAllocator)
+@@ -48,6 +547,39 @@ void BRepMesh_CircleTool::bind(const int theIndex, const gp_XY& theLocation, con
+ {
+   BRepMesh_Circle aCirle(theLocation, theRadius);
+ 
++  // defect 012: in the fast mode a new circle goes to the fine grid; it reaches the cell filter
++  // when the fast mode ends. The order argument (see the top of this file) needs a fresh index,
++  // above every index the tool has seen (BRepMesh_Delaun binds new triangle indices only):
++  // otherwise the fast mode ends first and the stock path takes over.
++  if (FastGrid* aFast = fastGridOf(this))
++  {
++    if (theIndex >= mySelector.Circles().Length())
++    {
++      mySelector.Bind(theIndex, aCirle);
++      try
++      {
++        aFast->Bound.push_back(theIndex);
++        aFast->Register(theIndex, theLocation, theRadius);
++        return;
++      }
++      catch (const std::bad_alloc&)
++      {
++        // out of memory in the fast structures: back to the stock path (the stock structures
++        // allocate through OCCT and fail as they always did)
++        const bool isListed = !aFast->Bound.empty() && aFast->Bound.back() == theIndex;
++        fastSelectEnd();
++        if (isListed)
++        {
++          return;
++        }
++      }
++    }
++    else
++    {
++      fastSelectEnd();
++    }
++  }
++
+   // compute coords
+   double aMaxX = std::min(theLocation.X() + theRadius, myFaceMax.X());
+   double aMinX = std::max(theLocation.X() - theRadius, myFaceMin.X());
+@@ -167,10 +699,323 @@ void BRepMesh_CircleTool::Delete(const int theIndex)
+ IMeshData::ListOfInteger& BRepMesh_CircleTool::Select(const gp_XY& thePoint)
+ {
+   mySelector.SetPoint(thePoint);
+-  myCellFilter.Inspect(thePoint, mySelector);
++  FastGrid* aFast = fastGridOf(this);
++  if (aFast == NULL)
++  {
++    myCellFilter.Inspect(thePoint, mySelector);
++    return mySelector.GetShotCircles();
++  }
++
++  try
++  {
++    return fastSelect(thePoint);
++  }
++  catch (const std::bad_alloc&)
++  {
++    // out of memory in the fast structures: back to the stock path
++    fastSelectEnd();
++    mySelector.SetPoint(thePoint);
++    myCellFilter.Inspect(thePoint, mySelector);
++    return mySelector.GetShotCircles();
++  }
++}
++
++//=======================================================================
++// function : fastSelect
++// purpose  : defect 012
++//=======================================================================
++IMeshData::ListOfInteger& BRepMesh_CircleTool::fastSelect(const gp_XY& thePoint)
++{
++  // the circles the stock cell of thePoint holds, found through the cells of thePoint in the finer
++  // grid (dead circles leave the lists here, as CellFilter_Purge does in the stock lists), in
++  // descending index order = the stock list order, then the stock test. mayShoot only skips circles
++  // the stock test rejects.
++  FastGrid*                        aFast    = fastGridOf(this);
++  const IMeshData::VectorOfCircle& aCircles = mySelector.Circles();
++  const int                        aSX      = stockCell(thePoint.X(), aFast->SX);
++  const int                        aSY      = stockCell(thePoint.Y(), aFast->SY);
++  std::vector<int>&                aCand    = aFast->Candidates;
++  aCand.clear();
++
++  if (!aFast->InDomain(thePoint))
++  {
++    // a point beyond the x range of the grid: the candidates are the disks that reach beyond it on
++    // that side; a NaN x passes no test (the stock result is empty)
++    if (thePoint.X() < aFast->FaceMin.X() - aFast->DomainSlack
++        || thePoint.X() > aFast->FaceMax.X() + aFast->DomainSlack)
++    {
++      std::vector<int>& anOut =
++        thePoint.X() < aFast->FaceMin.X() - aFast->DomainSlack ? aFast->OutLo : aFast->OutHi;
++      size_t aKeepOut = 0;
++      for (size_t i = 0; i < anOut.size(); ++i)
++      {
++        const int              anIdx   = anOut[i];
++        const BRepMesh_Circle& aCircle = aCircles.Value(anIdx);
++        if (aCircle.Radius() < 0.)
++        {
++          continue;
++        }
++        anOut[aKeepOut++] = anIdx;
++        if (mayShoot(aCircle, thePoint) && aFast->InStockCell(aCircle, aSX, aSY))
++        {
++          aCand.push_back(anIdx);
++        }
++      }
++      anOut.resize(aKeepOut);
++      std::sort(aCand.begin(), aCand.end(), std::greater<int>());
++      for (size_t i = 0; i < aCand.size(); ++i)
++      {
++        mySelector.Inspect(aCand[i]);
++      }
++    }
++    return mySelector.GetShotCircles();
++  }
++  for (int aLevel = 0; aLevel < aFast->NbLevels; ++aLevel)
++  {
++    int* aLink = &aFast->Levels[aLevel].Head(thePoint);
++    while (*aLink >= 0)
++    {
++      const int              aNodeIdx = *aLink;
++      FastNode&              aNode    = aFast->Nodes[aNodeIdx];
++      const BRepMesh_Circle& aCircle  = aCircles.Value(aNode.Circle);
++      if (aCircle.Radius() < 0.)
++      {
++        *aLink          = aNode.Next;
++        aNode.Next      = aFast->FreeNode;
++        aFast->FreeNode = aNodeIdx;
++        continue;
++      }
++      if (mayShoot(aCircle, thePoint) && aFast->InStockCell(aCircle, aSX, aSY))
++      {
++        aCand.push_back(aNode.Circle);
++      }
++      aLink = &aNode.Next;
++    }
++  }
++
++  std::vector<int>& aBig  = aFast->Big;
++  size_t            aKeep = 0;
++  for (size_t i = 0; i < aBig.size(); ++i)
++  {
++    const int              anIdx   = aBig[i];
++    const BRepMesh_Circle& aCircle = aCircles.Value(anIdx);
++    if (aCircle.Radius() < 0.)
++    {
++      continue;
++    }
++    aBig[aKeep++] = anIdx;
++    if (mayShoot(aCircle, thePoint) && aFast->InStockCell(aCircle, aSX, aSY))
++    {
++      aCand.push_back(anIdx);
++    }
++  }
++  aBig.resize(aKeep);
++
++  std::sort(aCand.begin(), aCand.end(), std::greater<int>());
++  for (size_t i = 0; i < aCand.size(); ++i)
++  {
++    mySelector.Inspect(aCand[i]);
++  }
+   return mySelector.GetShotCircles();
+ }
+ 
++//=======================================================================
++// function : fastSelectUpdate
++// purpose  : defect 012
++//=======================================================================
++bool BRepMesh_CircleTool::fastSelectUpdate(const int theNbTriangles, const int theNbToInsert)
++{
++  if (FastGrid* aFast = fastGridOf(this))
++  {
++    // Rebuild the grid (i) larger when it holds more than 4 triangles per cell, (ii) at the same
++    // size when the node array is mostly garbage: a node is freed only when a Select meets its dead
++    // circle, and the cells the insertion front has left behind are seldom visited again.
++    const double aNbCells = aFast->NbCells0();
++    const bool   toGrow =
++      (double)theNbTriangles > 4. * aNbCells && aNbCells < (double)THE_FAST_MAX_CELLS;
++    const bool toClean =
++      (double)aFast->Nodes.size() > THE_FAST_MAX_NODES_PER_TRIANGLE
++                                      * Max((double)theNbTriangles, (double)THE_FAST_MIN_TRIANGLES);
++    if (toGrow || toClean)
++    {
++      try
++      {
++        std::vector<int> aLive;
++        aFast->LiveCircles(mySelector.Circles(), aLive);
++        aFast->Layout(toGrow ? theNbTriangles / 2. : aNbCells);
++        const IMeshData::VectorOfCircle& aCircles = mySelector.Circles();
++        for (size_t i = 0; i < aLive.size(); ++i)
++        {
++          const BRepMesh_Circle& aCircle = aCircles.Value(aLive[i]);
++          aFast->Register(aLive[i], aCircle.Location(), aCircle.Radius());
++        }
++      }
++      catch (const std::bad_alloc&)
++      {
++        fastSelectEnd(); // Bound is intact: the stock lists are completed
++        return false;
++      }
++    }
++    return true;
++  }
++
++  try
++  {
++    return fastSelectStart(theNbTriangles, theNbToInsert);
++  }
++  catch (const std::bad_alloc&)
++  {
++    return false; // nothing installed; the stock lists lost only dead entries
++  }
++}
++
++//=======================================================================
++// function : fastSelectStart
++// purpose  : defect 012
++//=======================================================================
++bool BRepMesh_CircleTool::fastSelectStart(const int theNbTriangles, const int theNbToInsert)
++{
++  if (THE_FAST_GRID != NULL) // another tool of this thread is in the fast mode
++  {
++    return false;
++  }
++  const NCollection_Array1<double>& aCellSize = CircleCellFilterAccess::CellSize(myCellFilter);
++  if (aCellSize.Size() != 2)
++  {
++    return false;
++  }
++  const double aSX = aCellSize(aCellSize.Lower());
++  const double aSY = aCellSize(aCellSize.Lower() + 1);
++  if (!(aSX > 0.) || !(aSY > 0.))
++  {
++    return false;
++  }
++
++  // Worth it? The pass ends with about theNbTriangles + 2 theNbToInsert triangles. The stock grid
++  // has aStockCells cells over the face box; a stock Select walks about triangles / aStockCells
++  // circles, and starting costs about one pass over the triangles: start for a face that ends with
++  // many triangles per stock cell and a pass that still inserts several nodes per stock cell.
++  const double anExpected = (double)theNbTriangles + 2. * (double)theNbToInsert;
++  const double aStockCells =
++    ((double)stockCell(myFaceMax.X(), aSX) - (double)stockCell(myFaceMin.X(), aSX) + 1.)
++    * ((double)stockCell(myFaceMax.Y(), aSY) - (double)stockCell(myFaceMin.Y(), aSY) + 1.);
++  if (anExpected < (double)THE_FAST_MIN_TRIANGLES || !(aStockCells >= 1.)
++      || anExpected <= 4. * aStockCells
++      || (double)theNbToInsert < THE_FAST_MIN_NODES_PER_CELL * aStockCells)
++  {
++    return false;
++  }
++
++  std::unique_ptr<FastGrid> aFast(new FastGrid());
++  aFast->Owner   = this;
++  aFast->SX      = aSX;
++  aFast->SY      = aSY;
++  aFast->FaceMin = myFaceMin;
++  aFast->FaceMax = myFaceMax;
++
++  // Read the stock lists: every live entry must be where the stock expressions put it, each cell's
++  // live entries must be in strictly descending index order, and each live circle must sit in
++  // exactly as many cells as its stock range has. Otherwise the stock path stays.
++  const IMeshData::VectorOfCircle& aCircles   = mySelector.Circles();
++  const int                        aNbCircles = aCircles.Length();
++  std::vector<int>                 aCount((size_t)Max(aNbCircles, 0), 0);
++  int                              aPrev        = INT_MAX;
++  const FastGrid&                  aGrid        = *aFast;
++  const bool                       isConsistent = CircleCellFilterAccess::ForEachEntry(
++    myCellFilter,
++    [&](const int theCellX, const int theCellY, const bool isFirst, const int theIndex) -> int {
++      if (isFirst)
++      {
++        aPrev = INT_MAX;
++      }
++      if (theIndex < 0 || theIndex >= aNbCircles)
++      {
++        return -1;
++      }
++      const BRepMesh_Circle& aCircle = aCircles.Value(theIndex);
++      if (aCircle.Radius() < 0.)
++      {
++        // dead: never passes the test, and a BRepMesh_Delaun never binds its index again (fresh
++        // triangle indices; InitCirclesTool resets the filter first) - purged as the stock Inspect
++        // would purge it
++        return 1;
++      }
++      if (theIndex >= aPrev || !aGrid.InStockCell(aCircle, theCellX, theCellY))
++      {
++        return -1;
++      }
++      aPrev = theIndex;
++      ++aCount[(size_t)theIndex];
++      return 0;
++    });
++  if (!isConsistent)
++  {
++    return false;
++  }
++
++  for (int anIdx = 0; anIdx < aNbCircles; ++anIdx)
++  {
++    if (aCount[(size_t)anIdx] == 0)
++    {
++      continue;
++    }
++    const BRepMesh_Circle& aCircle = aCircles.Value(anIdx);
++    gp_XY                  aMin, aMax;
++    stockBox(aCircle.Location(), aCircle.Radius(), myFaceMin, myFaceMax, aMin, aMax);
++    const long long aNbX =
++      (long long)stockCell(aMax.X(), aFast->SX) - stockCell(aMin.X(), aFast->SX) + 1;
++    const long long aNbY =
++      (long long)stockCell(aMax.Y(), aFast->SY) - stockCell(aMin.Y(), aFast->SY) + 1;
++    if (aNbX <= 0 || aNbY <= 0 || aNbX * aNbY != (long long)aCount[(size_t)anIdx])
++    {
++      return false;
++    }
++  }
++
++  aFast->Layout(Max((double)theNbTriangles, (double)THE_FAST_MIN_TRIANGLES) / 2.);
++  for (int anIdx = 0; anIdx < aNbCircles; ++anIdx)
++  {
++    if (aCount[(size_t)anIdx] != 0)
++    {
++      const BRepMesh_Circle& aCircle = aCircles.Value(anIdx);
++      aFast->Register(anIdx, aCircle.Location(), aCircle.Radius());
++    }
++  }
++  THE_FAST_GRID = aFast.release();
++  return true;
++}
++
++//=======================================================================
++// function : fastSelectEnd
++// purpose  : defect 012
++//=======================================================================
++void BRepMesh_CircleTool::fastSelectEnd()
++{
++  FastGrid* aGrid = fastGridOf(this);
++  if (aGrid == NULL)
++  {
++    return;
++  }
++  THE_FAST_GRID = NULL;
++  std::unique_ptr<FastGrid> aFast(aGrid);
++
++  // The circles bound meanwhile are newer than every circle of the cell filter: added in ascending
++  // order, each cell's list is again newest first, as if Bind had added them one by one.
++  const IMeshData::VectorOfCircle& aCircles = mySelector.Circles();
++  for (size_t i = 0; i < aFast->Bound.size(); ++i)
++  {
++    const int              anIdx   = aFast->Bound[i];
++    const BRepMesh_Circle& aCircle = aCircles.Value(anIdx);
++    if (aCircle.Radius() < 0.)
++    {
++      continue;
++    }
++    gp_XY aMin, aMax;
++    stockBox(aCircle.Location(), aCircle.Radius(), aFast->FaceMin, aFast->FaceMax, aMin, aMax);
++    myCellFilter.Add(anIdx, aMin, aMax);
++  }
++}
++
+ //=================================================================================================
+ 
+ void BRepMesh_CircleTool::MocBind(const int theIndex)
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx
+index b625e0f80660830cfae7e20fdc11fd358192a0fc..0ec92fedb7bf48533feb950fbf3cd0e4b7e37098 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_CircleTool.hxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Copyright (c) 2013 OPEN CASCADE SAS
+ //
+ // This file is part of Open CASCADE Technology software library.
+@@ -124,6 +125,30 @@ private:
+   //! @param theRadius radius of a circle.
+   void bind(const int theIndex, const gp_XY& theLocation, const double theRadius);
+ 
++  // defect 012: fast selection on faces with many triangles. While BRepMesh_Delaun inserts nodes,
++  // the circles may be kept in a finer grid that lives outside this object (a per-thread structure
++  // owned by one call of BRepMesh_Delaun::createTrianglesOnNewVertices); Select then returns the
++  // same circles in the same order as the grid of SetCellSize. The data layout of this class is
++  // unchanged.
++  friend class BRepMesh_Delaun;
++
++  //! Starts the fast selection (or regrows its grid) when the circle grid holds too many triangles
++  //! per cell. Returns TRUE if the fast selection is active afterwards.
++  //! @param theNbTriangles triangles of the domain; @param theNbToInsert nodes the pass has still
++  //! to insert.
++  bool fastSelectUpdate(const int theNbTriangles, const int theNbToInsert);
++
++  //! Ends the fast selection: the circles bound meanwhile are registered in the cell filter, as
++  //! Bind would have.
++  void fastSelectEnd();
++
++  //! Starts the fast selection if the grid is worth it and the cell filter is as expected
++  //! (fastSelectUpdate).
++  bool fastSelectStart(const int theNbTriangles, const int theNbToInsert);
++
++  //! Select through the fast structures (Select).
++  IMeshData::ListOfInteger& fastSelect(const gp_XY& thePoint);
++
+ private:
+   double                                myTolerance;
+   occ::handle<NCollection_IncAllocator> myAllocator;
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.cxx
+index 85745471c81c124457b213b61ceae27a89e95bac..216deb732c43ab86fc55a615103f1f6c4dc77260 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-07-07
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -17,7 +18,7 @@
+ 
+ #include <Precision.hxx>
+ #include <gp_Pnt2d.hxx>
+-#include <CSLib_Class2d.hxx>
++#include <BRepMesh_BucketClass2d.hxx>
+ #include <NCollection_Array1.hxx>
+ 
+ IMPLEMENT_STANDARD_RTTIEXT(BRepMesh_Classifier, Standard_Transient)
+@@ -115,13 +116,14 @@ void BRepMesh_Classifier::RegisterWire(const NCollection_Sequence<const gp_Pnt2d
+     anAngle = 0.0;
+   }
+ 
+-  myTabClass.Append(new CSLib_Class2d(aPClass,
+-                                      theTolUV.first,
+-                                      theTolUV.second,
+-                                      theRangeU.first,
+-                                      theRangeV.first,
+-                                      theRangeU.second,
+-                                      theRangeV.second));
++  // defect 012: same answers as CSLib_Class2d, without scanning every segment per query
++  myTabClass.Append(new BRepMesh_BucketClass2d(aPClass,
++                                               theTolUV.first,
++                                               theTolUV.second,
++                                               theRangeU.first,
++                                               theRangeV.first,
++                                               theRangeU.second,
++                                               theRangeV.second));
+ 
+   myTabOrient.Append(!(anAngle < 0.0));
+ }
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.hxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.hxx
+index 2c2dd9e4a44e95a9894313fa85c410cd8f732bf6..306015b13fbba3ef589107cb410f42fd3ead360e 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.hxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Classifier.hxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-07-07
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -22,7 +23,7 @@
+ #include <memory>
+ 
+ class gp_Pnt2d;
+-class CSLib_Class2d;
++class BRepMesh_BucketClass2d;
+ 
+ //! Auxiliary class intended for classification of points
+ //! regarding internals of discrete face.
+@@ -56,8 +57,8 @@ public:
+   DEFINE_STANDARD_RTTIEXT(BRepMesh_Classifier, Standard_Transient)
+ 
+ private:
+-  NCollection_DynamicArray<NCollection_Handle<CSLib_Class2d>> myTabClass;
+-  IMeshData::VectorOfBoolean                                  myTabOrient;
++  NCollection_DynamicArray<NCollection_Handle<BRepMesh_BucketClass2d>> myTabClass;
++  IMeshData::VectorOfBoolean                                     myTabOrient;
+ };
+ 
+ #endif
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
+index faaa1abff77066507da108192364d92b40a77fa2..1ef23be6649e94d71ec74f5f45d501a51ff541f9 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_Delaun.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1993-05-12
+ // Created by: Didier PIFFAULT
+ // Copyright (c) 1993-1999 Matra Datavision
+@@ -15,6 +16,7 @@
+ // commercial license or contractual agreement.
+ 
+ #include <BRepMesh_Delaun.hxx>
++#include <BRepMesh_FreeEdgeRetry.pxx>
+ 
+ #include <gp_XY.hxx>
+ #include <gp_Pnt2d.hxx>
+@@ -606,6 +608,72 @@ void BRepMesh_Delaun::createTriangles(const int                       theVertexI
+   }
+ }
+ 
++namespace
++{
++//! K-MESH-PREVIEW: see BRepMesh_FreeEdgeRetry.pxx.
++thread_local bool THE_FREE_EDGE_RETRY = false;
++} // namespace
++
++void BRepMesh_SetFreeEdgeRetry(const bool theIsOn)
++{
++  THE_FREE_EDGE_RETRY = theIsOn;
++}
++
++bool BRepMesh_IsFreeEdgeRetry()
++{
++  return THE_FREE_EDGE_RETRY;
++}
++
++namespace
++{
++//! OCCT-2: true if the vertex lies in the triangle or on one of its FREE edges within the squared
++//! tolerance (see createTrianglesOnNewVertices).
++bool containsOnFreeEdge(const BRepMesh_Delaun& theMesher,
++                        const int              theTriangleId,
++                        const gp_XY&           thePnt,
++                        const double           theSqTolerance)
++{
++  const BRepMesh_Triangle& aTri = theMesher.GetTriangle(theTriangleId);
++  int                      aNodes[3];
++  theMesher.Result()->ElementNodes(aTri, aNodes);
++  for (int i = 0; i < 3; ++i)
++  {
++    const gp_XY& aP0   = theMesher.GetVertex(aNodes[i]).Coord();
++    const gp_XY& aP1   = theMesher.GetVertex(aNodes[(i + 1) % 3]).Coord();
++    const gp_XY  aEdge = aP1 - aP0;
++    const double aSqL  = aEdge.SquareModulus();
++    if (aSqL <= Precision::SquareConfusion())
++    {
++      return false;
++    }
++    const double aCross = aEdge ^ (thePnt - aP0);
++    const bool   isNear = aCross * aCross / aSqL <= theSqTolerance;
++    if (aCross >= 0. && !isNear)
++    {
++      continue;
++    }
++    // outside this edge or near it: allowed only on a free edge, within the tolerance (a vertex
++    // too close to a frontier edge is skipped, as by the test above)
++    int anEdgeId = 0;
++    for (int e = 0; e < 3; ++e)
++    {
++      const BRepMesh_Edge& anEdge = theMesher.GetEdge(aTri.myEdges[e]);
++      if ((anEdge.FirstNode() == aNodes[i] && anEdge.LastNode() == aNodes[(i + 1) % 3])
++          || (anEdge.LastNode() == aNodes[i] && anEdge.FirstNode() == aNodes[(i + 1) % 3]))
++      {
++        anEdgeId = aTri.myEdges[e];
++        break;
++      }
++    }
++    if (anEdgeId == 0 || theMesher.GetEdge(anEdgeId).Movability() != BRepMesh_Free || !isNear)
++    {
++      return false;
++    }
++  }
++  return true;
++}
++} // namespace
++
+ //=======================================================================
+ // function : createTrianglesOnNewVertices
+ // purpose  : Creation of triangles from the new nodes
+@@ -626,6 +694,36 @@ void BRepMesh_Delaun::createTrianglesOnNewVertices(IMeshData::VectorOfInteger&
+   int                   anIndex = theVertexIndexes.Lower();
+   int                   anUpper = theVertexIndexes.Upper();
+   Message_ProgressScope aPS(theRange, "Create triangles on new vertices", anUpper);
++
++  // defect 012: on a face with many triangles the circle tool selects through a finer grid owned by
++  // this call (same circles, same order - see BRepMesh_CircleTool.cxx); it is released on every way
++  // out of this call.
++  class FastSelectScope
++  {
++  public:
++    explicit FastSelectScope(BRepMesh_CircleTool& theTool)
++        : myTool(theTool)
++    {
++    }
++
++    ~FastSelectScope()
++    {
++      try
++      {
++        myTool.fastSelectEnd();
++      }
++      catch (...)
++      {
++      }
++    }
++
++    FastSelectScope(const FastSelectScope&)            = delete;
++    FastSelectScope& operator=(const FastSelectScope&) = delete;
++
++  private:
++    BRepMesh_CircleTool& myTool;
++  } aFastSelectScope(myCircles);
++
+   for (; anIndex <= anUpper; ++anIndex, aPS.Next())
+   {
+     if (!aPS.More())
+@@ -633,6 +731,11 @@ void BRepMesh_Delaun::createTrianglesOnNewVertices(IMeshData::VectorOfInteger&
+       return;
+     }
+     aAllocator->Reset(false);
++
++    if (myInitCircles && ((anIndex - theVertexIndexes.Lower()) & 1023) == 0)
++    {
++      myCircles.fastSelectUpdate(myMeshData->ElementsOfDomain().Extent(), anUpper - anIndex + 1);
++    }
+     IMeshData::MapOfIntegerInteger aLoopEdges(10, aAllocator);
+ 
+     int                    aVertexIdx = theVertexIndexes(anIndex);
+@@ -670,6 +773,25 @@ void BRepMesh_Delaun::createTrianglesOnNewVertices(IMeshData::VectorOfInteger&
+       }
+     }
+ 
++    if (aTriangleId == 0 && aVertex.Movability() == BRepMesh_Free && BRepMesh_IsFreeEdgeRetry())
++    {
++      // OCCT-2: a free vertex lying on a free edge of the current mesh (a grid node on a link
++      // between two other grid nodes) can be found in no triangle: its signed distance to the edge
++      // is computed from a different end in the two triangles sharing the edge, and rounding can
++      // make it negative in both, so the vertex was silently not inserted. Only then it is taken
++      // by a triangle it lies in or on a free edge of (within the tolerance); every vertex found
++      // by the test above is inserted exactly as before.
++      for (aCircleIt.Init(aCirclesList); aCircleIt.More(); aCircleIt.Next())
++      {
++        if (containsOnFreeEdge(*this, aCircleIt.Value(), aVertex.Coord(), aSqTol))
++        {
++          aTriangleId = aCircleIt.Value();
++          aCirclesList.Remove(aCircleIt);
++          break;
++        }
++      }
++    }
++
+     if (aTriangleId > 0)
+     {
+       deleteTriangle(aTriangleId, aLoopEdges);
+@@ -700,6 +822,7 @@ void BRepMesh_Delaun::createTrianglesOnNewVertices(IMeshData::VectorOfInteger&
+     }
+   }
+ 
++  myCircles.fastSelectEnd();
+   ProcessConstraints();
+ }
+ 
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx
+index 1b316e07320e1f0b16309dea6c786222b1a49deb..75be559b6a85454fba3b89c32cfc7124ba4a5925 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_DelaunayDeflectionControlMeshAlgo.hxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-07-07
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -20,6 +21,8 @@
+ #include <BRepMesh_GeomTool.hxx>
+ #include <GeomLib.hxx>
+ 
++#include <vector>
++
+ //! Extends node insertion Delaunay meshing algo in order to control
+ //! deflection of generated triangles. Splits triangles failing the check.
+ template <class RangeSplitter, class BaseAlgo>
+@@ -81,6 +84,7 @@ protected:
+                                         aTmpAlloc);
+     myControlNodes = new IMeshData::ListOfPnt2d(aTmpAlloc);
+     myCircles      = &theMesher.Circles();
++    myNormalMemo.clear();
+ 
+     const int             aIterationsNb = 11;
+     bool                  isInserted    = true;
+@@ -100,6 +104,13 @@ protected:
+       {
+         break;
+       }
++      // OCCT-2: room for the normal of every node of this pass (see normalAt)
++      const size_t aNbNodes = static_cast<size_t>(this->getStructure()->NbNodes()) + 1;
++      if (myNormalMemo.size() < aNbNodes)
++      {
++        myNormalMemo.resize(aNbNodes);
++      }
++
+       // Iterate on current triangles
+       IMeshData::IteratorOfMapOfInteger aTriangleIt(this->getStructure()->ElementsOfDomain());
+       for (; aTriangleIt.More(); aTriangleIt.Next())
+@@ -113,6 +124,7 @@ protected:
+ 
+     myCouplesMap.Nullify();
+     myControlNodes.Nullify();
++    std::vector<NormalMemo>().swap(myNormalMemo);
+ 
+     if (!(myMaxSqDeflection < 0.))
+     {
+@@ -321,11 +333,21 @@ private:
+       {
+         const gp_XY aMidPnt2d = (theNodesInfo[i].Point2d + theNodesInfo[j].Point2d) / 2.;
+ 
+-        if (!usePoint(aMidPnt2d, LineDeviation(theNodesInfo[i].Point, theNodesInfo[j].Point)))
++        gp_Pnt aMidPnt3d;
++        if (!usePoint(aMidPnt2d,
++                      LineDeviation(theNodesInfo[i].Point, theNodesInfo[j].Point),
++                      &aMidPnt3d))
+         {
+-          if (!rejectSplitLinksForMinSize(theNodesInfo[i], theNodesInfo[j], aMidPnt2d))
++          // OCCT-2: the MinSize test needs the surface point at the same midpoint; usePoint has
++          // just evaluated it (same call, same parameters), so it is passed on instead of being
++          // evaluated a second time.
++          if (!rejectSplitLinksForMinSize(theNodesInfo[i], theNodesInfo[j], aMidPnt3d))
+           {
+-            if (!checkLinkEndsForAngularDeviation(theNodesInfo[i], theNodesInfo[j], aMidPnt2d))
++            if (!checkLinkEndsForAngularDeviation(theNodesInfo[i],
++                                                  theNodesIndices[i],
++                                                  theNodesInfo[j],
++                                                  theNodesIndices[j],
++                                                  aMidPnt2d))
+             {
+               myControlNodes->Append(aMidPnt2d);
+             }
+@@ -339,24 +361,23 @@ private:
+   //! the given link by the middle point fit MinSize requirement.
+   bool rejectSplitLinksForMinSize(const TriangleNodeInfo& theNodeInfo1,
+                                   const TriangleNodeInfo& theNodeInfo2,
+-                                  const gp_XY&            theMidPoint)
++                                  const gp_Pnt&           theMidPnt3d)
+   {
+-    const gp_Pnt aPnt = getPoint3d(theMidPoint);
+-    return ((theNodeInfo1.Point - aPnt.XYZ()).SquareModulus() < mySqMinSize
+-            || (theNodeInfo2.Point - aPnt.XYZ()).SquareModulus() < mySqMinSize);
++    return ((theNodeInfo1.Point - theMidPnt3d.XYZ()).SquareModulus() < mySqMinSize
++            || (theNodeInfo2.Point - theMidPnt3d.XYZ()).SquareModulus() < mySqMinSize);
+   }
+ 
+   //! Checks the given point (located between the given nodes)
+   //! for specified angular deviation.
+   bool checkLinkEndsForAngularDeviation(const TriangleNodeInfo& theNodeInfo1,
++                                        const int               theNodeIndex1,
+                                         const TriangleNodeInfo& theNodeInfo2,
++                                        const int               theNodeIndex2,
+                                         const gp_XY& /*theMidPoint*/)
+   {
+-    gp_Dir                           aNorm1, aNorm2;
+-    const occ::handle<Geom_Surface>& aSurf = this->getDFace()->GetSurface()->GeomSurfaceOriginal();
+-
+-    if ((GeomLib::NormEstim(aSurf, theNodeInfo1.Point2d, Precision::Confusion(), aNorm1) == 0)
+-        && (GeomLib::NormEstim(aSurf, theNodeInfo2.Point2d, Precision::Confusion(), aNorm2) == 0))
++    gp_Dir aNorm1, aNorm2;
++    if ((normalAt(theNodeIndex1, theNodeInfo1.Point2d, aNorm1) == 0)
++        && (normalAt(theNodeIndex2, theNodeInfo2.Point2d, aNorm2) == 0))
+     {
+       double anAngle = aNorm1.Angle(aNorm2);
+       if (anAngle > this->getParameters().AngleInterior)
+@@ -368,6 +389,32 @@ private:
+     return true;
+   }
+ 
++  //! GeomLib::NormEstim at the node, as the stock check computes it (same surface, same
++  //! parameters, same tolerance). OCCT-2: a node is shared by ~6 links; the result is kept per
++  //! node index together with the exact UV it was computed at, and reused only for that UV.
++  int normalAt(const int theNodeIndex, const gp_XY& thePnt2d, gp_Dir& theNormal)
++  {
++    const occ::handle<Geom_Surface>& aSurf = this->getDFace()->GetSurface()->GeomSurfaceOriginal();
++    if (theNodeIndex <= 0)
++    {
++      return GeomLib::NormEstim(aSurf, thePnt2d, Precision::Confusion(), theNormal);
++    }
++
++    if (static_cast<size_t>(theNodeIndex) >= myNormalMemo.size())
++    {
++      myNormalMemo.resize(static_cast<size_t>(theNodeIndex) + 1);
++    }
++    NormalMemo& aMemo = myNormalMemo[static_cast<size_t>(theNodeIndex)];
++    if (!aMemo.IsSet || aMemo.UV.X() != thePnt2d.X() || aMemo.UV.Y() != thePnt2d.Y())
++    {
++      aMemo.Status = GeomLib::NormEstim(aSurf, thePnt2d, Precision::Confusion(), aMemo.Normal);
++      aMemo.UV     = thePnt2d;
++      aMemo.IsSet  = true;
++    }
++    theNormal = aMemo.Normal;
++    return aMemo.Status;
++  }
++
+   //! Returns 3d point corresponding to the given one in 2d space.
+   gp_Pnt getPoint3d(const gp_XY& thePnt2d)
+   {
+@@ -380,9 +427,15 @@ private:
+   //! insertion in case if it overflows deflection.
+   //! @return True if point has been cached for insertion.
+   template <class DeflectionFunctor>
+-  bool usePoint(const gp_XY& thePnt2d, const DeflectionFunctor& theDeflectionFunctor)
++  bool usePoint(const gp_XY&             thePnt2d,
++                const DeflectionFunctor& theDeflectionFunctor,
++                gp_Pnt*                  thePnt3d = nullptr)
+   {
+     const gp_Pnt aPnt = getPoint3d(thePnt2d);
++    if (thePnt3d != nullptr)
++    {
++      *thePnt3d = aPnt;
++    }
+     if (!checkDeflectionOfPointAndUpdateCache(thePnt2d,
+                                               aPnt,
+                                               theDeflectionFunctor.SquareDeviation(aPnt)))
+@@ -454,6 +507,16 @@ private:
+   }
+ 
+ private:
++  //! Per-node memo of GeomLib::NormEstim (see normalAt).
++  struct NormalMemo
++  {
++    gp_XY  UV;
++    gp_Dir Normal;
++    int    Status = 0;
++    bool   IsSet  = false;
++  };
++
++  std::vector<NormalMemo>               myNormalMemo;
+   double                                myMaxSqDeflection;
+   double                                mySqMinSize;
+   bool                                  myIsAllDegenerated;
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FaceChecker.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FaceChecker.cxx
+index 26b05c2799faf7f824ebd6c93e0a69caf50d0aa5..644cbc54473d964a5de389369019d18e4bc680b9 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FaceChecker.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FaceChecker.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-07-04
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -18,6 +19,21 @@
+ #include <IMeshData_Edge.hxx>
+ #include <OSD_Parallel.hxx>
+ #include <BRepMesh_GeomTool.hxx>
++#include <NCollection_BaseAllocator.hxx>
++#include <Standard_OutOfMemory.hxx>
++
++#include <algorithm>
++#include <cmath>
++#include <new>
++#include <vector>
++
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++  #include <atomic>
++  #include <cstdio>
++  #include <cstdlib>
++  #include <cstring>
++  #include <mutex>
++#endif
+ 
+ IMPLEMENT_STANDARD_RTTIEXT(BRepMesh_FaceChecker, Standard_Transient)
+ 
+@@ -204,6 +220,392 @@ private:
+   Bnd_Box2d                              myBox;
+   IMeshData::VectorOfInteger             myIndices;
+ };
++
++//! Defect 012, Task 4b: the body of BRepMesh_FaceChecker::perform() (lines 266-298 @V7_8_1)
++//! unchanged, over the wires *theWires (ascending, each >= theWireIndex) instead of every wire
++//! theWireIndex..theNbWires-1; theWires = NULL is the stock loop over every one of them (no list,
++//! nothing allocated). theLog (the verification build only; NULL otherwise) receives every key in
++//! the order it is added to the map.
++void checkWire(const int                                      theWireIndex,
++               const int                                      theNbWires,
++               const double                                   theTolerance,
++               const BRepMesh_FaceChecker::ArrayOfSegments&   theWiresSegments,
++               const BRepMesh_FaceChecker::ArrayOfBndBoxTree& theWiresBndBoxTree,
++               Handle(IMeshData::MapOfIEdgePtr)&              aIntersections,
++               const std::vector<int>*                        theWires,
++               std::vector<IMeshData::IEdgePtr>*              theLog = NULL)
++{
++  const Handle(BRepMesh_FaceChecker::Segments)& aSegments1 = theWiresSegments.Value(theWireIndex);
++
++  BndBox2dTreeSelector aSelector(theTolerance);
++  const size_t         aNbCandidates =
++    (theWires != NULL) ? theWires->size() : (size_t)(theNbWires - theWireIndex);
++  for (size_t aCandIt = 0; aCandIt < aNbCandidates; ++aCandIt)
++  {
++    const int aWireIt = (theWires != NULL) ? (*theWires)[aCandIt] : theWireIndex + (int)aCandIt;
++    const Handle(IMeshData::BndBox2dTree)&        aBndBoxTree2 = theWiresBndBoxTree.Value(aWireIt);
++    const Handle(BRepMesh_FaceChecker::Segments)& aSegments2   = theWiresSegments.Value(aWireIt);
++
++    aSelector.SetSegments(aSegments2);
++    for (int aSegmentIt = 0; aSegmentIt < aSegments1->Size(); ++aSegmentIt)
++    {
++      const BRepMesh_FaceChecker::Segment& aSegment1 = aSegments1->Value(aSegmentIt);
++      aSelector.Reset(&aSegment1, (aWireIt == theWireIndex) ? aSegmentIt : -1);
++      if (aBndBoxTree2->Select(aSelector) != 0)
++      {
++        if (aIntersections.IsNull())
++        {
++          aIntersections = new IMeshData::MapOfIEdgePtr;
++        }
++
++        aIntersections->Add(aSegment1.EdgePtr);
++        if (theLog != NULL)
++          theLog->push_back(aSegment1.EdgePtr);
++
++        const IMeshData::VectorOfInteger& aSegments = aSelector.Indices();
++        for (int aSelIt = 0; aSelIt < aSegments.Size(); ++aSelIt)
++        {
++          const BRepMesh_FaceChecker::Segment& aSegment2 = aSegments2->Value(aSegments(aSelIt));
++          aIntersections->Add(aSegment2.EdgePtr);
++          if (theLog != NULL)
++            theLog->push_back(aSegment2.EdgePtr);
++        }
++      }
++    }
++  }
++}
++
++//! Defect 012, Task 4b: collects the wires whose root box is not IsOut() of a given box.
++class WireBoxSelector : public IMeshData::BndBox2dTree::Selector
++{
++public:
++  WireBoxSelector(const Bnd_Box2d& theBox, const int theFirst, std::vector<int>& theOut)
++      : myBox(theBox),
++        myFirst(theFirst),
++        myOut(theOut)
++  {
++  }
++
++  virtual bool Reject(const Bnd_Box2d& theBox) const override { return myBox.IsOut(theBox); }
++
++  virtual bool Accept(const int& theWire) override
++  {
++    if (theWire < myFirst)
++    {
++      return false;
++    }
++    myOut.push_back(theWire);
++    return true;
++  }
++
++private:
++  WireBoxSelector& operator=(const WireBoxSelector&);
++
++  Bnd_Box2d         myBox;
++  int               myFirst;
++  std::vector<int>& myOut;
++};
++
++//! Defect 012, Task 4b. perform(i) queries, for every segment s of wire i and every wire j >= i,
++//! the segment tree of wire j: S*W/2 tree queries on a face with S segments and W wires (18.4 % of
++//! the holes1024 top face after Task 4 of plan B). Select() first calls Reject(root box R_j) =
++//! s.IsOut(R_j) and returns 0 without any Accept() when it is true (NCollection_UBTree.hxx:267-268,
++//! 416). The boxes of the segments of wire i lie inside R_i - the union of the same boxes (built
++//! from the same two points, Enlarge(Confusion), the same Gap; Bnd_Box2d::Add keeps the max Gap) -
++//! and for finite boxes without open sides IsOut() (Bnd_Box2d.cxx:331-346) only gets truer when its
++//! own box shrinks: Xmin - Gap and Xmax + Gap move inwards, and the rounding of - and + is
++//! monotone. So R_i.IsOut(R_j) proves that every Select() of the pair (i, j) returns 0 at the root:
++//! the pair adds nothing to the maps, in any order, and is skipped. The candidates j come from one
++//! more UBTree over the root boxes: a node box contains the boxes below it, so a node rejected by
++//! R_i.IsOut() only holds wires j with R_i.IsOut(R_j) (the same monotonicity, on the second box),
++//! and a leaf is reached only when no node above it is rejected. Candidates are therefore exactly
++//! the wires j >= i with !R_i.IsOut(R_j). They are returned ascending - the order of perform()'s
++//! loop - so the queries and the insertions into the maps are the loop's own. Not filtered: a wire
++//! with a non-finite segment coordinate (NaN makes the comparisons false, the lemma does not hold)
++//! queries every wire j >= i and is queried by every wire - as before. A wire without segments has
++//! an empty tree (Select() returns 0, UBTree.hxx:268) and, as wire i, nothing to query. A face with
++//! at most 3 wires (almost every face) builds no tree: every wire j >= i is a candidate - the stock
++//! loop. Out of memory (review of Task 4b, M1; the rule of Task 5, finding 3): the wire tree, the
++//! flags and the candidate lists are extra memory that stock never asks for. If one of them cannot
++//! be allocated (std::bad_alloc from std::vector, Standard_OutOfMemory from Standard::Allocate), it
++//! is dropped and that wire - or, for the tree, every wire of the face - runs the stock loop over
++//! every wire j >= i, which needs no list: the same queries, maps and statuses as stock, and no new
++//! exception type reaches BRepMesh_ModelHealer::process. What the loop itself allocates (the maps)
++//! fails as in stock: Standard_OutOfMemory, which ModelHealer::process catches, marking that face
++//! alone IMeshData_Failure. The wire tree and its filler use the common allocator
++//! (Standard::Allocate throws Standard_OutOfMemory) instead of an NCollection_IncAllocator, whose
++//! new block (Standard::AllocateOptimal, a plain malloc here) is used unchecked. Test hooks
++//! (verification build only, FC4B_OOM) make these allocations fail for real: an impossible request
++//! to operator new or to Standard::Allocate.
++class WireCandidates
++{
++public:
++  WireCandidates(const BRepMesh_FaceChecker::ArrayOfSegments&   theWiresSegments,
++                 const BRepMesh_FaceChecker::ArrayOfBndBoxTree& theWiresBndBoxTree)
++      : myNbWires(theWiresBndBoxTree.Length())
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++        ,
++        myFallbacks(0),
++        myOomWild(false),
++        myOomTree(false),
++        myOomList(false)
++#endif
++  {
++    if (myNbWires <= 3)
++    {
++      return; // no tree: Get() gives every wire j >= i (the stock loop)
++    }
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++    // test hooks (verification build only): FC4B_OOM holds any of "wild", "tree", "list" - the
++    // allocation of the flags, of the wire tree, of every candidate list fails for real
++    if (const char* anOom = std::getenv("FC4B_OOM"))
++    {
++      myOomWild = std::strstr(anOom, "wild") != NULL;
++      myOomTree = std::strstr(anOom, "tree") != NULL;
++      myOomList = std::strstr(anOom, "list") != NULL;
++    }
++#endif
++    try
++    {
++      build(theWiresSegments, theWiresBndBoxTree);
++    }
++    catch (const std::bad_alloc&) // OOM-FALLBACK
++    {
++      dropTree();
++    }
++    catch (const Standard_OutOfMemory&) // OOM-FALLBACK
++    {
++      dropTree();
++    }
++  }
++
++  //! The wires j >= theWireIndex that perform(theWireIndex) must query. Returns true with them in
++  //! theWires, ascending; false when every wire j >= theWireIndex is to be queried - the stock
++  //! loop, theWires left empty.
++  bool Get(const int                              theWireIndex,
++           const Handle(IMeshData::BndBox2dTree)& theTree,
++           std::vector<int>&                      theWires) const
++  {
++    theWires.clear();
++    if (theTree->IsEmpty())
++    {
++      return true; // no segment to query with
++    }
++    if (myTree.IsNull() || myIsWild[(size_t)theWireIndex])
++    {
++      return false; // as before: every wire
++    }
++    try
++    {
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++      if (myOomList)
++      {
++        theWires.reserve(std::size_t(1)
++                         << 60); // operator new cannot serve 4 EiB: a real std::bad_alloc
++      }
++#endif
++      WireBoxSelector aSelector(theTree->Root().Bnd(), theWireIndex, theWires);
++      myTree->Select(aSelector);
++      for (size_t k = 0; k < myWild.size(); ++k)
++      {
++        if (myWild[k] >= theWireIndex)
++        {
++          theWires.push_back(myWild[k]); // wild wires are queried by everyone
++        }
++      }
++    }
++    catch (const std::bad_alloc&) // OOM-FALLBACK
++    {
++      // the list only saves queries whose answer is 0; the stock loop gives the same maps without
++      // it
++      std::vector<int>().swap(theWires);
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++      ++myFallbacks;
++#endif
++      return false;
++    }
++    std::sort(theWires.begin(), theWires.end());
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++    // negative control (verification build only): FC4B_BREAK=drop removes the last candidate of a
++    // list with more than one entry, FC4B_BREAK=swap reverses the list; Step 5a checks that the
++    // comparison below catches both
++    if (const char* aBreak = std::getenv("FC4B_BREAK"))
++    {
++      if (std::strcmp(aBreak, "drop") == 0 && theWires.size() > 1)
++        theWires.pop_back();
++      if (std::strcmp(aBreak, "swap") == 0)
++        std::reverse(theWires.begin(), theWires.end());
++    }
++#endif
++    return true;
++  }
++
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++  //! Verification build only: allocations that failed and fell back to the stock loop (the tree: 1,
++  //! per list: 1).
++  int Fallbacks() const { return myFallbacks; }
++#endif
++
++private:
++  WireCandidates(const WireCandidates&);
++  WireCandidates& operator=(const WireCandidates&);
++
++  void build(const BRepMesh_FaceChecker::ArrayOfSegments&   theWiresSegments,
++             const BRepMesh_FaceChecker::ArrayOfBndBoxTree& theWiresBndBoxTree)
++  {
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++    if (myOomWild)
++    {
++      myIsWild.reserve(std::size_t(1)
++                       << 60); // operator new cannot serve 1 EiB: a real std::bad_alloc
++    }
++#endif
++    myIsWild.assign((size_t)myNbWires, 0);
++    const occ::handle<NCollection_BaseAllocator>& anAlloc =
++      NCollection_BaseAllocator::CommonBaseAllocator();
++    Handle(IMeshData::BndBox2dTree) aTree = new IMeshData::BndBox2dTree(anAlloc);
++    IMeshData::BndBox2dTreeFiller   aFiller(*aTree, anAlloc);
++    try
++    {
++      for (int aWireIt = 0; aWireIt < myNbWires; ++aWireIt)
++      {
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++        if (myOomTree && aWireIt == myNbWires / 2)
++        {
++          Standard::Allocate(std::size_t(1)
++                             << 62); // the OCCT allocator's own failure: Standard_OutOfMemory
++        }
++#endif
++        const Handle(IMeshData::BndBox2dTree)& aWireTree = theWiresBndBoxTree.Value(aWireIt);
++        if (aWireTree->IsEmpty())
++        {
++          continue;
++        }
++        if (!isFinite(*theWiresSegments.Value(aWireIt)))
++        {
++          myIsWild[(size_t)aWireIt] = 1;
++          myWild.push_back(aWireIt);
++          continue;
++        }
++        aFiller.Add(aWireIt, aWireTree->Root().Bnd());
++      }
++      aFiller.Fill();
++    }
++    catch (...)
++    {
++      aFiller
++        .Reset(); // else its destructor would Fill() - allocate again - while the exception unwinds
++      throw;
++    }
++    myTree = aTree;
++  }
++
++  //! Out of memory while building: no tree, no flags - Get() gives every wire j >= i (the stock
++  //! loop).
++  void dropTree()
++  {
++    myTree.Nullify();
++    std::vector<char>().swap(myIsWild);
++    std::vector<int>().swap(myWild);
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++    ++myFallbacks;
++#endif
++  }
++
++  static bool isFinite(const BRepMesh_FaceChecker::Segments& theSegments)
++  {
++    for (int k = 0; k < theSegments.Size(); ++k)
++    {
++      const BRepMesh_FaceChecker::Segment& aSeg = theSegments.Value(k);
++      if (!std::isfinite(aSeg.Point1->X()) || !std::isfinite(aSeg.Point1->Y())
++          || !std::isfinite(aSeg.Point2->X()) || !std::isfinite(aSeg.Point2->Y()))
++      {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  int                             myNbWires;
++  std::vector<char>               myIsWild;
++  std::vector<int>                myWild;
++  Handle(IMeshData::BndBox2dTree) myTree;
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++  mutable std::atomic<int> myFallbacks;
++  bool                     myOomWild;
++  bool                     myOomTree;
++  bool                     myOomList;
++#endif
++};
++
++//! Defect 012, Task 4b: the functor of the wire loop of Perform() - perform(i) over WireCandidates
++//! only.
++class WireChecker
++{
++public:
++  WireChecker(const IMeshData::IFaceHandle&                  theDFace,
++              const BRepMesh_FaceChecker::ArrayOfSegments&   theWiresSegments,
++              const BRepMesh_FaceChecker::ArrayOfBndBoxTree& theWiresBndBoxTree,
++              BRepMesh_FaceChecker::ArrayOfMapOfIEdgePtr&    theWiresIntersectingEdges,
++              const WireCandidates&                          theCandidates)
++      : myDFace(theDFace),
++        myWiresSegments(theWiresSegments),
++        myWiresBndBoxTree(theWiresBndBoxTree),
++        myWiresIntersectingEdges(theWiresIntersectingEdges),
++        myCandidates(theCandidates)
++  {
++  }
++
++  void operator()(const int theWireIndex) const
++  {
++    std::vector<int> aWires; // empty: allocated only inside Get()
++    const bool       aHaveList =
++      myCandidates.Get(theWireIndex, myWiresBndBoxTree.Value(theWireIndex), aWires);
++    // TODO (stock): Tolerance is set to twice value of face deflection in order to fit regressions.
++    checkWire(theWireIndex,
++              myDFace->WiresNb(),
++              2 * myDFace->GetDeflection(),
++              myWiresSegments,
++              myWiresBndBoxTree,
++              myWiresIntersectingEdges.ChangeValue(theWireIndex),
++              aHaveList ? &aWires : NULL);
++  }
++
++private:
++  WireChecker& operator=(const WireChecker&);
++
++  const IMeshData::IFaceHandle&                  myDFace;
++  const BRepMesh_FaceChecker::ArrayOfSegments&   myWiresSegments;
++  const BRepMesh_FaceChecker::ArrayOfBndBoxTree& myWiresBndBoxTree;
++  BRepMesh_FaceChecker::ArrayOfMapOfIEdgePtr&    myWiresIntersectingEdges;
++  const WireCandidates&                          myCandidates;
++};
++
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++//! Verification build only: the same keys in the same iteration order (the order of insertion
++//! decides it).
++static bool sameMap(const Handle(IMeshData::MapOfIEdgePtr)& theA,
++                    const Handle(IMeshData::MapOfIEdgePtr)& theB)
++{
++  if (theA.IsNull() || theB.IsNull())
++  {
++    return theA.IsNull() == theB.IsNull();
++  }
++  if (theA->Extent() != theB->Extent())
++  {
++    return false;
++  }
++  IMeshData::MapOfIEdgePtr::Iterator anItA(*theA), anItB(*theB);
++  for (; anItA.More() && anItB.More(); anItA.Next(), anItB.Next())
++  {
++    if (anItA.Key() != anItB.Key())
++    {
++      return false;
++    }
++  }
++  return !anItA.More() && !anItB.More();
++}
++#endif
+ } // namespace
+ 
+ //=================================================================================================
+@@ -226,8 +628,119 @@ bool BRepMesh_FaceChecker::Perform()
+   myIntersectingEdges = new IMeshData::MapOfIEdgePtr;
+   collectSegments();
+ 
+-  OSD_Parallel::For(0, myDFace->WiresNb(), *this, !isParallel());
++  // defect 012, Task 4b: only the wire pairs whose root boxes are not apart (WireCandidates, proof
++  // there). The stock loop over every pair is perform() - what operator() runs, and the reference
++  // of the verification build below.
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++  int aFallbacks = 0;
++#endif
++  {
++    const WireCandidates aCandidates(*myWiresSegments, *myWiresBndBoxTree);
++    const WireChecker    aChecker(myDFace,
++                               *myWiresSegments,
++                               *myWiresBndBoxTree,
++                               *myWiresIntersectingEdges,
++                               aCandidates);
++    OSD_Parallel::For(0, myDFace->WiresNb(), aChecker, !isParallel());
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++    aFallbacks = aCandidates.Fallbacks();
++#endif
++  }
+   collectResult();
++#ifdef BREPMESH_FACECHECKER_VERIFY_4B
++  {
++    // Verification build only (defect 012, Task 4b). Two comparisons with the stock loop over every
++    // pair:
++    //  1) perform() (the stock code itself), serial, into fresh maps: every per-wire map and the
++    //  united map must hold
++    //     the same keys in the same iteration order;
++    //  2) per wire, the SEQUENCE of insertions: checkWire() over every wire j >= i (= the stock
++    //  loop body) against
++    //     checkWire() over the candidates - catches an order change that the map layout would hide.
++    // A difference ends the process with code 9 (_Exit: no abort(), no Windows error dialog;
++    // run_cmp.py treats 9 as a result, not as memory). FC4B_STATS=<file> appends per face:
++    // "<wires>\t<pairs of the stock loop>\t<pairs queried>\t<intersecting edges>\t<1 = same>\t<OOM
++    // fallbacks>" (the last one: allocations of the prefilter that failed - FC4B_OOM - and fell
++    // back to the stock loop).
++    Handle(IMeshData::MapOfIEdgePtr)  aFiltered        = myIntersectingEdges;
++    occ::handle<ArrayOfMapOfIEdgePtr> aFilteredPerWire = myWiresIntersectingEdges;
++    myIntersectingEdges                                = new IMeshData::MapOfIEdgePtr;
++    myWiresIntersectingEdges = new ArrayOfMapOfIEdgePtr(0, myDFace->WiresNb() - 1);
++    OSD_Parallel::For(0, myDFace->WiresNb(), *this, true);
++    collectResult();
++    bool aSame = sameMap(aFiltered, myIntersectingEdges);
++    for (int aWireIt = 0; aWireIt < myDFace->WiresNb(); ++aWireIt)
++    {
++      aSame =
++        aSame
++        && sameMap(aFilteredPerWire->Value(aWireIt), myWiresIntersectingEdges->Value(aWireIt));
++    }
++    long long aPairs = 0, aQueried = 0;
++    {
++      const WireCandidates aCandidates(*myWiresSegments, *myWiresBndBoxTree);
++      std::vector<int>     aWires;
++      const int            aNbWires = myDFace->WiresNb();
++      for (int aWireIt = 0; aWireIt < aNbWires; ++aWireIt)
++      {
++        const Handle(IMeshData::BndBox2dTree)& aTree = myWiresBndBoxTree->Value(aWireIt);
++        if (!aTree->IsEmpty())
++        {
++          aPairs += aNbWires - aWireIt;
++        }
++        const bool aHaveList = aCandidates.Get(aWireIt, aTree, aWires);
++        aQueried += aHaveList ? (long long)aWires.size() : (long long)(aNbWires - aWireIt);
++        Handle(IMeshData::MapOfIEdgePtr) aMapStock, aMapFiltered;
++        std::vector<IMeshData::IEdgePtr> aLogStock, aLogFiltered;
++        checkWire(aWireIt,
++                  aNbWires,
++                  2 * myDFace->GetDeflection(),
++                  *myWiresSegments,
++                  *myWiresBndBoxTree,
++                  aMapStock,
++                  NULL,
++                  &aLogStock);
++        checkWire(aWireIt,
++                  aNbWires,
++                  2 * myDFace->GetDeflection(),
++                  *myWiresSegments,
++                  *myWiresBndBoxTree,
++                  aMapFiltered,
++                  aHaveList ? &aWires : NULL,
++                  &aLogFiltered);
++        aSame = aSame && aLogStock == aLogFiltered;
++      }
++    }
++    const char* aStatsPath = std::getenv("FC4B_STATS");
++    if (aStatsPath != NULL)
++    {
++      static std::mutex           THE_STATS_MUTEX;
++      std::lock_guard<std::mutex> aLock(THE_STATS_MUTEX);
++      if (FILE* aFile = std::fopen(aStatsPath, "a"))
++      {
++        std::fprintf(aFile,
++                     "%d\t%lld\t%lld\t%d\t%d\t%d\n",
++                     myDFace->WiresNb(),
++                     aPairs,
++                     aQueried,
++                     myIntersectingEdges->Extent(),
++                     aSame ? 1 : 0,
++                     aFallbacks); // written before _Exit on a mismatch
++        std::fclose(aFile);
++      }
++    }
++    if (!aSame)
++    {
++      std::fprintf(stderr,
++                   "FC4B MISMATCH: wires %d, intersecting edges filtered %d, stock %d\n",
++                   myDFace->WiresNb(),
++                   aFiltered.IsNull() ? -1 : aFiltered->Extent(),
++                   myIntersectingEdges->Extent());
++      std::fflush(stderr);
++      std::_Exit(9);
++    }
++    myIntersectingEdges = aFiltered;
++  }
++#endif
+ 
+   myWiresBndBoxTree.Nullify();
+   myWiresSegments.Nullify();
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FreeEdgeRetry.pxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FreeEdgeRetry.pxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3786b82e6242f8175751edab37f697af064dba1
+--- /dev/null
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_FreeEdgeRetry.pxx
+@@ -0,0 +1,30 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// Copyright (c) 2026 OPEN CASCADE SAS
++//
++// This file is part of Open CASCADE Technology software library.
++//
++// This library is free software; you can redistribute it and/or modify it under
++// the terms of the GNU Lesser General Public License version 2.1 as published
++// by the Free Software Foundation, with special exception defined in the file
++// OCCT_LGPL_EXCEPTION.txt. Consult the file LICENSE_LGPL_21.txt included in OCCT
++// distribution for complete text of the license and disclaimer of any warranty.
++//
++// Alternatively, this file may be used under the terms of Open CASCADE
++// commercial license or contractual agreement.
++
++#ifndef _BRepMesh_FreeEdgeRetry_HeaderFile
++#define _BRepMesh_FreeEdgeRetry_HeaderFile
++
++//! K-MESH-PREVIEW (private to TKMesh, no export, no change of any class layout): whether
++//! BRepMesh_Delaun retries a free vertex that no triangle accepted against the free edges it may lie
++//! on (OCCT-2 r2). The retry is needed by the criteria grid of BRepMesh_NURBSRangeSplitter, whose
++//! nodes lie exactly on links between other grid nodes; every other face keeps the stock insertion,
++//! so its mesh stays byte-identical. The flag belongs to the thread that meshes one face: it is
++//! cleared when a face algorithm starts and ends (BRepMesh_BaseMeshAlgo::Perform) and set by the
++//! splitter of a face that uses the criteria grid (BRepMesh_NURBSRangeSplitter::AdjustRange).
++void BRepMesh_SetFreeEdgeRetry(const bool theIsOn);
++
++//! Returns the flag of the current thread (see BRepMesh_SetFreeEdgeRetry).
++bool BRepMesh_IsFreeEdgeRetry();
++
++#endif
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_IncrementalMesh.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_IncrementalMesh.cxx
+index 589638baee525663355ad70070c40c0349feb37b..b9ebf00e9f3abe7c0f97fac020c7eb4c4a2c0305 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_IncrementalMesh.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_IncrementalMesh.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1995-06-20
+ // Created by: Stagiaire Alain JOURDAIN
+ // Copyright (c) 1995-1999 Matra Datavision
+@@ -19,6 +20,17 @@
+ #include <IMeshData_Face.hxx>
+ #include <IMeshData_Wire.hxx>
+ #include <IMeshTools_MeshBuilder.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TopoDS_TShape.hxx>
++
++#include <algorithm>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
+ 
+ IMPLEMENT_STANDARD_RTTIEXT(BRepMesh_IncrementalMesh, BRepMesh_DiscretRoot)
+ 
+@@ -27,6 +39,109 @@ namespace
+ //! Default flag to control parallelization for BRepMesh_IncrementalMesh
+ //! tool returned for Mesh Factory
+ static bool IS_IN_PARALLEL = false;
++
++//! K-MT (kernel thread safety): exclusive ownership of the faces and edges a mesher writes into.
++//! BRepMesh stores its result IN the shape (triangulation on the TFace, polygons and pcurve UV
++//! points on the TEdge, Checked/Modified flags). Two meshers running at the same time on shapes
++//! that share a TFace/TEdge (an instance, a Link, a boolean result reusing untouched input faces)
++//! replaced each other's lists under the other thread - heap corruption (measured: 2 of 3 runs,
++//! 0xC0000374). Every mesher now takes all its TShapes at once, under one registry mutex, and
++//! waits while another mesher owns any of them; meshers on disjoint shapes never wait. All or
++//! nothing under one mutex = no deadlock; the same thread may re-enter (nested meshing). Two
++//! conflicting meshers therefore run as some sequential order of the two calls.
++class MeshOwnership
++{
++public:
++  explicit MeshOwnership(const TopoDS_Shape& theShape)
++  {
++    // distinct TShapes only (review M1): a sub-shape instanced many times (a compound of placed copies)
++    // is walked once - the cost follows the distinct faces/edges, not every occurrence
++    std::unordered_set<const TopoDS_TShape*> aVisited;
++    collect(theShape, aVisited);
++    std::sort(myItems.begin(), myItems.end());
++    const std::thread::id        aMe = std::this_thread::get_id();
++    std::unique_lock<std::mutex> aLock(mutex());
++    condition().wait(aLock, [&]() {
++      for (const TopoDS_TShape* anItem : myItems)
++      {
++        const auto anIt = owners().find(anItem);
++        if (anIt != owners().end() && anIt->second.first != aMe)
++        {
++          return false;
++        }
++      }
++      return true;
++    });
++    for (const TopoDS_TShape* anItem : myItems)
++    {
++      std::pair<std::thread::id, int>& anOwner = owners()[anItem];
++      anOwner.first                            = aMe;
++      ++anOwner.second;
++    }
++  }
++
++  void collect(const TopoDS_Shape& theShape, std::unordered_set<const TopoDS_TShape*>& theVisited)
++  {
++    const TopoDS_TShape* aTShape = theShape.TShape().get();
++    if (aTShape == nullptr || !theVisited.insert(aTShape).second)
++    {
++      return;
++    }
++    const TopAbs_ShapeEnum aType = theShape.ShapeType();
++    if (aType == TopAbs_FACE || aType == TopAbs_EDGE)
++    {
++      myItems.push_back(aTShape);
++    }
++    if (aType == TopAbs_EDGE || aType == TopAbs_VERTEX)
++    {
++      return; // nothing below an edge is written by the mesher
++    }
++    for (TopoDS_Iterator anIt(theShape, false, false); anIt.More(); anIt.Next())
++    {
++      collect(anIt.Value(), theVisited);
++    }
++  }
++
++  ~MeshOwnership()
++  {
++    {
++      std::lock_guard<std::mutex> aLock(mutex());
++      for (const TopoDS_TShape* anItem : myItems)
++      {
++        const auto anIt = owners().find(anItem);
++        if (anIt != owners().end() && --anIt->second.second == 0)
++        {
++          owners().erase(anIt);
++        }
++      }
++    }
++    condition().notify_all();
++  }
++
++  MeshOwnership(const MeshOwnership&)            = delete;
++  MeshOwnership& operator=(const MeshOwnership&) = delete;
++
++private:
++  static std::mutex& mutex()
++  {
++    static std::mutex THE_MUTEX;
++    return THE_MUTEX;
++  }
++
++  static std::condition_variable& condition()
++  {
++    static std::condition_variable THE_CONDITION;
++    return THE_CONDITION;
++  }
++
++  static std::unordered_map<const TopoDS_TShape*, std::pair<std::thread::id, int>>& owners()
++  {
++    static std::unordered_map<const TopoDS_TShape*, std::pair<std::thread::id, int>> THE_OWNERS;
++    return THE_OWNERS;
++  }
++
++  std::vector<const TopoDS_TShape*> myItems;
++};
+ } // namespace
+ 
+ //=================================================================================================
+@@ -90,6 +205,8 @@ void BRepMesh_IncrementalMesh::Perform(const occ::handle<IMeshTools_Context>& th
+   theContext->ChangeParameters()            = myParameters;
+   theContext->ChangeParameters().CleanModel = false;
+ 
++  // K-MT: no other mesher writes into these faces/edges while this one runs (see MeshOwnership)
++  const MeshOwnership    anOwnership(Shape());
+   Message_ProgressScope  aPS(theRange, "Perform incmesh", 10);
+   IMeshTools_MeshBuilder aIncMesh(theContext);
+   aIncMesh.Perform(aPS.Next(9));
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.cxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.cxx
+index f74057fbd92299fb48e7a7bf1eccbebb12e74c87..dbc7c61c5fc1d05f7179adf9d13c444e44419def 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.cxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-04-19
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -14,10 +15,21 @@
+ // commercial license or contractual agreement.
+ 
+ #include <BRepMesh_NURBSRangeSplitter.hxx>
++#include <BRepMesh_FreeEdgeRetry.pxx>
+ 
+ #include <algorithm>
++#include <cmath>
++#include <vector>
++
++#include <Precision.hxx>
++#include <Standard_ErrorHandler.hxx>
++#include <Standard_Failure.hxx>
+ #include <BRepMesh_GeomTool.hxx>
++#include <Adaptor3d_IsoCurve.hxx>
+ #include <GeomAdaptor_Curve.hxx>
++#include <GeomAdaptor_Surface.hxx>
++#include <Geom_OffsetSurface.hxx>
++#include <Geom_RectangularTrimmedSurface.hxx>
+ #include <GeomLib.hxx>
+ #include <IMeshData_Edge.hxx>
+ #include <IMeshData_Wire.hxx>
+@@ -48,6 +60,20 @@ public:
+         myCurrControlParam(0.0),
+         myPrevControlParam(0.0)
+   {
++    // K-MESH-PREVIEW: the iso lines of an offset surface are evaluated on the surface itself. Its
++    // UIso / VIso build an approximated B-spline curve (AdvApprox, up to 100 segments of degree 14)
++    // for every grid parameter: 2/3 of the meshing time of an offset freeform face, and the filter then
++    // measured the approximation instead of the face. Surfaces whose iso lines are exact curves keep
++    // UIso / VIso (same values, same mesh).
++    occ::handle<Geom_Surface> aBasis = mySurface;
++    while (aBasis->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface)))
++    {
++      aBasis = occ::down_cast<Geom_RectangularTrimmedSurface>(aBasis)->BasisSurface();
++    }
++    if (aBasis->IsKind(STANDARD_TYPE(Geom_OffsetSurface)))
++    {
++      myIsoSurface = new GeomAdaptor_Surface(mySurface);
++    }
+   }
+ 
+   //! Returns map of parameters supposed to be removed.
+@@ -71,8 +97,15 @@ public:
+     for (int i = aStartIndex; i <= aEndIndex; ++i)
+     {
+       myCurrParam = myParams->Value(i);
+-      myIso =
+-        new GeomAdaptor_Curve(myIsoU ? mySurface->UIso(myCurrParam) : mySurface->VIso(myCurrParam));
++      if (!myIsoSurface.IsNull())
++      {
++        myIso = new Adaptor3d_IsoCurve(myIsoSurface, myIsoU ? GeomAbs_IsoU : GeomAbs_IsoV, myCurrParam);
++      }
++      else
++      {
++        myIso = new GeomAdaptor_Curve(myIsoU ? mySurface->UIso(myCurrParam)
++                                             : mySurface->VIso(myCurrParam));
++      }
+ 
+       myPrevControlParam = myControlParams->Value(1);
+       myIso->D1(myPrevControlParam, myPrevControlPnt, myPrevControlVec);
+@@ -199,7 +232,8 @@ private:
+   Handle(IMeshData::MapOfReal)          myControlParamsToRemove;
+ 
+   IMeshTools_Parameters                 myParameters;
+-  NCollection_Handle<GeomAdaptor_Curve> myIso;
++  occ::handle<Adaptor3d_Curve>          myIso;
++  occ::handle<Adaptor3d_Surface>        myIsoSurface; //!< set for surfaces whose UIso / VIso are approximations
+ 
+   double myCurrParam;
+ 
+@@ -212,6 +246,466 @@ private:
+   gp_Vec myPrevControlVec;
+ };
+ 
++//! OCCT-2: a sample of an iso line of the surface for the subdivision of the grid.
++struct IsoSample
++{
++  gp_Pnt P;           //!< point
++  gp_Vec T;           //!< derivative along the iso line
++  gp_Dir N;           //!< surface normal
++  bool   HasN = false; //!< false at a singular point
++  double Chord = -1.; //!< chord bound implied by the angle criterion here (<= 0: none)
++};
++
++//! Evaluates the sample at the parameter theParam of the iso line theRow (an iso line of
++//! constant V when isU, of constant U otherwise).
++//! Chord bound: the angle criterion a limits a link in the most curved direction (principal
++//! curvature k_max) to the length a / k_max, whose chord error is E = a^2 / (8 k_max): the accuracy
++//! an isotropic mesh meeting the criterion has where the face is most curved. The error inside a
++//! grid cell is at most the sum of the chord errors of its two directions (bilinear interpolation
++//! of a surface curved in both). The direction limited by the normal turn a / sqrt(2) (see
++//! lineNeeds) takes at most E / 2 of it; each direction is held to E / 2, so a cell is
++//! never less accurate than the isotropic mesh (E), however elongated.
++//! K-MESH-PREVIEW: in general the direction whose per-part normal turn is t (theTurn, see
++//! computeGrid: t_u^2 + t_v^2 <= a^2) is held to t^2 / (8 k_max) = E t^2 / a^2; the two shares
++//! again add up to at most E (E / 2 each for t = a / sqrt(2), as above).
++IsoSample isoSample(const occ::handle<BRepAdaptor_Surface>& theSurf,
++                    const bool                              isU,
++                    const double                            theParam,
++                    const double                            theRow,
++                    const double                            theTurn)
++{
++  IsoSample    aS;
++  const double u = isU ? theParam : theRow;
++  const double v = isU ? theRow : theParam;
++  gp_Vec       aDu, aDv, aDuu, aDvv, aDuv;
++  theSurf->D2(u, v, aS.P, aDu, aDv, aDuu, aDvv, aDuv);
++
++  // A singular point (pole of a sphere-like surface, apex, degenerate iso line) has a derivative
++  // below the linear tolerance: no tangent, no normal and no curvature there (a derivative made of
++  // rounding noise would give any direction and an unbounded curvature).
++  const double E = aDu.SquareMagnitude(), G = aDv.SquareMagnitude();
++  const double aMinSq = Precision::SquareConfusion();
++  aS.T = isU ? aDu : aDv;
++  if ((isU ? E : G) <= aMinSq)
++  {
++    aS.T = gp_Vec();
++  }
++  if (E <= aMinSq || G <= aMinSq)
++  {
++    return aS;
++  }
++
++  gp_Vec       aN   = aDu.Crossed(aDv);
++  const double aMod = aN.Magnitude();
++  if (aMod <= Precision::Angular() * std::sqrt(E * G))
++  {
++    return aS;
++  }
++  aN /= aMod;
++  aS.N    = gp_Dir(aN);
++  aS.HasN = true;
++
++  // principal curvatures from the fundamental forms
++  const double F = aDu.Dot(aDv);
++  const double L = aDuu.Dot(aN), M = aDuv.Dot(aN), N = aDvv.Dot(aN);
++  const double aDet = E * G - F * F;
++  if (aDet > gp::Resolution())
++  {
++    const double K    = (L * N - M * M) / aDet;
++    const double H    = (E * N - 2. * F * M + G * L) / (2. * aDet);
++    const double aKmx = std::abs(H) + std::sqrt((std::max)(0., H * H - K));
++    if (aKmx > gp::Resolution())
++    {
++      aS.Chord = theTurn * theTurn / (8. * aKmx);
++    }
++  }
++  return aS;
++}
++
++//! OCCT-2: number of equal parts every segment of theParams (direction U when isU) needs on the
++//! iso line theRow (theNeed[k] for the segment [k, k+1], k = 1..Length-1).
++//!
++//! The stock grid is refined by halving a segment while an iso line fails, and only by the
++//! deflection and the turn of the iso tangent; the deflection control then has to meet the
++//! interior angle (normals at the link ends) with an isotropic refinement, which on faces whose
++//! curvature differs strongly between the directions (tubes, threads, springs, sweeps) does not
++//! converge within its 11 passes and leaves links over the angle. Here the number of parts is
++//! computed at once from the local requirement, integrated along the segment (step sizes from
++//! bounds on the derivatives: Filip, Magedson and Markot 1986; Kumar and Manocha 1995):
++//! - normal turn per part <= AngleInterior / sqrt(2): the two directions of a grid cell then
++//!   turn by at most AngleInterior along its diagonal where they are orthogonal (principal);
++//! - turn of the iso tangent per part <= AngleInterior (the stock iso-line criterion);
++//! - chord of a part <= min(face deflection, half the chord error of the angle criterion, see
++//!   isoSample).
++//! A part is never shorter than MinSize. The deflection control still checks every triangle.
++void lineNeeds(const occ::handle<BRepAdaptor_Surface>&  theSurf,
++               const bool                               isU,
++               const Handle(IMeshData::SequenceOfReal)& theParams,
++               const double                             theRow,
++               const IMeshTools_Parameters&             theParameters,
++               const double                             theDeflection,
++               const double                             theNormalTurn,
++               const int                                theNbSampl,
++               std::vector<IsoSample>&                  theSamples,
++               std::vector<int>&                        theNeed,
++               bool&                                    theIsLimited)
++{
++  const double anAngle        = theParameters.AngleInterior;
++  const double aMaxNormalTurn = theNormalTurn;
++  const int    aNbSeg         = theParams->Length() - 1;
++  theNeed.assign(static_cast<size_t>(aNbSeg) + 1, 1);
++  theSamples.resize(static_cast<size_t>(theNbSampl) + 1);
++  for (int k = 1; k <= aNbSeg; ++k)
++  {
++    const double p0 = theParams->Value(k);
++    const double p1 = theParams->Value(k + 1);
++    // K-MESH-PREVIEW: the per-interval estimates (angle between sample normals / tangents, sagitta
++    // l * turn / 8) are linearisations, valid only while an interval turns by less than the
++    // angle criterion; an angle between two samples also saturates at pi. A segment whose
++    // samples turn by more (a long knot span of a helix: 2..8 samples per segment on a face with
++    // hundreds of segments) is sampled again, finer, until every interval is resolved; the cost
++    // stays proportional to the parts the segment needs.
++    int    aNbSampl = theNbSampl;
++    double aSum = 0., aLen = 0., aPrevMaxTurn = -1.;
++    int    aPrevNbSampl = 0;
++    for (int aPass = 0; aPass < 8; ++aPass)
++    {
++    if (static_cast<int>(theSamples.size()) < aNbSampl + 1)
++    {
++      theSamples.resize(static_cast<size_t>(aNbSampl) + 1);
++    }
++    for (int i = 0; i <= aNbSampl; ++i)
++    {
++      theSamples[static_cast<size_t>(i)] =
++        isoSample(theSurf, isU, p0 + (p1 - p0) * i / aNbSampl, theRow, aMaxNormalTurn);
++    }
++
++    aSum = 0.;
++    aLen = 0.;
++    double aMaxTurn = 0.;
++    for (int i = 0; i < aNbSampl; ++i)
++    {
++      const IsoSample& A = theSamples[static_cast<size_t>(i)];
++      const IsoSample& B = theSamples[static_cast<size_t>(i) + 1];
++      const double     l = A.P.Distance(B.P);
++      aLen += l;
++
++      double aParts = 0.;
++      if (A.HasN && B.HasN)
++      {
++        const double aNormalTurn = A.N.Angle(B.N);
++        aMaxTurn                 = (std::max)(aMaxTurn, aNormalTurn);
++        aParts                   = (std::max)(aParts, aNormalTurn / aMaxNormalTurn);
++      }
++      double aTurn = 0.;
++      if (A.T.SquareMagnitude() > 0. && B.T.SquareMagnitude() > 0.)
++      {
++        aTurn    = A.T.Angle(B.T);
++        aMaxTurn = (std::max)(aMaxTurn, aTurn);
++        aParts   = (std::max)(aParts, aTurn / anAngle);
++      }
++      double aChord = theDeflection;
++      if (A.Chord > 0.)
++      {
++        aChord = (std::min)(aChord, A.Chord);
++      }
++      if (B.Chord > 0.)
++      {
++        aChord = (std::min)(aChord, B.Chord);
++      }
++      // sagitta of the sample interval as an arc of the iso line: l * turn / 8; the sagitta of a
++      // part shrinks with the square of the count
++      const double aSagitta = l * aTurn / 8.;
++      if (aSagitta > 0.)
++      {
++        aParts = (std::max)(aParts, std::sqrt(aSagitta / aChord));
++      }
++      aSum += aParts;
++    }
++    // resolved: every interval turns by less than the angle criterion (THE_MAX_SAMPLES bounds the
++    // cost on a surface whose evaluation is noisy)
++    const int THE_MAX_SAMPLES = 4096;
++    if (aMaxTurn <= anAngle)
++    {
++      break;
++    }
++    // A smooth normal field turns over an interval in proportion to its length: refined by f, the
++    // largest interval turn falls to about 1/f of the previous one. A turn that does not fall (to
++    // within 1.5 times that) is a discontinuity of the normal - a cusp or a fold of the surface
++    // (an offset beyond its curvature radius) - which no grid resolves: the segment is reported
++    // as limited and the face keeps the stock grid.
++    if ((aPrevMaxTurn >= 0.
++         && aMaxTurn > 1.5 * aPrevMaxTurn * aPrevNbSampl / static_cast<double>(aNbSampl))
++        || aNbSampl >= THE_MAX_SAMPLES)
++    {
++      theIsLimited = true;
++      break;
++    }
++    aPrevMaxTurn = aMaxTurn;
++    aPrevNbSampl = aNbSampl;
++    aNbSampl = (std::min)(THE_MAX_SAMPLES,
++                          (std::max)(2 * aNbSampl,
++                                     static_cast<int>(std::ceil(aNbSampl * aMaxTurn / anAngle))));
++    }
++
++    int aNb = static_cast<int>(std::ceil(aSum - Precision::Confusion()));
++    if (theParameters.MinSize > 0.)
++    {
++      // K-MESH-PREVIEW: a segment whose criteria need parts shorter than MinSize cannot meet them
++      // (the deflection control does not split below MinSize either). The face is reported as
++      // limited: the caller then keeps the stock grid, whose behaviour on such faces (narrow
++      // fillet strips of threads, < MinSize wide) is the reference, instead of a grid whose
++      // per-direction angle bound no longer holds.
++      const int aCap = static_cast<int>(aLen / theParameters.MinSize);
++      if (aNb > (std::max)(aCap, 1))
++      {
++        theIsLimited = true;
++      }
++      aNb = (std::min)(aNb, aCap);
++    }
++    theNeed[static_cast<size_t>(k)] = (std::max)(aNb, 1);
++  }
++}
++
++//! Samples per segment to start with. K-MESH-PREVIEW: 2 - lineNeeds re-samples every segment whose
++//! intervals turn by more than the angle criterion until the estimates hold, so a denser start (up
++//! to 8, OCCT-2) only cost evaluations: on a small B-spline face (a fillet) the sampling took as
++//! long as meshing the face (review round 2, R2-1).
++int nbSamplesPerSegment(const int /*theNbSeg*/, const int /*theBudget*/)
++{
++  return 2;
++}
++
++//! Index (1-based) of the r-th of theNbUsed lines spread over theNbLines lines with both ends.
++int spreadIndex(const int theR, const int theNbUsed, const int theNbLines)
++{
++  return theNbUsed <= 1 ? 1
++                        : 1
++                            + static_cast<int>(static_cast<double>(theNbLines - 1) * theR
++                                                 / (theNbUsed - 1)
++                                               + 0.5);
++}
++
++//! Inserts the given number of equal parts into every segment of theParams.
++bool insertParts(const Handle(IMeshData::SequenceOfReal)& theParams, const std::vector<int>& theNeed)
++{
++  bool isInserted = false;
++  for (int k = theParams->Length() - 1; k >= 1; --k)
++  {
++    const int aNb = theNeed[static_cast<size_t>(k)];
++    if (aNb < 2)
++    {
++      continue;
++    }
++    const double p0 = theParams->Value(k);
++    const double p1 = theParams->Value(k + 1);
++    for (int m = aNb - 1; m >= 1; --m)
++    {
++      theParams->InsertAfter(k, p0 + (p1 - p0) * m / aNb);
++    }
++    isInserted = true;
++  }
++  return isInserted;
++}
++
++//! K-MESH-PREVIEW: the unit normal at (theParam, theRow) of the iso line of direction U (isU) or
++//! V from first derivatives only (false at a singular point, as isoSample).
++bool isoNormal(const occ::handle<BRepAdaptor_Surface>& theSurf,
++               const bool                              isU,
++               const double                            theParam,
++               const double                            theRow,
++               gp_Dir&                                 theNormal,
++               gp_Pnt&                                 thePoint)
++{
++  gp_Vec aDu, aDv;
++  theSurf->D1(isU ? theParam : theRow, isU ? theRow : theParam, thePoint, aDu, aDv);
++  const double E = aDu.SquareMagnitude(), G = aDv.SquareMagnitude();
++  if (E <= Precision::SquareConfusion() || G <= Precision::SquareConfusion())
++  {
++    return false;
++  }
++  const gp_Vec aN   = aDu.Crossed(aDv);
++  const double aMod = aN.Magnitude();
++  if (aMod <= Precision::Angular() * std::sqrt(E * G))
++  {
++    return false;
++  }
++  theNormal = gp_Dir(aN / aMod);
++  return true;
++}
++
++//! K-MESH-PREVIEW: a cheap estimate, from the stock grid alone, of the parts the normal-turn
++//! criterion needs along direction U (isU) or V: the largest count (total turn / theTurn) over the
++//! first, middle and last iso lines of theRows through the parameters theParams (2 intervals per
++//! segment, first derivatives only); theStep receives the length of the most demanding line
++//! divided by its count.
++int roughParts(const occ::handle<BRepAdaptor_Surface>&  theSurf,
++               const bool                               isU,
++               const Handle(IMeshData::SequenceOfReal)& theParams,
++               const Handle(IMeshData::SequenceOfReal)& theRows,
++               const double                             theTurn,
++               double&                                  theStep,
++               double&                                  theTotalTurn)
++{
++  theStep           = 0.;
++  theTotalTurn      = 0.;
++  const int aNbSeg  = theParams->Length() - 1;
++  const int aNbRows = theRows->Length();
++  if (aNbSeg < 1 || aNbRows < 1 || !(theTurn > 0.))
++  {
++    return 1;
++  }
++  int       aBest = 0;
++  const int aRowIdx[3] = {1, (aNbRows + 1) / 2, aNbRows};
++  for (int r = 0; r < 3; ++r)
++  {
++    const double aRow = theRows->Value(aRowIdx[r]);
++    double       aLen = 0., aTurnSum = 0.;
++    gp_Pnt       aPrevP;
++    gp_Dir       aPrevN;
++    bool         hasPrevN = false, isFirst = true;
++    for (int k = 1; k <= aNbSeg; ++k)
++    {
++      const double p0 = theParams->Value(k), p1 = theParams->Value(k + 1);
++      // 2 intervals per stock segment (the stock filter already resolves the face on its grid);
++      // the point comes with the derivatives
++      for (int i = (k == 1 ? 0 : 1); i <= 2; ++i)
++      {
++        const double t = p0 + (p1 - p0) * i / 2.;
++        gp_Dir       aN;
++        gp_Pnt       aP;
++        const bool   hasN = isoNormal(theSurf, isU, t, aRow, aN, aP);
++        if (!isFirst)
++        {
++          aLen += aPrevP.Distance(aP);
++        }
++        if (hasN && hasPrevN)
++        {
++          aTurnSum += aPrevN.Angle(aN);
++        }
++        aPrevP   = aP;
++        aPrevN   = aN;
++        hasPrevN = hasN;
++        isFirst  = false;
++      }
++    }
++    theTotalTurn     = (std::max)(theTotalTurn, aTurnSum);
++    const int aParts = (std::max)(1, static_cast<int>(std::ceil(aTurnSum / theTurn)));
++    if (aParts > aBest)
++    {
++      aBest   = aParts;
++      theStep = aLen / aParts;
++    }
++  }
++  return (std::max)(aBest, 1);
++}
++
++//! K-MESH-PREVIEW: the largest total turn of the surface normal along the iso lines of direction
++//! U (isU) or V, over at most 17 iso lines spread over theRows (2 intervals per grid segment of
++//! the stock grid, which resolves the face for its own filter; the sum of the sample-to-sample
++//! angles is the turn of the line).
++double totalNormalTurn(const occ::handle<BRepAdaptor_Surface>&  theSurf,
++                       const bool                               isU,
++                       const Handle(IMeshData::SequenceOfReal)& theParams,
++                       const Handle(IMeshData::SequenceOfReal)& theRows,
++                       const double /*theAngle*/)
++{
++  const int aNbSeg  = theParams->Length() - 1;
++  const int aNbRows = theRows->Length();
++  const int aNbUsed = (std::min)(aNbRows, 17);
++  double    aMax    = 0.;
++  for (int r = 0; r < aNbUsed; ++r)
++  {
++    const double aRow = theRows->Value(spreadIndex(r, aNbUsed, aNbRows));
++    double       aSum = 0.;
++    gp_Dir       aPrev;
++    bool         hasPrev = false;
++    for (int k = 1; k <= aNbSeg; ++k)
++    {
++      const double p0 = theParams->Value(k), p1 = theParams->Value(k + 1);
++      for (int i = (k == 1 ? 0 : 1); i <= 2; ++i)
++      {
++        gp_Dir     aN;
++        gp_Pnt     aP;
++        const bool hasN = isoNormal(theSurf, isU, p0 + (p1 - p0) * i / 2., aRow, aN, aP);
++        if (hasN && hasPrev)
++        {
++          aSum += aPrev.Angle(aN);
++        }
++        aPrev   = aN;
++        hasPrev = hasN;
++      }
++    }
++    aMax = (std::max)(aMax, aSum);
++  }
++  return aMax;
++}
++
++//! OCCT-2: subdivides the grid parameters theParams (direction U when isU) by the largest count
++//! over at most 17 iso lines spread over theRows (tensor grid, as the stock filter). Returns
++//! true if any parameter was inserted. theVariation receives max / min of the total count of an
++//! iso line: how much the need of this direction changes across the face; theTypicalStep the
++//! median step the iso lines need (over the lines and segments), whatever the largest count.
++bool subdivideTensor(const occ::handle<BRepAdaptor_Surface>&  theSurf,
++                     const bool                               isU,
++                     const Handle(IMeshData::SequenceOfReal)& theParams,
++                     const Handle(IMeshData::SequenceOfReal)& theRows,
++                     const IMeshTools_Parameters&             theParameters,
++                     const double                             theDeflection,
++                     const double                             theNormalTurn,
++                     double&                                  theVariation,
++                     double&                                  theTypicalStep,
++                     bool&                                    theIsLimited)
++{
++  theVariation      = 1.;
++  theTypicalStep    = 0.;
++  const int aNbSeg  = theParams->Length() - 1;
++  const int aNbRows = theRows->Length();
++  if (aNbSeg < 1 || aNbRows < 1 || !(theParameters.AngleInterior > 0.) || !(theDeflection > 0.))
++  {
++    return false;
++  }
++  const int              aNbUsed  = (std::min)(aNbRows, 17);
++  const int              aNbSampl = nbSamplesPerSegment(aNbSeg, 256);
++  std::vector<int>       aMax(static_cast<size_t>(aNbSeg) + 1, 1), aNeed;
++  std::vector<IsoSample> aSamples;
++  int                    aMinTotal = -1, aMaxTotal = -1;
++  std::vector<double>    aSteps;
++  for (int r = 0; r < aNbUsed; ++r)
++  {
++    lineNeeds(theSurf,
++              isU,
++              theParams,
++              theRows->Value(spreadIndex(r, aNbUsed, aNbRows)),
++              theParameters,
++              theDeflection,
++              theNormalTurn,
++              aNbSampl,
++              aSamples,
++              aNeed,
++              theIsLimited);
++    int aTotal = 0;
++    for (int k = 1; k <= aNbSeg; ++k)
++    {
++      aTotal += aNeed[static_cast<size_t>(k)];
++      aSteps.push_back((theParams->Value(k + 1) - theParams->Value(k)) / aNeed[static_cast<size_t>(k)]);
++      aMax[static_cast<size_t>(k)] = (std::max)(aMax[static_cast<size_t>(k)], aNeed[static_cast<size_t>(k)]);
++    }
++    aMinTotal = aMinTotal < 0 ? aTotal : (std::min)(aMinTotal, aTotal);
++    aMaxTotal = (std::max)(aMaxTotal, aTotal);
++  }
++  if (aMinTotal > 0)
++  {
++    theVariation = static_cast<double>(aMaxTotal) / aMinTotal;
++  }
++  if (!aSteps.empty())
++  {
++    std::nth_element(aSteps.begin(), aSteps.begin() + aSteps.size() / 2, aSteps.end());
++    theTypicalStep = aSteps[aSteps.size() / 2];
++  }
++  return insertParts(theParams, aMax);
++}
++
+ //! Adds param to map if it fits specified range.
+ bool addParam(const double&                    theParam,
+               const std::pair<double, double>& theRange,
+@@ -308,16 +802,34 @@ void BRepMesh_NURBSRangeSplitter::AdjustRange()
+     myIsValid = aRangeU.first >= -0.5 && aRangeU.second <= 1.5 && aRangeV.first >= -0.5
+                 && aRangeV.second <= 1.5;
+   }
++
++  if (!myIsValid)
++  {
++    return;
++  }
++
++  // OCCT-2: the grid is built here, with the delta of the range (the scale of the Delaunay
++  // space) that the stock filter has always used; the delta is then adapted to the grid.
++  if (computeGrid(myGridNodes, myGridStep, myIsGridSubdivided) && myIsGridSubdivided)
++  {
++    adjustDeltaToGrid();
++  }
++  // K-MESH-PREVIEW: only a face meshed on the criteria grid inserts with the free-edge retry
++  BRepMesh_SetFreeEdgeRetry(myIsGridSubdivided);
+ }
+ 
+ //=================================================================================================
+ 
+-Handle(IMeshData::ListOfPnt2d) BRepMesh_NURBSRangeSplitter::GenerateSurfaceNodes(
+-  const IMeshTools_Parameters& theParameters) const
++bool BRepMesh_NURBSRangeSplitter::computeGrid(Handle(IMeshData::ListOfPnt2d)& theNodes,
++                                              double (&theSteps)[2],
++                                              bool&  theIsSubdivided) const
+ {
++  theIsSubdivided = false;
++  theNodes.Nullify();
++  theSteps[0] = theSteps[1] = 0.;
+   if (!initParameters())
+   {
+-    return Handle(IMeshData::ListOfPnt2d)();
++    return false;
+   }
+ 
+   const std::pair<double, double>& aRangeU = GetRangeU();
+@@ -326,7 +838,6 @@ Handle(IMeshData::ListOfPnt2d) BRepMesh_NURBSRangeSplitter::GenerateSurfaceNodes
+ 
+   const double                            aDefFace = GetDFace()->GetDeflection();
+   const occ::handle<BRepAdaptor_Surface>& gFace    = GetSurface();
+-  occ::handle<Geom_Surface>               aSurface = gFace->GeomSurfaceOriginal();
+ 
+   const occ::handle<NCollection_IncAllocator> aTmpAlloc =
+     new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE);
+@@ -336,16 +847,28 @@ Handle(IMeshData::ListOfPnt2d) BRepMesh_NURBSRangeSplitter::GenerateSurfaceNodes
+                                     gFace->UResolution(aDefFace),
+                                     (aRangeU.second - aRangeU.first),
+                                     aDelta.first,
+-                                    theParameters,
++                                    myParameters,
+                                     aTmpAlloc),
+ 
+     computeGrainAndFilterParameters(GetParametersV(),
+                                     gFace->VResolution(aDefFace),
+                                     (aRangeV.second - aRangeV.first),
+                                     aDelta.second,
+-                                    theParameters,
++                                    myParameters,
+                                     aTmpAlloc)};
+ 
++  // OCCT-2: the filtered parameters before the iso-line check below inserts its halving points
++  // (the subdivision by the criteria starts from them; see lineNeeds)
++  Handle(IMeshData::SequenceOfReal) aFiltered[2];
++  for (int d = 0; d < 2; ++d)
++  {
++    aFiltered[d] = new IMeshData::SequenceOfReal(aTmpAlloc);
++    for (int i = 1; i <= aParams[d]->Length(); ++i)
++    {
++      aFiltered[d]->Append(aParams[d]->Value(i));
++    }
++  }
++
+   // check intermediate isolines
+   Handle(IMeshData::MapOfReal) aFixedParams[2] = {new IMeshData::MapOfReal(1, aTmpAlloc),
+                                                   new IMeshData::MapOfReal(1, aTmpAlloc)};
+@@ -357,7 +880,7 @@ Handle(IMeshData::ListOfPnt2d) BRepMesh_NURBSRangeSplitter::GenerateSurfaceNodes
+                      aParams[0],
+                      aFixedParams[1],
+                      aFixedParams[0])
+-      .GetControlParametersToRemove(theParameters),
++      .GetControlParametersToRemove(myParameters),
+ 
+     AnalyticalFilter(GetDFace(),
+                      GeomAbs_IsoU,
+@@ -365,38 +888,364 @@ Handle(IMeshData::ListOfPnt2d) BRepMesh_NURBSRangeSplitter::GenerateSurfaceNodes
+                      aParams[1],
+                      aFixedParams[0],
+                      aFixedParams[1])
+-      .GetControlParametersToRemove(theParameters),
++      .GetControlParametersToRemove(myParameters),
+   };
+ 
+   NCollection_MapAlgo::Subtract(*aParamsToRemove[0], *aFixedParams[0]);
+   NCollection_MapAlgo::Subtract(*aParamsToRemove[1], *aFixedParams[1]);
+ 
+-  // insert nodes of the regular grid
+-  Handle(IMeshData::ListOfPnt2d) aNodes =
+-    new IMeshData::ListOfPnt2d(new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE));
++  // The grid of the stock filter: the checked parameters without the removed ones.
++  // The base of the subdivision by the criteria: the filtered parameters (without the halving
++  // points of the check, which the subdivision replaces) without the removed ones.
++  Handle(IMeshData::SequenceOfReal) aStockGrid[2], aBase[2], aGrid[2];
++  for (int d = 0; d < 2; ++d)
++  {
++    aStockGrid[d] = new IMeshData::SequenceOfReal(aTmpAlloc);
++    aBase[d]      = new IMeshData::SequenceOfReal(aTmpAlloc);
++    aGrid[d]      = new IMeshData::SequenceOfReal(aTmpAlloc);
++    for (int i = 1; i <= aParams[d]->Length(); ++i)
++    {
++      const double aParam = aParams[d]->Value(i);
++      if (!aParamsToRemove[d]->Contains(aParam))
++      {
++        aStockGrid[d]->Append(aParam);
++      }
++    }
++    for (int i = 1; i <= aFiltered[d]->Length(); ++i)
++    {
++      const double aParam = aFiltered[d]->Value(i);
++      if (!aParamsToRemove[d]->Contains(aParam))
++      {
++        aBase[d]->Append(aParam);
++        aGrid[d]->Append(aParam);
++      }
++    }
++  }
+ 
+-  // insert nodes of the regular grid
+-  for (int i = 1; i <= aParams[0]->Length(); ++i)
++  // The base spans the whole range: with a single CN interval the stock parameters are the inner
++  // points of an equal division (getUndefinedInterval), so the bands between the ends of the range
++  // and the first / last parameter have no grid line, and the subdivision could not reach them.
++  // An end added here only bounds the band: it gets no grid line itself (the boundary of the face
++  // lies there, and a grid line next to a boundary curve only makes slivers).
++  const std::pair<double, double>* aRange[2] = {&aRangeU, &aRangeV};
++  bool isVirtual[2][2] = {{false, false}, {false, false}};
++  for (int d = 0; d < 2; ++d)
+   {
+-    const double aParam1 = aParams[0]->Value(i);
+-    if (aParamsToRemove[0]->Contains(aParam1))
++    const double aTol = Precision::PConfusion();
++    if (aBase[d]->IsEmpty() || aBase[d]->First() > aRange[d]->first + aTol)
+     {
+-      continue;
++      aBase[d]->Prepend(aRange[d]->first);
++      aGrid[d]->Prepend(aRange[d]->first);
++      isVirtual[d][0] = true;
++    }
++    if (aBase[d]->Last() < aRange[d]->second - aTol)
++    {
++      aBase[d]->Append(aRange[d]->second);
++      aGrid[d]->Append(aRange[d]->second);
++      isVirtual[d][1] = true;
+     }
++  }
+ 
+-    for (int j = 1; j <= aParams[1]->Length(); ++j)
++  theNodes =
++    new IMeshData::ListOfPnt2d(new NCollection_IncAllocator(IMeshData::MEMORY_BLOCK_SIZE_HUGE));
++  bool isSubdivided = false;
++  bool isLimited    = false; // K-MESH-PREVIEW: some segment needed parts shorter than MinSize
++  bool isWorthIt    = false;
++  // K-MESH-PREVIEW: the subdivision below samples every grid segment on up to 17 + 65 iso lines
++  // (second derivatives and curvatures: on an offset surface each evaluation also differentiates
++  // its basis), which on a small or mildly curved face costs more than meshing the stock grid
++  // it would replace. It can pay off only where both directions need several parts by the normal
++  // turn (where one direction needs a single part - an extrusion, a ruled or cylinder-like
++  // face - the face's nodes lie on the lines of the other direction and the stock Delaunay of
++  // them is already the elongated triangulation) and the steps of the two directions differ by
++  // the anisotropy factor of the grid gate below (sqrt(3)); a cheap estimate from the stock grid
++  // decides that first, and the face keeps the stock grid otherwise.
++  try
++  {
++    OCC_CATCH_SIGNALS
++    // the stock parameters with both ends of the range (an equal division has inner points only)
++    const std::pair<double, double>*  aRoughRange[2] = {&aRangeU, &aRangeV};
++    Handle(IMeshData::SequenceOfReal) aRough[2];
++    for (int d = 0; d < 2; ++d)
+     {
+-      const double aParam2 = aParams[1]->Value(j);
+-      if (aParamsToRemove[1]->Contains(aParam2))
++      aRough[d] = new IMeshData::SequenceOfReal(aTmpAlloc);
++      aRough[d]->Append(aRoughRange[d]->first);
++      for (int i = 1; i <= aStockGrid[d]->Length(); ++i)
+       {
+-        continue;
++        const double aParam = aStockGrid[d]->Value(i);
++        if (aParam > aRough[d]->Last() + Precision::PConfusion()
++            && aParam < aRoughRange[d]->second - Precision::PConfusion())
++        {
++          aRough[d]->Append(aParam);
++        }
++      }
++      aRough[d]->Append(aRoughRange[d]->second);
++    }
++    const double aRoughTurn = myParameters.AngleInterior / std::sqrt(2.);
++    double       aRoughStep[2] = {0., 0.}, aRoughTotal[2] = {0., 0.};
++    int          aRoughParts[2] = {1, 1};
++    // the direction with fewer stock parameters (the cheaper estimate) first: if it needs a single
++    // part the face is not anisotropic in the sense of the grid and the other one is not sampled
++    const int aFirst = aRough[0]->Length() <= aRough[1]->Length() ? 0 : 1;
++    aRoughParts[aFirst] = roughParts(gFace, aFirst == 0, aRough[aFirst], aRough[1 - aFirst], aRoughTurn,
++                                     aRoughStep[aFirst], aRoughTotal[aFirst]);
++    if (aRoughParts[aFirst] >= 2)
++    {
++      aRoughParts[1 - aFirst] = roughParts(gFace, aFirst != 0, aRough[1 - aFirst], aRough[aFirst],
++                                           aRoughTurn, aRoughStep[1 - aFirst], aRoughTotal[1 - aFirst]);
++    }
++    const double aMinStep = (std::min)(aRoughStep[0], aRoughStep[1]);
++    const double aMaxStep = (std::max)(aRoughStep[0], aRoughStep[1]);
++    isWorthIt = (std::min)(aRoughParts[0], aRoughParts[1]) >= 2 && aMinStep > 0.
++                && aMaxStep >= std::sqrt(3.) * aMinStep;
++    // Second stage (review F1: a helicoid-like ruled face - a thread flank, a twisted strip - turns
++    // along its rulings, passes the first stage, and the full subdivision was then thrown away by
++    // its own gate): the criteria of the full subdivision (lineNeeds: normal turn with the split
++    // budget, tangent turn, chord, MinSize) on the same three lines per direction, and the gate of
++    // the full grid on them - limited, a direction with a single part, or typical steps (in the
++    // Delaunay space) closer than sqrt(3) -> stock grid without the full sampling.
++    if (isWorthIt)
++    {
++      const double aAngleI = myParameters.AngleInterior;
++      double       aBudget[2];
++      for (int d = 0; d < 2; ++d)
++      {
++        const double aOther = aRoughTotal[1 - d];
++        aBudget[d] = aOther < aRoughTurn
++                       ? std::sqrt((std::max)(aAngleI * aAngleI - aOther * aOther, 0.))
++                       : aRoughTurn;
++      }
++      bool                   isRoughLimited = false;
++      double                 aTyp[2]        = {0., 0.};
++      int                    aTot[2]        = {0, 0};
++      std::vector<IsoSample> aSamples;
++      std::vector<int>       aNeed;
++      for (int d = 0; d < 2 && !isRoughLimited; ++d)
++      {
++        const Handle(IMeshData::SequenceOfReal)& aLines = aRough[1 - d];
++        const int                                aNbL   = aLines->Length();
++        const int                                aNbSeg = aRough[d]->Length() - 1;
++        const int        aRowIdx[3] = {1, (aNbL + 1) / 2, aNbL};
++        std::vector<double> aSteps;
++        for (int r = 0; r < 3 && !isRoughLimited; ++r)
++        {
++          lineNeeds(gFace, d == 0, aRough[d], aLines->Value(aRowIdx[r]), myParameters, aDefFace,
++                    aBudget[d], nbSamplesPerSegment(aNbSeg, 256), aSamples, aNeed, isRoughLimited);
++          int aTotal = 0;
++          for (int k = 1; k <= aNbSeg; ++k)
++          {
++            aTotal += aNeed[static_cast<size_t>(k)];
++            aSteps.push_back((aRough[d]->Value(k + 1) - aRough[d]->Value(k)) / aNeed[static_cast<size_t>(k)]);
++          }
++          aTot[d] = (std::max)(aTot[d], aTotal);
++        }
++        if (!aSteps.empty())
++        {
++          std::nth_element(aSteps.begin(), aSteps.begin() + aSteps.size() / 2, aSteps.end());
++          aTyp[d] = aSteps[aSteps.size() / 2];
++        }
++      }
++      const double aScaled[2] = {aTyp[0] / aDelta.first, aTyp[1] / aDelta.second};
++      isWorthIt = !isRoughLimited && (std::min)(aTot[0], aTot[1]) >= 2 && aScaled[0] > 0.
++                  && aScaled[1] > 0.
++                  && (std::max)(aScaled[0], aScaled[1])
++                       >= std::sqrt(3.) * (std::min)(aScaled[0], aScaled[1]);
++    }
++  }
++  catch (const Standard_Failure&)
++  {
++    isWorthIt = false;
++  }
++  if (isWorthIt)
++  try
++  {
++    OCC_CATCH_SIGNALS
++    // OCCT-2: every grid segment is split into as many equal parts as the meshing criteria need
++    // (lineNeeds). The direction whose need changes more across the face (e.g. around a surface
++    // of revolution whose profile curvature varies) gets its parts iso line by iso line; the
++    // other one stays a tensor direction (the largest count over its iso lines, as the stock
++    // filter). A tensor grid in both directions would put the parts of the most curved line on
++    // every line of the face.
++    double aVariation[2] = {1., 1.}, aTypical[2] = {0., 0.};
++    // K-MESH-PREVIEW: the per-part normal turn of each direction. The turn along the diagonal of
++    // a grid cell is at most sqrt(t_u^2 + t_v^2), which must stay within AngleInterior (a). For
++    // given totals the node count (T_u / t_u) (T_v / t_v) is smallest at t_u = t_v = a / sqrt(2)
++    // (OCCT-2); but where a direction turns by less than that over the WHOLE face (T_v; an
++    // extrusion, a cylinder-like sweep), no part of it turns more than T_v, and the other
++    // direction may use the rest of the budget: t_u = sqrt(a^2 - T_v^2) (up to a when T_v = 0).
++    const double aAngleI   = myParameters.AngleInterior;
++    const double aHalfTurn = aAngleI / std::sqrt(2.);
++    const double aTotal[2] = {totalNormalTurn(gFace, true, aGrid[0], aBase[1], aAngleI),
++                              totalNormalTurn(gFace, false, aGrid[1], aBase[0], aAngleI)};
++    double       aNormalTurn[2];
++    for (int d = 0; d < 2; ++d)
++    {
++      const double aOther = aTotal[1 - d];
++      aNormalTurn[d] =
++        aOther < aHalfTurn ? std::sqrt((std::max)(aAngleI * aAngleI - aOther * aOther, 0.)) : aHalfTurn;
++    }
++    const bool isU = subdivideTensor(gFace, true, aGrid[0], aBase[1], myParameters, aDefFace,
++                                     aNormalTurn[0], aVariation[0], aTypical[0], isLimited);
++    const bool isV = subdivideTensor(gFace, false, aGrid[1], aGrid[0], myParameters, aDefFace,
++                                     aNormalTurn[1], aVariation[1], aTypical[1], isLimited);
++    isSubdivided = isU || isV;
++    if (isSubdivided)
++    {
++      // The grid pays off where the face is anisotropic. With the stock delta a unit of both
++      // directions is about a unit of 3D length. Where the criteria need about the same step in
++      // both directions, an isotropic Delaunay refinement is cheaper than a grid of right
++      // triangles: the grid needs c * h (c = 1/sqrt(2), see lineNeeds) in the limiting direction
++      // where the refinement makes near-equilateral triangles of side h, i.e. the grid needs
++      // fewer nodes only where the other step exceeds h / (c * 2 / sqrt(3)) = 1.22 h: a ratio of
++      // the (median) steps of at least 1.22 / c = sqrt(3). Below it the face keeps the grid of
++      // the stock filter.
++      const double aScaled[2] = {aTypical[0] / aDelta.first, aTypical[1] / aDelta.second};
++      if (!(aScaled[0] > 0.) || !(aScaled[1] > 0.)
++          || (std::max)(aScaled[0], aScaled[1]) < std::sqrt(3.) * (std::min)(aScaled[0], aScaled[1]))
++      {
++        isSubdivided = false;
++      }
++    }
++    if (isSubdivided)
++    {
++      const int                                aA     = aVariation[0] >= aVariation[1] ? 0 : 1;
++      const int                                aT     = 1 - aA;
++      const Handle(IMeshData::SequenceOfReal)& aLines = aGrid[aT];
++      const int                                aNbL   = aLines->Length();
++      const int                                aNbSeg = aBase[aA]->Length() - 1;
++
++      // needs of the adaptive direction on up to 65 iso lines spread over the tensor lines
++      const int                     aNbUsed  = (std::min)(aNbL, 65);
++      const int                     aNbSampl = nbSamplesPerSegment(aNbSeg, 512);
++      std::vector<int>              aSampled(static_cast<size_t>(aNbUsed));
++      std::vector<std::vector<int>> aNeeds(static_cast<size_t>(aNbUsed));
++      std::vector<IsoSample>        aSamples;
++      for (int r = 0; r < aNbUsed; ++r)
++      {
++        aSampled[static_cast<size_t>(r)] = spreadIndex(r, aNbUsed, aNbL);
++        lineNeeds(gFace,
++                  aA == 0,
++                  aBase[aA],
++                  aLines->Value(aSampled[static_cast<size_t>(r)]),
++                  myParameters,
++                  aDefFace,
++                  aNormalTurn[aA],
++                  aNbSampl,
++                  aSamples,
++                  aNeeds[static_cast<size_t>(r)],
++                  isLimited);
++      }
++
++      // every tensor line takes the larger need of the two sampled lines around it
++      std::vector<double> aStepsA, aStepsT;
++      int                 r0 = 0;
++      for (int j = 1; j <= aNbL; ++j)
++      {
++        while (r0 + 1 < aNbUsed && aSampled[static_cast<size_t>(r0) + 1] <= j)
++        {
++          ++r0;
++        }
++        if (j > 1)
++        {
++          aStepsT.push_back(aLines->Value(j) - aLines->Value(j - 1));
++        }
++        if ((j == 1 && isVirtual[aT][0]) || (j == aNbL && isVirtual[aT][1]))
++        {
++          continue;
++        }
++        const int r1 =
++          (aSampled[static_cast<size_t>(r0)] == j || r0 + 1 >= aNbUsed) ? r0 : r0 + 1;
++        const std::vector<int>& aNeed0 = aNeeds[static_cast<size_t>(r0)];
++        const std::vector<int>& aNeed1 = aNeeds[static_cast<size_t>(r1)];
++        const double            aLine  = aLines->Value(j);
++        for (int k = 1; k <= aNbSeg; ++k)
++        {
++          const double p0 = aBase[aA]->Value(k);
++          const double p1 = aBase[aA]->Value(k + 1);
++          const int    aNb =
++            (std::max)(aNeed0[static_cast<size_t>(k)], aNeed1[static_cast<size_t>(k)]);
++          for (int m = (k == 1 && isVirtual[aA][0]) ? 1 : 0; m < aNb; ++m)
++          {
++            const double a = p0 + (p1 - p0) * m / aNb;
++            theNodes->Append(aA == 0 ? gp_Pnt2d(a, aLine) : gp_Pnt2d(aLine, a));
++          }
++          aStepsA.push_back((p1 - p0) / aNb);
++        }
++        if (!isVirtual[aA][1])
++        {
++          const double aLast = aBase[aA]->Value(aNbSeg + 1);
++          theNodes->Append(aA == 0 ? gp_Pnt2d(aLast, aLine) : gp_Pnt2d(aLine, aLast));
++        }
+       }
+ 
+-      aNodes->Append(gp_Pnt2d(aParam1, aParam2));
++      // typical (median) steps of both directions, for the scale of the Delaunay space
++      if (!aStepsA.empty() && !aStepsT.empty())
++      {
++        std::nth_element(aStepsA.begin(), aStepsA.begin() + aStepsA.size() / 2, aStepsA.end());
++        std::nth_element(aStepsT.begin(), aStepsT.begin() + aStepsT.size() / 2, aStepsT.end());
++        theSteps[aA] = aStepsA[aStepsA.size() / 2];
++        theSteps[aT] = aStepsT[aStepsT.size() / 2];
++      }
+     }
+   }
++  catch (const Standard_Failure&)
++  {
++    isSubdivided = false;
++  }
++  if (isLimited)
++  {
++    isSubdivided = false;
++  }
+ 
+-  return aNodes;
++  if (!isSubdivided)
++  {
++    // nothing to add (or the surface could not be evaluated): the grid of the stock filter
++    theNodes->Clear();
++    for (int i = 1; i <= aStockGrid[0]->Length(); ++i)
++    {
++      for (int j = 1; j <= aStockGrid[1]->Length(); ++j)
++      {
++        theNodes->Append(gp_Pnt2d(aStockGrid[0]->Value(i), aStockGrid[1]->Value(j)));
++      }
++    }
++  }
++  theIsSubdivided = isSubdivided;
++  return true;
++}
++
++//=================================================================================================
++
++void BRepMesh_NURBSRangeSplitter::adjustDeltaToGrid()
++{
++  // The Delaunay space of the face is the parameter space divided by the delta. The stock delta
++  // makes a unit of both directions about one unit of 3D length (isotropic in 3D). The grid is
++  // anisotropic where the criteria need a finer step in one direction (tube, thread, spring:
++  // profile radius << sweep radius); in the isotropic space its cells are slivers, and the
++  // refinement of such a mesh creates new rows of slivers instead of splitting the long links.
++  // The delta is scaled so that the typical (median) grid step of both directions has the same
++  // length in the Delaunay space (constant diagonal metric of the face: Borouchaki, Laug and
++  // George 2000; Frey and Alauzet 2005). The area scale is kept (geometric mean).
++  const double aStep[2] = {myGridStep[0] / myDelta.first, myGridStep[1] / myDelta.second};
++  if (!(aStep[0] > 0.) || !(aStep[1] > 0.))
++  {
++    return;
++  }
++
++  // numeric guard only: keep the cells of the Delaunay space within 1:100 of the stock ones
++  const double aRatio = (std::min)((std::max)(aStep[1] / aStep[0], 1.e-2), 1.e2);
++  const double aScale = std::sqrt(aRatio);
++  myDelta.first /= aScale;
++  myDelta.second *= aScale;
++}
++
++//=================================================================================================
++
++Handle(IMeshData::ListOfPnt2d) BRepMesh_NURBSRangeSplitter::GenerateSurfaceNodes(
++  const IMeshTools_Parameters& /*theParameters*/) const
++{
++  // the nodes of the grid built in AdjustRange() (null if it could not be built: no surface
++  // nodes, as the stock filter)
++  return myGridNodes;
+ }
+ 
+ //=================================================================================================
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.hxx b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.hxx
+index 5971e97f4b2a6042c2929fa16b8a137b2164b77c..1d78e95c73bd7ce5a6ef8eb058e90cf9be153819 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.hxx
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/BRepMesh_NURBSRangeSplitter.hxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 2016-07-07
+ // Copyright (c) 2016 OPEN CASCADE SAS
+ // Created by: Oleg AGASHIN
+@@ -34,7 +35,25 @@ public:
+   //! Destructor.
+   ~BRepMesh_NURBSRangeSplitter() override = default;
+ 
++  //! Resets this splitter. Keeps a copy of the meshing parameters: the grid of surface
++  //! nodes is built in AdjustRange(), before the boundary nodes are scaled into the
++  //! Delaunay space, so that the space can follow the grid (see AdjustRange()).
++  void Reset(const IMeshData::IFaceHandle& theDFace,
++             const IMeshTools_Parameters&  theParameters) override
++  {
++    BRepMesh_UVParamRangeSplitter::Reset(theDFace, theParameters);
++    myParameters = theParameters;
++    myGridNodes.Nullify();
++    myGridStep[0] = myGridStep[1] = 0.;
++    myIsGridSubdivided = false;
++  }
++
+   //! Updates discrete range of surface according to its geometric range.
++  //! Builds the grid of surface nodes: the parameters of the CN intervals, filtered as
++  //! before, then (on an anisotropic face) every grid segment is split into as many equal
++  //! parts as the meshing criteria need on the iso lines through the grid (normal turn, iso
++  //! tangent turn, chord); the Delaunay space is then scaled so that the typical grid steps of
++  //! both directions have the same length in it. Otherwise the grid of the stock filter.
+   Standard_EXPORT void AdjustRange() override;
+ 
+   //! Returns list of nodes generated using surface data and specified parameters.
+@@ -92,8 +111,22 @@ private:
+   //! as auxiliary control parameters for generation of nodes.
+   bool grabParamsOfEdges(const EdgeType theEdgeType, const int theParamDimensionFlag) const;
+ 
++  //! Builds the grid nodes (stock filtering, then subdivision by the meshing criteria) and the
++  //! typical grid steps of both directions. Returns false if the grid cannot be built.
++  bool computeGrid(Handle(IMeshData::ListOfPnt2d)& theNodes,
++                   double (&theSteps)[2],
++                   bool&  theIsSubdivided) const;
++
++  //! Scales the Delaunay space so that the typical grid steps of both directions are equal in
++  //! it. Called only when the subdivision changed the grid.
++  void adjustDeltaToGrid();
++
+ private:
+-  GeomAbs_SurfaceType mySurfaceType;
++  GeomAbs_SurfaceType               mySurfaceType;
++  IMeshTools_Parameters             myParameters;
++  Handle(IMeshData::ListOfPnt2d)     myGridNodes;
++  double                            myGridStep[2] = {0., 0.};
++  bool                              myIsGridSubdivided = false;
+ };
+ 
+ #endif
+diff --git a/src/ModelingAlgorithms/TKMesh/BRepMesh/FILES.cmake b/src/ModelingAlgorithms/TKMesh/BRepMesh/FILES.cmake
+index b3ede0884dfc1a67898ae963245b2f99c8b7d79a..c3dc94bf49877eea02df5f05eb2b72a268f61ce7 100644
+--- a/src/ModelingAlgorithms/TKMesh/BRepMesh/FILES.cmake
++++ b/src/ModelingAlgorithms/TKMesh/BRepMesh/FILES.cmake
+@@ -1,3 +1,4 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # Source files for BRepMesh package
+ set(OCCT_BRepMesh_FILES_LOCATION "${CMAKE_CURRENT_LIST_DIR}")
+ 
+@@ -7,6 +8,7 @@ set(OCCT_BRepMesh_FILES
+   BRepMesh_ConstrainedBaseMeshAlgo.hxx
+   BRepMesh_ConstrainedBaseMeshAlgo.cxx
+   BRepMesh_BoundaryParamsRangeSplitter.hxx
++  BRepMesh_BucketClass2d.hxx
+   BRepMesh_Circle.hxx
+   BRepMesh_CircleInspector.hxx
+   BRepMesh_CircleTool.cxx
+@@ -54,6 +56,7 @@ set(OCCT_BRepMesh_FILES
+   BRepMesh_FaceChecker.hxx
+   BRepMesh_FaceDiscret.cxx
+   BRepMesh_FaceDiscret.hxx
++  BRepMesh_FreeEdgeRetry.pxx
+   BRepMesh_FastDiscret.hxx
+   BRepMesh_GeomTool.cxx
+   BRepMesh_GeomTool.hxx

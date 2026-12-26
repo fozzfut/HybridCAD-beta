@@ -1,0 +1,2469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TKGeomAlgo: every crossing of a curve with a plane, cylinder,
+ cone or sphere
+
+- IntCurveSurface completes the roots of a Bezier, B-spline or offset
+  curve on a quadric by certified isolation.
+- What cannot be decided is reported, not dropped. Needs TKGeomCert.
+---
+ .../TKGeomAlgo/EXTERNLIB.cmake                |    2 +
+ .../TKGeomAlgo/IntCurveSurface/FILES.cmake    |    3 +
+ .../IntCurveSurface_CertifiedRoots.cxx        | 2302 +++++++++++++++++
+ .../IntCurveSurface_CertifiedRoots.pxx        |   72 +
+ ...IntCurveSurface_TheQuadCurvExactHInter.cxx |   12 +
+ 5 files changed, 2391 insertions(+)
+ create mode 100644 src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.cxx
+ create mode 100644 src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.pxx
+
+diff --git a/src/ModelingAlgorithms/TKGeomAlgo/EXTERNLIB.cmake b/src/ModelingAlgorithms/TKGeomAlgo/EXTERNLIB.cmake
+index 3bd10d3f87049a358eebdf9c6cce2744c2255ce8..1bbdbdf08073b59a62307c6c82ecfedbf4bc85ec 100644
+--- a/src/ModelingAlgorithms/TKGeomAlgo/EXTERNLIB.cmake
++++ b/src/ModelingAlgorithms/TKGeomAlgo/EXTERNLIB.cmake
+@@ -1,3 +1,4 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # External dependencies for TKGeomAlgo
+ set(OCCT_TKGeomAlgo_EXTERNAL_LIBS
+   TKernel
+@@ -6,4 +7,5 @@ set(OCCT_TKGeomAlgo_EXTERNAL_LIBS
+   TKG2d
+   TKGeomBase
+   TKBRep
++  TKGeomCert
+ )
+diff --git a/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/FILES.cmake b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/FILES.cmake
+index 75e58786bd971012b8675d39e214e667a1faad98..9bb37b67ab8b2a3c001b9a3670b87caf7918afcc 100644
+--- a/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/FILES.cmake
++++ b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/FILES.cmake
+@@ -1,7 +1,10 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # Source files for IntCurveSurface package
+ set(OCCT_IntCurveSurface_FILES_LOCATION "${CMAKE_CURRENT_LIST_DIR}")
+ 
+ set(OCCT_IntCurveSurface_FILES
++  IntCurveSurface_CertifiedRoots.cxx
++  IntCurveSurface_CertifiedRoots.pxx
+   IntCurveSurface_HInter.hxx
+   IntCurveSurface_HInter.cxx
+   IntCurveSurface_Inter.pxx
+diff --git a/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.cxx b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.cxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc5eeab3e1a24c06aadc0c2ef7e4b541f148ae44
+--- /dev/null
++++ b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.cxx
+@@ -0,0 +1,2302 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// Copyright (c) 2026 the freecad-kernel-fixes contributors
++//
++// This file is part of Open CASCADE Technology software library.
++//
++// This library is free software; you can redistribute it and/or modify it under
++// the terms of the GNU Lesser General Public License version 2.1 as published
++// by the Free Software Foundation, with special exception defined in the file
++// OCCT_LGPL_EXCEPTION.txt. Consult the file LICENSE_LGPL_21.txt included in OCCT
++// distribution for complete text of the license and disclaimer of any warranty.
++
++// Lane SSI-B2 (see IntCurveSurface_CertifiedRoots.pxx). Provenance: certified root isolation of
++// GeomCert v1.2 (Filip-Magedson-Markot CAGD 1986 derivative bounds, Elber-Kim SMA 2001
++// exclusion, Krawczyk 1969 / Moore 1977 uniqueness); round 2: lazy blossoming (Ramshaw CAGD
++// 1989), Bernstein products (Farouki-Rajan CAGD 1988) and Descartes' rule in Bernstein form
++// (Lane-Riesenfeld, BIT 21(1) 1981; Collins-Akritas 1976) as a completeness pre-test of the stock
++// roots. New roots are refined by the stock bracketed Newton (math_FunctionRoot) on the stock
++// root function. Own code.
++
++#include "IntCurveSurface_CertifiedRoots.pxx"
++
++#include <GeomAdaptor_Curve.hxx>
++#include <GeomAdaptor_TransformedCurve.hxx>
++#include <GeomCert_CurveEnclosure.hxx>
++#include <GeomCert_CurveSurfaceRoots.hxx>
++#include <GeomCert_CurveWindow.hxx>
++#include <GeomCert_SolverN.hxx>
++#include <Geom_BSplineCurve.hxx>
++#include <Geom_BezierCurve.hxx>
++#include <Geom_ConicalSurface.hxx>
++#include <Geom_CylindricalSurface.hxx>
++#include <Geom_OffsetCurve.hxx>
++#include <Geom_Plane.hxx>
++#include <Geom_SphericalSurface.hxx>
++#include <Geom_TrimmedCurve.hxx>
++#include <IntCurveSurface_TheQuadCurvFuncOfTheQuadCurvExactHInter.hxx>
++#include <IntSurf_Quadric.hxx>
++#include <gp_Mat.hxx>
++#include <math_FunctionRoot.hxx>
++#include <Message.hxx>
++#include <TCollection_AsciiString.hxx>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#ifdef SSI2_TRACE
++  #include <chrono>
++static double ssi2Now()
++{
++  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++#endif
++#include <functional>
++#include <limits>
++#include <memory>
++#include <vector>
++
++namespace
++{
++const double THE_U = 0x1p-53;
++
++//! Budget of certified-solver bounds per call: a COST cap only. When it runs out, the boxes not
++//! yet decided are Unknown and nothing is added from them (the stock result stands there); it
++//! never decides whether a root is added. Same value as GeomCert_SolverParamsN's default.
++const int THE_BUDGET = 200000;
++
++//! Depth of the Bernstein halving in the pre-test: a cost cap (pieces still undecided go to the
++//! certified solver, which decides), not a decision threshold.
++const int THE_SPLIT_DEPTH = 3;
++
++//! Relative reach of a solver run into each decided neighbour piece (the overlap GeomCert_SolverN
++//! uses across its own breaks, 2^-12 of the piece width): it only moves a hard domain end away
++//! from a zero lying on it; whatever the extension finds is either a certified new zero or is
++//! dropped as covered by a verified stock root, so the value decides no output.
++const double THE_RUN_OVERLAP = 0x1p-12;
++
++//! Parameter rounding margin at theT: a few ulps (piece limits, periodic reduction, the local
++//! parameter of a stock root).
++double paramMargin(double theT)
++{
++  return 8.0 * 2.0 * THE_U * std::max(1.0, std::fabs(theT));
++}
++
++//! Geometry of the adaptor: basis curve + placement (identity for GeomAdaptor_Curve).
++bool geometryOf(const occ::handle<Adaptor3d_Curve>& theC, occ::handle<Geom_Curve>& theG, gp_Trsf& theT)
++{
++  const GeomAdaptor_Curve* g = nullptr;
++  if (occ::handle<GeomAdaptor_Curve> a = occ::handle<GeomAdaptor_Curve>::DownCast(theC))
++    g = a.get();
++  else if (occ::handle<GeomAdaptor_TransformedCurve> b = occ::handle<GeomAdaptor_TransformedCurve>::DownCast(theC))
++  {
++    if (!b->Is3DCurve())
++      return false;
++    g    = &b->Curve();
++    theT = b->Trsf();
++  }
++  if (g == nullptr)
++    return false;
++  switch (g->GetType())
++  {
++    case GeomAbs_BSplineCurve:
++      theG = g->BSpline();
++      break;
++    case GeomAbs_BezierCurve:
++      theG = g->Bezier();
++      break;
++    default:
++      theG = g->Curve();
++  }
++  return !theG.IsNull();
++}
++
++occ::handle<Geom_Surface> quadricOf(const occ::handle<Adaptor3d_Surface>& theS, IntSurf_Quadric& theQ)
++{
++  switch (theS->GetType())
++  {
++    case GeomAbs_Plane:
++      theQ.SetValue(theS->Plane());
++      return new Geom_Plane(theS->Plane());
++    case GeomAbs_Cylinder:
++      theQ.SetValue(theS->Cylinder());
++      return new Geom_CylindricalSurface(theS->Cylinder());
++    case GeomAbs_Cone:
++      theQ.SetValue(theS->Cone());
++      return new Geom_ConicalSurface(theS->Cone());
++    case GeomAbs_Sphere:
++      theQ.SetValue(theS->Sphere());
++      return new Geom_SphericalSurface(theS->Sphere());
++    default:
++      return occ::handle<Geom_Surface>();
++  }
++}
++
++//! Stock roots and intervals of the call, sorted, plus the roots added so far.
++struct StockSet
++{
++  std::vector<double> Pnts;                            // sorted
++  std::vector<std::pair<double, double>> Intv;
++
++  //! Index of the first root >= theT.
++  size_t lower(double theT) const { return size_t(std::lower_bound(Pnts.begin(), Pnts.end(), theT) - Pnts.begin()); }
++
++  bool anyInterval(double theT0, double theT1) const
++  {
++    for (const auto& iv : Intv)
++      if (iv.second >= theT0 && iv.first <= theT1)
++        return true;
++    return false;
++  }
++
++  //! Union of the stock null intervals widened by the stock accuracy E (= Completer::covered's
++  //! interval rule), sorted and merged.
++  std::vector<std::pair<double, double>> Cover;
++
++  void makeCover(double theTolX)
++  {
++    Cover.clear();
++    for (const auto& iv : Intv)
++      Cover.emplace_back(std::min(iv.first, iv.second) - theTolX, std::max(iv.first, iv.second) + theTolX);
++    std::sort(Cover.begin(), Cover.end());
++    size_t k = 0;
++    for (size_t i = 1; i < Cover.size(); ++i)
++    {
++      if (Cover[i].first <= Cover[k].second)
++        Cover[k].second = std::max(Cover[k].second, Cover[i].second);
++      else
++        Cover[++k] = Cover[i];
++    }
++    if (!Cover.empty())
++      Cover.resize(k + 1);
++  }
++
++  //! [theT0, theT1] lies inside the widened stock null intervals: every zero the certified
++  //! route could certify there is dropped by Completer::covered() (t within a stock interval +- E),
++  //! so the piece is decided with the stock answer (review SSI-B2 r1-seq C2: a curve lying on its
++  //! quadric no longer spends the solver's budget for nothing; output unchanged by construction).
++  bool inside(double theT0, double theT1) const
++  {
++    if (Cover.empty())
++      return false;
++    auto it = std::upper_bound(Cover.begin(), Cover.end(), std::make_pair(theT0, std::numeric_limits<double>::infinity()));
++    if (it == Cover.begin())
++      return false;
++    --it;
++    return it->first <= theT0 && theT1 <= it->second;
++  }
++};
++
++//! Pre-test of one (sub)piece [theT0, theT1] with Bernstein coefficients theC / theE of degree
++//! theN: true when the stock roots are certified to be ALL the zeros there.
++bool decided(const StockSet& theSet, double theT0, double theT1, int theN, const double* theC, const double* theE,
++             double theDelta, int theDepth)
++{
++  if (theSet.inside(theT0, theT1))
++    return true; // inside a stock null interval (r1-seq C2): nothing can be added here
++  const double h = theT1 - theT0;
++  const bool   aIntv = theSet.anyInterval(theT0 - theDelta, theT1 + theDelta);
++  const int    V     = aIntv ? -1 : GeomCert_QuadricSigns::MaxVariations(theN, theC, theE);
++  if (aIntv && theDepth < THE_SPLIT_DEPTH)
++  {
++    // a stock null interval ends inside or next to the piece: halve it, the halves inside the
++    // interval are decided above, the rest goes through the count below or to the solver
++    double       L[2 * GEOMCERT_WINDOW_MAXDEG + 1], LE[2 * GEOMCERT_WINDOW_MAXDEG + 1];
++    double       R[2 * GEOMCERT_WINDOW_MAXDEG + 1], RE[2 * GEOMCERT_WINDOW_MAXDEG + 1];
++    const double m = theT0 + 0.5 * h;
++    GeomCert_QuadricSigns::Split(theN, theC, theE, L, LE, R, RE);
++    return decided(theSet, theT0, m, theN, L, LE, theDelta, theDepth + 1)
++           && decided(theSet, m, theT1, theN, R, RE, theDelta, theDepth + 1);
++  }
++  if (V < 0)
++    return false; // an end value has no certain sign (a zero at or near the end), or an interval
++  int          aNbVerified = 0;
++  double       aLastHi     = -std::numeric_limits<double>::infinity();
++  for (size_t i = theSet.lower(theT0 - theDelta); i < theSet.Pnts.size(); ++i)
++  {
++    const double p = theSet.Pnts[i];
++    if (p > theT1 + theDelta)
++      break;
++    const double lo = std::max(theT0, p - theDelta), hi = std::min(theT1, p + theDelta);
++    if (!(hi > lo))
++      continue;
++    const int s0 = GeomCert_QuadricSigns::SignAt(theN, theC, theE, (lo - theT0) / h);
++    const int s1 = GeomCert_QuadricSigns::SignAt(theN, theC, theE, (hi - theT0) / h);
++    if (s0 == 0 || s1 == 0 || s0 == s1)
++      continue; // not verified (a null point of the stock scan, or the sign is not certain)
++    if (lo <= aLastHi)
++      return false; // two stock roots bracket overlapping stretches: not decided here
++    aLastHi = hi;
++    ++aNbVerified;
++  }
++  if (aNbVerified == V)
++    return true; // Descartes: at most V zeros, V disjoint verified ones - no zero is missing
++  if (aNbVerified > V || theDepth >= THE_SPLIT_DEPTH)
++    return false;
++  double       L[2 * GEOMCERT_WINDOW_MAXDEG + 1], LE[2 * GEOMCERT_WINDOW_MAXDEG + 1];
++  double       R[2 * GEOMCERT_WINDOW_MAXDEG + 1], RE[2 * GEOMCERT_WINDOW_MAXDEG + 1];
++  const double m = theT0 + 0.5 * h;
++  GeomCert_QuadricSigns::Split(theN, theC, theE, L, LE, R, RE);
++  return decided(theSet, theT0, m, theN, L, LE, theDelta, theDepth + 1)
++         && decided(theSet, m, theT1, theN, R, RE, theDelta, theDepth + 1);
++}
++
++//! Adds the certified unique zeros of theF over [theT0, theT1] that no stock root covers.
++struct Completer
++{
++  const occ::handle<Adaptor3d_Curve>&                      C;
++  IntCurveSurface_TheQuadCurvFuncOfTheQuadCurvExactHInter& Func;
++  StockSet&                                                Set;
++  NCollection_Sequence<double>&                            Pnts;
++  int&                                                     NbPnts;
++  double                                                   NullTol, EpsX, EpsDist;
++  //! stock refinement accuracy in t: math_FunctionRoots raises EpsX to 1e-10 x the interval
++  //! it scans (NEpsX), and every interval the stock scan passes lies in the adaptor range
++  double                                                   StockTolX = 0.0;
++  int                                                      Budget = THE_BUDGET;
++  int                                                      NbAdded = 0;
++  //! round 4 (review r2-seq B2): stretches where the certification could not be completed
++  //! (budget / cost cap spent, tangency or cusp not covered by a stock root, a certified zero
++  //! the stock refinement could not place): reported, never silent (see CompleteQuadric)
++  int                                                      NotCertified = 0;
++  double                                                   NotCertLo = 0.0, NotCertHi = 0.0;
++  //! work budget of the Bernstein isolation (THE_ISOLATION_WORK, shared by the pieces of a call)
++  double                                                   IsoWork = 0.0;
++  //! round 4: parts certified within the stock null band (coincidence), see resolveBand()
++  std::vector<std::pair<double, double>>                   BandParts;
++
++  void notCertified(double theA, double theB)
++  {
++#ifdef SSI2_TRACE
++    std::fprintf(stderr, "SSI2NOTCERT [%.17g, %.17g]\n", theA, theB);
++#endif
++    if (NotCertified++ == 0)
++    {
++      NotCertLo = theA;
++      NotCertHi = theB;
++    }
++    else
++    {
++      NotCertLo = std::min(NotCertLo, theA);
++      NotCertHi = std::max(NotCertHi, theB);
++    }
++  }
++
++  //! the adaptor range (a zero at its very end cannot be interior to a certified box)
++  double                                                   DomF = 0.0, DomL = 0.0;
++
++  //! A width-limit part [theA, theB] is decided by the stock answer: a stock (or added) root lies
++  //! within the stock accuracy of it, or the part touches an end of the adaptor range where the
++  //! curve end itself passes the stock null test (the end point is a zero by the stock criterion;
++  //! as in rounds 1-3 no end point is added - the callers' vertex handling owns curve ends).
++  bool stockRootNear(double theA, double theB) const
++  {
++    const size_t i = Set.lower(theA - StockTolX);
++    if (i < Set.Pnts.size() && Set.Pnts[i] <= theB + StockTolX)
++      return true;
++    double v = 0.0;
++    if (theA <= DomF + StockTolX && Func.Value(DomF, v) && std::fabs(v) <= NullTol)
++      return true;
++    return theB >= DomL - StockTolX && Func.Value(DomL, v) && std::fabs(v) <= NullTol;
++  }
++
++  //! Adds the root theT (sorted) to the output and to the set.
++  void insert(double theT)
++  {
++    int j = 1;
++    while (j <= Pnts.Length() && Pnts.Value(j) < theT)
++      ++j;
++    if (j > Pnts.Length())
++      Pnts.Append(theT);
++    else
++      Pnts.InsertBefore(j, theT);
++    Set.Pnts.insert(Set.Pnts.begin() + std::ptrdiff_t(Set.lower(theT)), theT);
++    ++NbPnts;
++    ++NbAdded;
++  }
++
++  //! Bisection of the stock root function on [theA, theB] whose end values have opposite signs,
++  //! to the stock accuracy (a shallow crossing reaches |f| <= EPSNUL far from its zero, so no early
++  //! stop on the null test). Returns false if the end signs are not opposite.
++  bool bisectStock(double theA, double theB, double& theT)
++  {
++    double a = theA, b = theB, fa = 0.0, fb = 0.0;
++    if (!Func.Value(a, fa) || !Func.Value(b, fb))
++      return false;
++    if (fa == 0.0 || fb == 0.0)
++    {
++      theT = fa == 0.0 ? a : b;
++      return true;
++    }
++    if ((fa < 0.0) == (fb < 0.0))
++      return false;
++    for (int it = 0; it < 200 && b - a > EpsX; ++it)
++    {
++      const double m = 0.5 * (a + b);
++      double       fm = 0.0;
++      if (!(m > a && m < b) || !Func.Value(m, fm))
++        break;
++      if (fm == 0.0)
++      {
++        a = b = m;
++        break;
++      }
++      if ((fm < 0.0) == (fa < 0.0))
++        a = m, fa = fm;
++      else
++        b = m;
++    }
++    theT = 0.5 * (a + b);
++    return true;
++  }
++
++  //! Round 4 (review r2-seq B2): the parts certified within the stock null band (the solver's
++  //! ZeroBand boxes, the isolation's coincidence nodes) are merged into stretches. A stretch that
++  //! reaches an end of the adaptor range is a coincidence with the curve end (callers' vertex
++  //! handling, as the stock null intervals). An interior stretch holding or joined through the band
++  //! to a stock / added root is that root's point. Any other interior stretch is a contact the
++  //! stock scan did not sample (a tangency at a knot: review B2's 5 "extra" stock points are such
++  //! contacts where a sample hit exactly): one point is added, the closest approach of the curve
++  //! (smallest |stock distance| on 64 samples of the stretch, then golden-section on |distance|
++  //! in the bracketing sample interval) - any point of the stretch passes the stock null test by
++  //! the certificate (distance <= EPSNUL on the whole stretch); the closest approach is the point
++  //! a tangency is expected at.
++  void resolveBand()
++  {
++    if (BandParts.empty())
++      return;
++    std::sort(BandParts.begin(), BandParts.end());
++    std::vector<std::pair<double, double>> aM;
++    for (const auto& b : BandParts)
++    {
++      if (!aM.empty() && b.first <= aM.back().second + StockTolX)
++        aM.back().second = std::max(aM.back().second, b.second);
++      else
++        aM.push_back(b);
++    }
++    BandParts.clear();
++    for (const auto& b : aM)
++    {
++      const double a = b.first, e = b.second;
++      if (a <= DomF + StockTolX || e >= DomL - StockTolX)
++        continue;
++      const size_t i = Set.lower(a - StockTolX);
++      if (i < Set.Pnts.size() && Set.Pnts[i] <= e + StockTolX)
++        continue;
++      double m = 0.5 * (a + e), v = 0.0;
++      {
++        const int N = 64;
++        double    best = std::numeric_limits<double>::infinity();
++        int       ib   = N / 2;
++        for (int q = 0; q <= N; ++q)
++        {
++          double fq = 0.0;
++          if (Func.Value(a + (e - a) * q / N, fq) && std::fabs(fq) < best)
++            best = std::fabs(fq), ib = q;
++        }
++        // a sign change of the stock function on the samples (the stock's own root definition),
++        // the one nearest the closest-approach sample, is preferred over the minimum of |f|
++        int    ic = -1;
++        double fp = 0.0;
++        for (int q = 0; q <= N; ++q)
++        {
++          double fq = 0.0;
++          if (!Func.Value(a + (e - a) * q / N, fq))
++            continue;
++          if (q > 0 && ((fp < 0.0 && fq > 0.0) || (fp > 0.0 && fq < 0.0))
++              && (ic < 0 || std::abs(q - ib) < std::abs(ic - ib)))
++            ic = q;
++          fp = fq;
++        }
++        double lo = a + (e - a) * std::max(0, ib - 1) / N, hi = a + (e - a) * std::min(N, ib + 1) / N;
++        const double g = 0.5 * (std::sqrt(5.0) - 1.0);
++        if (ic > 0 && bisectStock(a + (e - a) * (ic - 1) / N, a + (e - a) * ic / N, m))
++          lo = hi = m;
++        for (int it = 0; it < 40 && hi - lo > EpsX; ++it)
++        {
++          const double x1 = hi - g * (hi - lo), x2 = lo + g * (hi - lo);
++          double       f1 = 0.0, f2 = 0.0;
++          if (!Func.Value(x1, f1) || !Func.Value(x2, f2))
++            break;
++          if (std::fabs(f1) <= std::fabs(f2))
++            hi = x2;
++          else
++            lo = x1;
++        }
++        if (lo != hi)
++          m = 0.5 * (lo + hi);
++      }
++      if (!Func.Value(m, v) || !(std::fabs(v) <= NullTol))
++      {
++        notCertified(a, e);
++        continue;
++      }
++#ifdef SSI2_TRACE
++      std::fprintf(stderr, "SSI2BAND [%.17g, %.17g] m=%.17g f=%.3g covered=%d\n", a, e, m, v, int(covered(m, a, e)));
++#endif
++      if (!covered(m, a, e))
++        insert(m);
++    }
++  }
++
++  //! f(C) has certified opposite signs at theA and theB, and [theA, theB] is a width-limit part (its
++  //! 3D image within ~2.5 EPSDIST: all its zeros are one point by the stock tolerance): one root,
++  //! placed by bisection on the stock root function, under the stock null test, unless covered.
++  void addAtTolerance(double theA, double theB)
++  {
++    double t = 0.5 * (theA + theB), v = 0.0;
++    bisectStock(theA, theB, t);
++    if (!Func.Value(t, v) || !(std::fabs(v) <= NullTol))
++    {
++      notCertified(theA, theB);
++      return;
++    }
++    if (!covered(t, t, t))
++      insert(t);
++  }
++
++  //! Exactly one simple zero of f(C) lies in (theA, theB) (certified by the caller): refined by the
++  //! stock bracketed Newton on the stock root function (bisection on its values if Newton leaves
++  //! the bracket or misses the stock null test), accepted under the stock null test, added unless
++  //! a stock root covers it.
++  void addIsolated(double theA, double theB)
++  {
++    double t         = 0.5 * (theA + theB);
++    bool   aNewtonOk = false;
++    {
++      math_FunctionRoot aRoot(Func, t, EpsX, theA, theB);
++      if (aRoot.IsDone() && aRoot.Root() >= theA && aRoot.Root() <= theB)
++      {
++        t         = aRoot.Root();
++        aNewtonOk = true;
++      }
++    }
++    double v = 0.0;
++    if (!Func.Value(t, v) || !(std::fabs(v) <= NullTol) || !aNewtonOk)
++      bisectStock(theA, theB, t);
++    if (!Func.Value(t, v) || !(std::fabs(v) <= NullTol))
++    {
++      notCertified(theA, theB); // a certified zero the stock criterion cannot place
++      return;
++    }
++#ifdef SSI2_TRACE
++    std::fprintf(stderr, "SSI2ISOROOT [%.17g, %.17g] t=%.17g f=%.3g covered=%d\n", theA, theB, t, v, int(covered(t, t, t)));
++#endif
++    if (covered(t, t, t))
++      return;
++    insert(t);
++  }
++
++  //! Certified: the curve stays within NullTol (the stock null criterion) of the surface over
++  //! [theA, theB].
++  std::function<bool(double, double)> WithinBand;
++
++  //! theT: the refined zero, [theA, theB]: its certified box (exactly one zero).
++  bool covered(double t, double theA, double theB) const
++  {
++    const gp_Pnt P = C->Value(t);
++    const size_t i = Set.lower(t);
++    for (size_t j : {i, i - 1})
++    {
++      if (j >= Set.Pnts.size())
++        continue;
++      const double p = Set.Pnts[j];
++      if ((p >= theA - StockTolX && p <= theB + StockTolX) || C->Value(p).Distance(P) <= EpsDist)
++        return true;
++      if (WithinBand && WithinBand(std::min(p, t), std::max(p, t)))
++        return true;
++    }
++    for (const auto& iv : Set.Intv)
++    {
++      if (t >= iv.first - StockTolX && t <= iv.second + StockTolX)
++        return true;
++      if (C->Value(iv.first).Distance(P) <= EpsDist || C->Value(iv.second).Distance(P) <= EpsDist)
++        return true;
++    }
++    return false;
++  }
++
++  //! theDegreeSum: sum of the Bernstein degrees of f over the pieces of the run (0 = not known:
++  //! only the call budget applies).
++  void run(GeomCert_VectorFunctionN& theF, double theT0, double theT1, const std::vector<double>& theBreaks,
++           double theSpeed, int theDegreeSum = 0)
++  {
++    if (Budget <= 0 || !(theT1 > theT0))
++      return;
++    GeomCert_SolverParamsN aP;
++    aP.MaxBounds = Budget;
++    // width limit: the parameter length whose 3D image is at most EpsDist
++    const double aUlp = 64.0 * 2.0 * THE_U * std::max(std::fabs(theT0), std::fabs(theT1));
++    double       w    = (std::isfinite(theSpeed) && theSpeed > 0.0) ? EpsDist / theSpeed : 0.0;
++    w                 = std::max(w, aUlp);
++    if (theDegreeSum > 0)
++    {
++      // Cost cap of the run from its degree. It CAN decide output: boxes left when it is spent
++      // are Unknown, nothing is added from them, so a zero not yet certified then stays missing
++      // exactly as in stock (never a wrong root, never a lost stock root). The constants are
++      // ESTIMATES of the work of a well-conditioned run, not a proven bound: a piece of degree n
++      // has at most n zeros and n - 1 extrema of f, so at most 2 n places where a box range can
++      // keep 0 at every level; bisection with overlap keeps ~3 boxes per place and level, each
++      // box costs its bound + Krawczyk steps (~3 bounds), over ceil(log2(width / w)) + 1 levels;
++      // every zero then takes <= 32 contraction steps. A run needing more is ill-conditioned at
++      // the width limit (a curve lying within noise of the surface along a stretch: thread edges
++      // on their rod, bench thread_rod in0 spent the whole call budget, 200000 bounds, and
++      // certified nothing). Measured (round 3, SSI2_TRACE): none of the 1108 solver runs of the
++      // member sets (review-r1 rv2, review-r2 rv6, round-3 rv7) spent its cap or the call budget.
++      const double aLevels = std::ceil(std::log2(std::max(2.0, (theT1 - theT0) / w))) + 1.0;
++      const double aCap    = 2.0 * theDegreeSum * 3.0 * 3.0 * aLevels + 32.0 * theDegreeSum;
++      if (aCap < double(aP.MaxBounds))
++        aP.MaxBounds = std::max(1, int(aCap));
++    }
++    aP.MinWidth[0]    = w;
++    aP.RefineWidth[0] = w;
++    aP.Breaks[0]      = theBreaks;
++    aP.ZeroBand       = NullTol; // a distance (EPSNUL), converted per box
++    aP.MergeUnknown   = false;   // round 4: every undecided box is classified on its own (below)
++    const double lo[1] = {theT0}, hi[1] = {theT1};
++    const GeomCert_ZeroResultN R = GeomCert_SolverN::IsolateZeros(theF, GeomCert_BoxN::Make(1, lo, hi), aP);
++    Budget -= R.NbBounds;
++#ifdef SSI2_TRACE
++    {
++      int nu = 0;
++      for (size_t k = 0; k < R.Boxes.size(); ++k)
++        nu += R.Certificates[k] == GeomCert_Root_Unique ? 1 : 0;
++      std::fprintf(stderr, "SSI2RUN t=[%.17g,%.17g] w=%.3g bounds=%d boxes=%d unique=%d status=%d\n", theT0, theT1, w,
++                   R.NbBounds, int(R.Boxes.size()), nu, int(R.Status));
++    }
++#endif
++    for (size_t k = 0; k < R.Boxes.size(); ++k)
++    {
++      if (R.Certificates[k] != GeomCert_Root_Unique)
++      {
++        // tangency / not simple / budget: the stock answer stands there. Round 4 (review r2-seq
++        // B2): reported as not certified unless it is decided after all - a coincidence box
++        // (certified within the stock null band: nothing can be added there), or a width-limit
++        // box (<= 2 w + overlap, i.e. its 3D image is within ~2 EPSDIST) holding a stock root
++        // (the stock reports that point; closer zeros are one point by its tolerance).
++        const double a = R.Boxes[k].Lo[0], b = R.Boxes[k].Hi[0];
++        const bool   aSmall = b - a <= 2.5 * w;
++        if (aSmall)
++        {
++          // certified opposite signs at the box ends: a zero within the stock tolerance
++          GeomCert_Interval fa, fb;
++          const double      la[1] = {a}, lb[1] = {b};
++          if (theF.Bound(GeomCert_BoxN::Make(1, la, la), &fa) && theF.Bound(GeomCert_BoxN::Make(1, lb, lb), &fb)
++              && ((fa.Hi < 0.0 && fb.Lo > 0.0) || (fa.Lo > 0.0 && fb.Hi < 0.0)))
++          {
++            addAtTolerance(a, b);
++            continue;
++          }
++        }
++        if (aSmall && stockRootNear(a, b))
++          continue;
++        if (WithinBand && WithinBand(a, b))
++          BandParts.emplace_back(a, b); // coincidence box: resolveBand()
++        else
++          notCertified(a, b);
++        continue;
++      }
++      const double a = R.Boxes[k].Lo[0], b = R.Boxes[k].Hi[0];
++      double       t = R.Boxes[k].Center(0);
++      {
++        math_FunctionRoot aRoot(Func, t, EpsX, a, b);
++        if (aRoot.IsDone() && aRoot.Root() >= a && aRoot.Root() <= b)
++          t = aRoot.Root();
++      }
++      double aVal = 0.0;
++      if (!Func.Value(t, aVal) || !(std::fabs(aVal) <= NullTol))
++        continue; // not a zero by the stock criterion: never add a doubtful root
++      if (covered(t, a, b))
++        continue;
++      insert(t);
++    }
++  }
++};
++
++//! Enclosure of the window over [theA, theB] (pieces of the window, frame coordinates).
++std::unique_ptr<GeomCert_CurveEnclosure> windowEnclosure(const GeomCert_CurveWindow& theW, double theA, double theB)
++{
++  std::vector<GeomCert_WindowPiece> aPc;
++  if (!theW.Pieces(theA, theB, aPc) || aPc.empty())
++    return nullptr;
++  std::vector<GeomCert_BezierCurve> aSpans;
++  aSpans.reserve(aPc.size());
++  for (const GeomCert_WindowPiece& pc : aPc)
++    aSpans.push_back(theW.Bezier(pc));
++  std::unique_ptr<GeomCert_CurveEnclosure> E(new GeomCert_CurveEnclosure(aSpans));
++  if (!E->IsSupported())
++    return nullptr;
++  return E;
++}
++
++//! Certified: |f| <= the band of theDist on [theA, theB] (the curve stays within theDist).
++bool withinBand(GeomCert_ImplicitCurveFunction& theF, double theA, double theB, double theDist)
++{
++  const double      lo[1] = {theA}, hi[1] = {theB};
++  GeomCert_BoxN     b     = GeomCert_BoxN::Make(1, lo, hi);
++  GeomCert_Interval f;
++  if (!theF.Bound(b, &f) || !f.IsBounded())
++    return false;
++  const double band = theF.ZeroBandOn(b, theDist);
++  return band > 0.0 && f.Lo >= -band && f.Hi <= band;
++}
++
++typedef GeomCert_Interval IV;
++
++//! Certified sign of f at the parameter theT through the GeomCert function (0: not certain).
++int signAtPoint(GeomCert_ImplicitCurveFunction& theF, double theT)
++{
++  const double lo[1] = {theT}, hi[1] = {theT};
++  IV           f;
++  if (!theF.Bound(GeomCert_BoxN::Make(1, lo, hi), &f) || !f.IsBounded())
++    return 0;
++  return f.Lo > 0.0 ? 1 : (f.Hi < 0.0 ? -1 : 0);
++}
++
++//! Upper bound of |C'| over [theT0, theT1] from the enclosure (+inf when not bounded).
++double speedOf(const GeomCert_CurveEnclosure& theE, double theT0, double theT1)
++{
++  const GeomCert_CurveJet J = theE.Enclose(theT0, theT1);
++  if (J.Status != GeomCert_Status_Done || J.Order < 1)
++    return std::numeric_limits<double>::infinity();
++  double s2 = 0.0;
++  for (int c = 0; c < 3; ++c)
++  {
++    const IV&    d = c == 0 ? J.D1.X : (c == 1 ? J.D1.Y : J.D1.Z);
++    const double m = std::max(std::fabs(d.Lo), std::fabs(d.Hi));
++    s2 += m * m;
++  }
++  const double v = std::sqrt(s2) * (1.0 + 8.0 * THE_U);
++  return std::isfinite(v) ? v : std::numeric_limits<double>::infinity();
++}
++
++//! Offset curve pieces of the window route (frame coordinates) with a local certified point
++//! evaluation (round 3: an interval evaluation through GeomCert_CurveEnclosure costs ~5 us per
++//! point, this one well under 1 us): interval de Casteljau of the piece's homogeneous net (the
++//! window's certified error bound as the input radius; every step outward rounded), its
++//! hodograph for B', then N = B' x V, U = N / |N|, C = B + d U, all in interval arithmetic.
++//! Quadric of the canonical frame (the implicit forms of GeomCert_QuadricSigns::Compose, W = 1).
++struct QuadricParams
++{
++  int Kind = 0; //!< 1 plane, 2 cylinder, 3 cone, 4 sphere (canonical frame)
++  IV  R, Tan;   //!< radius, tan(semi-angle) with its libm error
++
++  void setQuadric(const occ::handle<Geom_Surface>& theS)
++  {
++    if (occ::handle<Geom_CylindricalSurface> c = occ::handle<Geom_CylindricalSurface>::DownCast(theS))
++      Kind = 2, R = IV(c->Radius());
++    else if (occ::handle<Geom_ConicalSurface> k = occ::handle<Geom_ConicalSurface>::DownCast(theS))
++    {
++      Kind           = 3;
++      R              = IV(k->RefRadius());
++      const double t = std::tan(k->SemiAngle()), e = 8.0 * 2.0 * THE_U * std::fabs(t) + 0x1p-1000;
++      Tan            = IV(IV::Down(t - e), IV::Up(t + e));
++    }
++    else if (occ::handle<Geom_SphericalSurface> q = occ::handle<Geom_SphericalSurface>::DownCast(theS))
++      Kind = 4, R = IV(q->Radius());
++    else if (!occ::handle<Geom_Plane>::DownCast(theS).IsNull())
++      Kind = 1;
++  }
++
++  //! Round 4: the distance band theDist as a band of f on the box [theLo, theHi] (frame
++  //! coordinates of the curve points): |f| <= the result implies distance <= theDist (plane:
++  //! f = z; cylinder / sphere: |rho^2 - R^2| >= |rho - R| R; cone: |rho^2 - h^2| =
++  //! |rho - |h|| (rho + |h|) and the distance to the cone is <= |rho - |h||, h = R + tan z).
++  //! 0 when no positive band can be certified.
++  double bandOnBox(const double theLo[3], const double theHi[3], double theDist) const
++  {
++    switch (Kind)
++    {
++      case 1:
++        return theDist;
++      case 2:
++      case 4:
++        return std::max(0.0, IV::Down(theDist * R.Lo));
++      case 3: {
++        const IV x(theLo[0], theHi[0]), y(theLo[1], theHi[1]), z(theLo[2], theHi[2]);
++        const IV rho = IV::Sqrt(IV::Sqr(x) + IV::Sqr(y));
++        const IV h   = R + Tan * z;
++        if (!rho.IsBounded() || !h.IsBounded())
++          return 0.0;
++        const double hAbs = h.ContainsZero() ? 0.0 : std::min(std::fabs(h.Lo), std::fabs(h.Hi));
++        return std::max(0.0, IV::Down(theDist * IV::Down(std::max(0.0, rho.Lo) + hAbs)));
++      }
++      default:
++        return 0.0;
++    }
++  }
++};
++
++struct OffsetNets : QuadricParams
++{
++  int                          P        = 0;
++  bool                         Rational = false;
++  std::vector<double>          Net; //!< 4 (P + 1) per piece
++  std::vector<double>          Err; //!< 4 per piece
++  std::vector<double>          T;   //!< piece limits, size = pieces + 1
++  IV                           D;
++  GeomCert_IVec3               Dir;
++  const GeomCert_QuadricSigns* QS = nullptr;
++
++  //! One de Casteljau level in doubles with a running error bound per entry (the model of
++  //! GeomCert_QuadricSigns::SignAt / Split, derived in round 2: a convex combination
++  //! d + s (d' - d), s in [0, 1], is off by at most max(e, e') (1 + 4u) + 16 u max(|d|, |d'|)).
++  static void level(double* theD, double* theE, int theCount, double theS)
++  {
++    for (int i = 0; i < theCount; ++i)
++      for (int c = 0; c < 4; ++c)
++      {
++        const double a = theD[4 * i + c], b = theD[4 * (i + 1) + c];
++        theD[4 * i + c]  = a + theS * (b - a);
++        theE[4 * i + c]  = std::max(theE[4 * i + c], theE[4 * (i + 1) + c]) * (1.0 + 4.0 * THE_U)
++                          + 16.0 * THE_U * std::max(std::fabs(a), std::fabs(b)) + 0x1p-1000;
++      }
++  }
++
++  //! Doubles + error of piece theK: theD / theE [4 (P + 1)].
++  void load(size_t theK, double* theD, double* theE) const
++  {
++    const double* q = &Net[4 * size_t(P + 1) * theK];
++    const double* e = &Err[4 * theK];
++    for (int i = 0; i <= P; ++i)
++      for (int c = 0; c < 4; ++c)
++      {
++        theD[4 * i + c] = q[4 * i + c];
++        theE[4 * i + c] = e[c];
++      }
++  }
++
++  static IV toIV(double theV, double theErr) { return IV(IV::Down(theV - theErr), IV::Up(theV + theErr)); }
++
++  //! Sub-net of the interval net theQ (degree theN) on [theS0, theS1] (two de Casteljau cuts).
++  static void cut(int theN, const IV* theQ, double theS0, double theS1, IV* theOut)
++  {
++    IV d[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], l[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    for (int i = 0; i < 4 * (theN + 1); ++i)
++      d[i] = theQ[i];
++    // left part [0, s1]: l[i] = first entry of level i
++    const IV S1(theS1);
++    for (int c = 0; c < 4; ++c)
++      l[c] = d[c];
++    for (int lev = 1; lev <= theN; ++lev)
++    {
++      for (int i = 0; i + lev <= theN; ++i)
++        for (int c = 0; c < 4; ++c)
++          d[4 * i + c] = d[4 * i + c] + S1 * (d[4 * (i + 1) + c] - d[4 * i + c]);
++      for (int c = 0; c < 4; ++c)
++        l[4 * lev + c] = d[c];
++    }
++    // right part of [0, s1] from s0 / s1: out[i] = last entry of level n - i
++    const IV S0 = theS1 > 0.0 ? IV(theS0) / IV(theS1) : IV(0.0);
++    const IV S0c(std::max(0.0, S0.Lo), std::min(1.0, S0.Hi));
++    for (int c = 0; c < 4; ++c)
++      theOut[4 * theN + c] = l[4 * theN + c];
++    for (int lev = 1; lev <= theN; ++lev)
++    {
++      for (int i = 0; i + lev <= theN; ++i)
++        for (int c = 0; c < 4; ++c)
++          l[4 * i + c] = l[4 * i + c] + S0c * (l[4 * (i + 1) + c] - l[4 * i + c]);
++      for (int c = 0; c < 4; ++c)
++        theOut[4 * (theN - lev) + c] = l[4 * (theN - lev) + c];
++    }
++  }
++
++  //! Hull of an interval net (per coordinate).
++  static void hull(int theN, const IV* theQ, IV* theH)
++  {
++    for (int c = 0; c < 4; ++c)
++      theH[c] = theQ[c];
++    for (int i = 1; i <= theN; ++i)
++      for (int c = 0; c < 4; ++c)
++        theH[c] = IV::Hull(theH[c], theQ[4 * i + c]);
++  }
++
++  //! Certified enclosures over [theA, theB] inside piece theK: f(C(t)), df/dt and |C'| (upper
++  //! bound). Sub-net hulls (convex hull property of the Bezier form, positive weights), then the
++  //! offset formulas C = B + d U, C' = B' + d (N' - (U.N') U) / |N| (N = B' x V) in interval
++  //! arithmetic. False when not bounded (|N| may vanish: a cusp of the offset).
++  //! whole-piece ranges, computed once (the speed of the piece and the depth-0 pre-test share it)
++  mutable std::vector<IV>     CacheF, CacheDF;
++  mutable std::vector<double> CacheSp;
++  mutable std::vector<char>   CacheState; //!< 0 not computed, 1 bounded, 2 not bounded
++
++  bool range(size_t theK, double theA, double theB, IV& theF, IV& theDF, double& theSpeed) const
++  {
++    const bool aWhole = theA == T[theK] && theB == T[theK + 1];
++    if (aWhole && CacheState.size() == T.size() - 1 && CacheState[theK] != 0)
++    {
++      theF = CacheF[theK], theDF = CacheDF[theK], theSpeed = CacheSp[theK];
++      return CacheState[theK] == 1;
++    }
++    const bool aOk = rangeOf(theK, theA, theB, theF, theDF, theSpeed);
++    if (aWhole)
++    {
++      if (CacheState.size() != T.size() - 1)
++      {
++        CacheState.assign(T.size() - 1, 0);
++        CacheF.assign(T.size() - 1, IV());
++        CacheDF.assign(T.size() - 1, IV());
++        CacheSp.assign(T.size() - 1, 0.0);
++      }
++      CacheState[theK] = aOk ? 1 : 2;
++      CacheF[theK] = theF, CacheDF[theK] = theDF, CacheSp[theK] = theSpeed;
++    }
++    return aOk;
++  }
++
++  bool rangeOf(size_t theK, double theA, double theB, IV& theF, IV& theDF, double& theSpeed) const
++  {
++    const double T0 = T[theK], T1 = T[theK + 1];
++    const double hS = T1 - T0;
++    const double s0 = std::min(1.0, std::max(0.0, (theA - T0) / hS)), s1 = std::min(1.0, std::max(0.0, (theB - T0) / hS));
++    if (!(s1 > s0))
++      return false;
++    double d[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], ed[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    double l[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], el[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    load(theK, d, ed);
++    // left part [0, s1]: l_i = first entry of level i
++    for (int c = 0; c < 4; ++c)
++      l[c] = d[c], el[c] = ed[c];
++    for (int lev = 1; lev <= P; ++lev)
++    {
++      level(d, ed, P - lev + 1, s1);
++      for (int c = 0; c < 4; ++c)
++        l[4 * lev + c] = d[c], el[4 * lev + c] = ed[c];
++    }
++    // right part of it from sigma = s0 / s1 rounded DOWN: the sub-net covers [sigma s1, s1], a
++    // superset of [s0, s1] (sound); out_j = last entry of level P - j
++    double sg = s1 < 1.0 || s0 > 0.0 ? s0 / s1 : 0.0;
++    sg        = std::max(0.0, sg - (sg * 0x1p-51 + 0x1p-1074));
++    IV Rn[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    for (int c = 0; c < 4; ++c)
++      Rn[4 * P + c] = toIV(l[4 * P + c], el[4 * P + c]);
++    for (int lev = 1; lev <= P; ++lev)
++    {
++      level(l, el, P - lev + 1, sg);
++      for (int c = 0; c < 4; ++c)
++        Rn[4 * (P - lev) + c] = toIV(l[4 * (P - lev) + c], el[4 * (P - lev) + c]);
++    }
++    // parameter scale of the sub-net: dt = (T1 - T0) s1 (1 - sigma) ds
++    const IV L = (IV(T1) - IV(T0)) * IV(s1) * (IV(1.0) - IV(sg));
++    if (!(L.Lo > 0.0))
++      return false;
++    IV H1[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], H2[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    const IV aP  = IV(static_cast<double>(P)), aP1 = IV(static_cast<double>(std::max(P - 1, 0)));
++    for (int i = 0; i < P; ++i)
++      for (int c = 0; c < 4; ++c)
++        H1[4 * i + c] = aP * (Rn[4 * (i + 1) + c] - Rn[4 * i + c]) / L;
++    for (int i = 0; i + 1 < P; ++i)
++      for (int c = 0; c < 4; ++c)
++        H2[4 * i + c] = aP1 * (H1[4 * (i + 1) + c] - H1[4 * i + c]) / L;
++    IV X[4], X1[4], X2[4];
++    hull(P, Rn, X);
++    hull(P - 1, H1, X1);
++    if (P >= 2)
++      hull(P - 2, H2, X2);
++    else
++      X2[0] = X2[1] = X2[2] = X2[3] = IV(0.0);
++    GeomCert_IVec3 B(X[0], X[1], X[2]), B1(X1[0], X1[1], X1[2]), B2(X2[0], X2[1], X2[2]);
++    if (Rational)
++    {
++      if (!(X[3].Lo > 0.0))
++        return false;
++      // Cartesian hull of the sub-net (tighter than X / W)
++      IV cx[3];
++      for (int i = 0; i <= P; ++i)
++      {
++        if (!(Rn[4 * i + 3].Lo > 0.0))
++          return false;
++        for (int c = 0; c < 3; ++c)
++        {
++          const IV v = Rn[4 * i + c] / Rn[4 * i + 3];
++          cx[c]      = i == 0 ? v : IV::Hull(cx[c], v);
++        }
++      }
++      B  = GeomCert_IVec3::Meet(B / X[3], GeomCert_IVec3(cx[0], cx[1], cx[2]));
++      B1 = (B1 - X1[3] * B) / X[3];
++      B2 = (B2 - IV(2.0) * X1[3] * B1 - X2[3] * B) / X[3];
++    }
++    const GeomCert_IVec3 N  = GeomCert_IVec3::Cross(B1, Dir);
++    const GeomCert_IVec3 N1 = GeomCert_IVec3::Cross(B2, Dir);
++    const IV             nn = N.Norm();
++    if (!(nn.Lo > 0.0))
++      return false;
++    const IV             one(-1.0, 1.0);
++    const GeomCert_IVec3 U  = GeomCert_IVec3::Meet(N / nn, GeomCert_IVec3(one, one, one));
++    const GeomCert_IVec3 C  = B + D * U;
++    const GeomCert_IVec3 C1 = B1 + D * ((N1 - GeomCert_IVec3::Dot(U, N1) * U) / nn);
++    if (!C.IsBounded() || !C1.IsBounded())
++      return false;
++    GeomCert_IVec3 G;
++    const IV       two(2.0);
++    switch (Kind)
++    {
++      case 1:
++        theF = C.Z, G = GeomCert_IVec3(IV(0.0), IV(0.0), IV(1.0));
++        break;
++      case 2:
++        theF = IV::Sqr(C.X) + IV::Sqr(C.Y) - IV::Sqr(R), G = GeomCert_IVec3(two * C.X, two * C.Y, IV(0.0));
++        break;
++      case 3: {
++        const IV h = R + Tan * C.Z;
++        theF       = IV::Sqr(C.X) + IV::Sqr(C.Y) - IV::Sqr(h);
++        G          = GeomCert_IVec3(two * C.X, two * C.Y, -(two * Tan * h));
++        break;
++      }
++      case 4:
++        theF = IV::Sqr(C.X) + IV::Sqr(C.Y) + IV::Sqr(C.Z) - IV::Sqr(R), G = two * C;
++        break;
++      default:
++        return false;
++    }
++    theDF    = GeomCert_IVec3::Dot(G, C1);
++    theSpeed = IV::Up(C1.NormUpper());
++    return theF.IsBounded() && theDF.IsBounded() && std::isfinite(theSpeed);
++  }
++
++  static void casteljau(int theN, const IV* theQ, double theS, IV* theOut)
++  {
++    IV d[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    for (int i = 0; i < 4 * (theN + 1); ++i)
++      d[i] = theQ[i];
++    const IV S(theS);
++    for (int lev = 1; lev <= theN; ++lev)
++      for (int i = 0; i + lev <= theN; ++i)
++        for (int c = 0; c < 4; ++c)
++          d[4 * i + c] = d[4 * i + c] + S * (d[4 * (i + 1) + c] - d[4 * i + c]);
++    for (int c = 0; c < 4; ++c)
++      theOut[c] = d[c];
++  }
++
++  //! Certified box of the offset point at theT of piece theK. The point is the exact curve point
++  //! at the rounded local parameter (a parameter within a few ulps of theT; the callers'
++  //! verification half-widths already subtract paramMargin for that).
++  bool point(size_t theK, double theT, double theLo[3], double theHi[3]) const
++  {
++    const double T0 = T[theK], T1 = T[theK + 1];
++    const double s  = std::min(1.0, std::max(0.0, (theT - T0) / (T1 - T0)));
++    double       d[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], ed[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    double       h1[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], eh[4 * (GEOMCERT_WINDOW_MAXDEG + 1)];
++    load(theK, d, ed);
++    // hodograph P (d_{i+1} - d_i): difference (1 u) and the exact small-integer scale (1 u)
++    for (int i = 0; i < P; ++i)
++      for (int c = 0; c < 4; ++c)
++      {
++        h1[4 * i + c] = double(P) * (d[4 * (i + 1) + c] - d[4 * i + c]);
++        eh[4 * i + c] = double(P) * (ed[4 * (i + 1) + c] + ed[4 * i + c]) * (1.0 + 4.0 * THE_U)
++                        + 4.0 * THE_U * std::fabs(h1[4 * i + c]) + 0x1p-1000;
++      }
++    for (int lev = 1; lev <= P; ++lev)
++      level(d, ed, P - lev + 1, s);
++    for (int lev = 1; lev <= P - 1; ++lev)
++      level(h1, eh, P - lev, s);
++    IV X[4], X1[4];
++    for (int c = 0; c < 4; ++c)
++      X[c] = toIV(d[c], ed[c]), X1[c] = toIV(h1[c], eh[c]);
++    const IV h = IV(T1) - IV(T0);
++    for (int c = 0; c < 4; ++c)
++      X1[c] = X1[c] / h;
++    GeomCert_IVec3 B(X[0], X[1], X[2]), B1(X1[0], X1[1], X1[2]);
++    if (Rational)
++    {
++      if (!(X[3].Lo > 0.0))
++        return false;
++      B  = B / X[3];
++      B1 = (B1 - X1[3] * B) / X[3];
++    }
++    const GeomCert_IVec3 N  = GeomCert_IVec3::Cross(B1, Dir);
++    const IV             nn = N.Norm();
++    if (!(nn.Lo > 0.0))
++      return false;
++    const IV       one(-1.0, 1.0);
++    GeomCert_IVec3 U = GeomCert_IVec3::Meet(N / nn, GeomCert_IVec3(one, one, one));
++    const GeomCert_IVec3 C = B + D * U;
++    if (!C.IsBounded())
++      return false;
++    const IV* c3[3] = {&C.X, &C.Y, &C.Z};
++    for (int i = 0; i < 3; ++i)
++    {
++      theLo[i] = c3[i]->Lo;
++      theHi[i] = c3[i]->Hi;
++    }
++    return true;
++  }
++
++  int sign(size_t theK, double theT) const
++  {
++    double lo[3], hi[3];
++    return point(theK, theT, lo, hi) ? QS->SignOnBox(lo, hi) : 0;
++  }
++};
++
++//=================================================================================================
++// Round 4 (review SSI-B2 r2-seq B1/B2): offset curves NEAR-COINCIDENT with the quadric.
++//
++// CLASS: an offset C = B + d U (U = N / |N|, N = B' x V) whose f(C(t)) stays small along a
++// stretch (a curve lying on, or oscillating closely about, its quadric: offset of an approximated
++// arc on its cylinder / sphere). Interval enclosures of the offset formula (natural or centred
++// forms) are wide by the dependency between B and U: their width shrinks only with the piece
++// (first/second order), so the solver needs ~(stretch / sqrt(band)) boxes and spends its budget
++// (review B1 0.75 s/call) or stops before the shallow roots are certified (review B2: 27 of 36
++// roots missed at the cap, silently).
++//
++// ROOT FIX: remove the radical exactly. For a homogeneous basis net (X, W) and the quadric
++// f(P) = P^T Q P + 2 q^T P + c (frame coordinates), with N the (positive multiple of the)
++// normal B' x V as a polynomial (non-rational: the hodograph differences; rational:
++// X' W - X W'), S = |N|^2:
++//     W^2 S f(C) = A + sqrt(S) B,   A = S F + d^2 W^2 N^T Q N,   B = d W (G . N),
++// F = W^2 f(X / W), G = W grad f(X / W) (own derivation from f(B + dU) = f(B) + d grad f(B).U
++// + d^2 U^T Q U, |U| = 1). A, B, S are polynomials; W^2 S > 0, so sign f(C) = sign g,
++// g = A + sqrt(S) B. The conjugate product g (A - sqrt(S) B) = H = A^2 - S B^2 is a POLYNOMIAL
++// (the classical rationalisation of the offset distance equation: Farouki-Neff CAGD 7 1990,
++// "Algebraic properties of plane offset curves"). On a part where S > 0 and A, B have certain
++// OPPOSITE signs, A - sqrt(S) B = sign(A) (|A| + sqrt(S) |B|) has no zero, so the zeros of g
++// there are exactly the zeros of H with their multiplicities; where A and B have the SAME
++// certain sign, g has that sign (no zero); where H has a certain sign, g has no zero either
++// (H > 0: |A| > sqrt(S) |B|, H < 0: sqrt(S) |B| > |A|). H is then isolated in Bernstein form
++// (Descartes' rule, Lane-Riesenfeld BIT 1981 / Collins-Akritas 1976, as in the B-spline
++// route): the Bernstein coefficients converge to the values under subdivision, so shallow
++// crossings of a near-coincident stretch are separated by a few halvings instead of the
++// solver's width-limited boxes.
++//
++// Products are exact convolutions in the scaled Bernstein basis s^k (1 - s)^(n - k)
++// (Farouki-Rajan CAGD 1988), with a certified absolute error bound per coefficient.
++//=================================================================================================
++
++//! Rows of Pascal's triangle up to THE_PASCAL_MAX: exact for n <= 56 (every entry < 2^53, sums
++//! of integers), relative error <= n u above (each row adds one rounding to the previous one).
++const int THE_PASCAL_MAX = 12 * GEOMCERT_WINDOW_MAXDEG + 8;
++
++const std::vector<double>& pascalRow(int theN)
++{
++  static const std::vector<std::vector<double>> THE_ROWS = []() {
++    std::vector<std::vector<double>> r(size_t(THE_PASCAL_MAX + 1));
++    r[0].assign(1, 1.0);
++    for (int n = 1; n <= THE_PASCAL_MAX; ++n)
++    {
++      r[size_t(n)].assign(size_t(n + 1), 1.0);
++      for (int k = 1; k < n; ++k)
++        r[size_t(n)][size_t(k)] = r[size_t(n - 1)][size_t(k - 1)] + r[size_t(n - 1)][size_t(k)];
++    }
++    return r;
++  }();
++  return THE_ROWS[size_t(theN)];
++}
++
++double pascalRel(int theN)
++{
++  return theN <= 56 ? 0.0 : double(theN) * THE_U;
++}
++
++double gammaOf(int theN)
++{
++  const double nu = double(theN) * THE_U;
++  return nu / (1.0 - nu);
++}
++
++const double THE_TINY_ERR = 0x1p-1000;
++
++//! Polynomial on [0, 1] in the SCALED Bernstein basis s^k (1 - s)^(n - k), with a certified
++//! absolute error bound per coefficient.
++struct SPoly
++{
++  std::vector<double> C, E;
++
++  int Deg() const { return int(C.size()) - 1; }
++
++  static SPoly Constant(double theV)
++  {
++    SPoly p;
++    p.C.assign(1, theV);
++    p.E.assign(1, 0.0);
++    return p;
++  }
++
++  //! Coordinate theCoord of a homogeneous net of degree theDeg (4 doubles per point, error
++  //! theErr for every point); theDiff: the forward differences (degree theDeg - 1: the
++  //! hodograph up to the positive factor theDeg / (T1 - T0)).
++  static SPoly FromNet(int theDeg, const double* theNet, double theErr, int theCoord, bool theDiff)
++  {
++    SPoly     p;
++    const int n = theDiff ? theDeg - 1 : theDeg;
++    p.C.resize(size_t(n + 1));
++    p.E.resize(size_t(n + 1));
++    const std::vector<double>& b = pascalRow(n); // n <= 25: exact
++    for (int i = 0; i <= n; ++i)
++    {
++      double v = theNet[4 * i + theCoord], e = theErr;
++      if (theDiff)
++      {
++        const double v1 = theNet[4 * (i + 1) + theCoord];
++        const double dv = v1 - v;
++        e               = 2.0 * theErr + THE_U * std::fabs(dv);
++        v               = dv;
++      }
++      p.C[size_t(i)] = b[size_t(i)] * v;
++      p.E[size_t(i)] = (b[size_t(i)] * e + THE_U * std::fabs(p.C[size_t(i)])) * (1.0 + 4.0 * THE_U) + THE_TINY_ERR;
++    }
++    return p;
++  }
++
++  //! a * b (convolution).
++  static SPoly Mul(const SPoly& theA, const SPoly& theB)
++  {
++    SPoly     p;
++    const int na = theA.Deg(), nb = theB.Deg(), n = na + nb;
++    p.C.assign(size_t(n + 1), 0.0);
++    p.E.assign(size_t(n + 1), 0.0);
++    for (int k = 0; k <= n; ++k)
++    {
++      double    s = 0.0, sa = 0.0, se = 0.0;
++      const int i0 = std::max(0, k - nb), i1 = std::min(na, k);
++      for (int i = i0; i <= i1; ++i)
++      {
++        const double a = theA.C[size_t(i)], ea = theA.E[size_t(i)];
++        const double b = theB.C[size_t(k - i)], eb = theB.E[size_t(k - i)];
++        const double t = a * b;
++        s += t;
++        sa += std::fabs(t);
++        se += std::fabs(a) * eb + ea * std::fabs(b) + ea * eb;
++      }
++      const int T      = i1 - i0 + 1;
++      p.C[size_t(k)] = s;
++      p.E[size_t(k)] = (se + gammaOf(T + 1) * sa) * (1.0 + gammaOf(4 * T + 4)) + THE_TINY_ERR;
++    }
++    return p;
++  }
++
++  //! Degree elevation by theK (product with (s + (1 - s))^theK).
++  SPoly Elevated(int theK) const
++  {
++    if (theK <= 0)
++      return *this;
++    SPoly r;
++    r.C = pascalRow(theK);
++    r.E.resize(r.C.size());
++    const double rel = pascalRel(theK);
++    for (size_t i = 0; i < r.C.size(); ++i)
++      r.E[i] = rel * r.C[i];
++    return Mul(*this, r);
++  }
++
++  //! a + theSign b.
++  static SPoly Add(const SPoly& theA, const SPoly& theB, double theSign)
++  {
++    const int n  = std::max(theA.Deg(), theB.Deg());
++    SPoly     a  = theA.Elevated(n - theA.Deg());
++    const SPoly b = theB.Elevated(n - theB.Deg());
++    for (int k = 0; k <= n; ++k)
++    {
++      a.C[size_t(k)] = a.C[size_t(k)] + theSign * b.C[size_t(k)];
++      a.E[size_t(k)] = (a.E[size_t(k)] + b.E[size_t(k)] + THE_U * std::fabs(a.C[size_t(k)])) * (1.0 + 4.0 * THE_U)
++                       + THE_TINY_ERR;
++    }
++    return a;
++  }
++
++  //! theX a, theX known to +- theXErr.
++  SPoly Scaled(double theX, double theXErr) const
++  {
++    SPoly p = *this;
++    for (size_t k = 0; k < C.size(); ++k)
++    {
++      p.C[k] = theX * C[k];
++      p.E[k] = (std::fabs(theX) * E[k] + theXErr * (std::fabs(C[k]) + E[k]) + THE_U * std::fabs(p.C[k]))
++                 * (1.0 + 4.0 * THE_U)
++               + THE_TINY_ERR;
++    }
++    return p;
++  }
++};
++
++//! Polynomial on [0, 1] in the Bernstein basis with a certified absolute error per coefficient.
++struct BPoly
++{
++  std::vector<double> C, E;
++
++  int Deg() const { return int(C.size()) - 1; }
++
++  static BPoly From(const SPoly& theP)
++  {
++    BPoly                      b;
++    const int                  n   = theP.Deg();
++    const std::vector<double>& row = pascalRow(n);
++    const double               rel = pascalRel(n);
++    b.C.resize(size_t(n + 1));
++    b.E.resize(size_t(n + 1));
++    for (int k = 0; k <= n; ++k)
++    {
++      const double c = theP.C[size_t(k)] / row[size_t(k)];
++      b.C[size_t(k)] = c;
++      b.E[size_t(k)] = (theP.E[size_t(k)] / row[size_t(k)] * (1.0 + rel) * (1.0 + 4.0 * THE_U)
++                        + std::fabs(c) * (rel + 2.0 * THE_U))
++                         * (1.0 + 4.0 * THE_U)
++                       + THE_TINY_ERR;
++    }
++    return b;
++  }
++
++  //! Certified sign on [0, 1] (convex hull property): +1 / -1, 0 when not certain.
++  int Sign() const
++  {
++    bool pos = true, neg = true;
++    for (size_t k = 0; k < C.size(); ++k)
++    {
++      pos = pos && C[k] > E[k];
++      neg = neg && C[k] < -E[k];
++    }
++    return pos ? 1 : (neg ? -1 : 0);
++  }
++
++  //! Lower bound of |p| on [0, 1] when the sign is certain.
++  double MinAbs() const
++  {
++    double m = std::numeric_limits<double>::infinity();
++    for (size_t k = 0; k < C.size(); ++k)
++      m = std::min(m, std::fabs(C[k]) - E[k]);
++    return std::max(0.0, IV::Down(m));
++  }
++
++  //! Upper bound of |p| on [0, 1].
++  double MaxAbs() const
++  {
++    double m = 0.0;
++    for (size_t k = 0; k < C.size(); ++k)
++      m = std::max(m, IV::Up(std::fabs(C[k]) + E[k]));
++    return m;
++  }
++
++  //! Every coefficient is within its error bound: p is zero to rounding on [0, 1] (no subdivision
++  //! can resolve a sign there).
++  bool ZeroToRounding() const
++  {
++    for (size_t k = 0; k < C.size(); ++k)
++      if (std::fabs(C[k]) > E[k])
++        return false;
++    return true;
++  }
++
++  //! Certified sign of the end value p(0) (theEnd = 0) or p(1) (theEnd = 1): the end coefficient.
++  int EndSign(int theEnd) const
++  {
++    const size_t k = theEnd == 0 ? 0 : C.size() - 1;
++    return C[k] > E[k] ? 1 : (C[k] < -E[k] ? -1 : 0);
++  }
++
++  //! Lower bound of p on [0, 1].
++  double Min() const
++  {
++    double m = std::numeric_limits<double>::infinity();
++    for (size_t k = 0; k < C.size(); ++k)
++      m = std::min(m, IV::Down(C[k] - E[k]));
++    return m;
++  }
++
++  //! de Casteljau at theS in (0, 1) with the running error bound of OffsetNets::level (derived
++  //! in round 2: a convex combination d + s (d' - d) is off by <= max(e, e') (1 + 4u)
++  //! + 16 u max(|d|, |d'|)).
++  void Split(double theS, BPoly& theL, BPoly& theR) const
++  {
++    const int           n = Deg();
++    std::vector<double> d = C, e = E;
++    theL.C.resize(size_t(n + 1));
++    theL.E.resize(size_t(n + 1));
++    theR.C.resize(size_t(n + 1));
++    theR.E.resize(size_t(n + 1));
++    theL.C[0]         = d[0];
++    theL.E[0]         = e[0];
++    theR.C[size_t(n)] = d[size_t(n)];
++    theR.E[size_t(n)] = e[size_t(n)];
++    for (int lev = 1; lev <= n; ++lev)
++    {
++      for (int i = 0; i + lev <= n; ++i)
++      {
++        const double a = d[size_t(i)], b = d[size_t(i + 1)];
++        d[size_t(i)]   = a + theS * (b - a);
++        e[size_t(i)]   = std::max(e[size_t(i)], e[size_t(i + 1)]) * (1.0 + 4.0 * THE_U)
++                       + 16.0 * THE_U * std::max(std::fabs(a), std::fabs(b)) + THE_TINY_ERR;
++      }
++      theL.C[size_t(lev)]     = d[0];
++      theL.E[size_t(lev)]     = e[0];
++      theR.C[size_t(n - lev)] = d[size_t(n - lev)];
++      theR.E[size_t(n - lev)] = e[size_t(n - lev)];
++    }
++  }
++};
++
++//! The conjugate form of one offset piece (Bernstein on the piece parameter s in [0, 1]).
++struct ConjPiece
++{
++  BPoly  A, B, S, H;
++  double WMin  = 1.0; //!< lower bound of the weight function on the piece (1: non-rational)
++  double BandF = 0.0; //!< the stock null band EPSNUL as a band of f on the piece (0: none)
++};
++
++//! Builds A, B, S, H of piece theK of theN (see the block comment). False when the net cannot
++//! be bounded (non-finite values).
++bool buildConj(const OffsetNets& theN, size_t theK, ConjPiece& theOut)
++{
++  const int     p   = theN.P;
++  const double* net = &theN.Net[4 * size_t(p + 1) * theK];
++  const double* err = &theN.Err[4 * theK];
++  if (p < 1)
++    return false;
++  // coordinates X (homogeneous), W, and N (a positive multiple of B' x V)
++  SPoly X[3], W, Nv[3];
++  for (int c = 0; c < 3; ++c)
++    X[c] = SPoly::FromNet(p, net, err[c], c, false);
++  SPoly M[3];
++  if (theN.Rational)
++  {
++    W = SPoly::FromNet(p, net, err[3], 3, false);
++    const SPoly dW = SPoly::FromNet(p, net, err[3], 3, true);
++    for (int c = 0; c < 3; ++c)
++    {
++      const SPoly dX = SPoly::FromNet(p, net, err[c], c, true);
++      // X' W - X W' (up to the positive factor p / (T1 - T0))
++      M[c] = SPoly::Add(SPoly::Mul(dX, W), SPoly::Mul(X[c], dW), -1.0);
++    }
++    double wmin = std::numeric_limits<double>::infinity();
++    for (int i = 0; i <= p; ++i)
++      wmin = std::min(wmin, IV::Down(net[4 * i + 3] - err[3]));
++    if (!(wmin > 0.0))
++      return false;
++    theOut.WMin = wmin;
++  }
++  else
++  {
++    W = SPoly::Constant(1.0);
++    for (int c = 0; c < 3; ++c)
++      M[c] = SPoly::FromNet(p, net, err[c], c, true);
++    theOut.WMin = 1.0;
++  }
++  // V as mid +- radius
++  const IV*    v3[3] = {&theN.Dir.X, &theN.Dir.Y, &theN.Dir.Z};
++  double       vm[3], vr[3];
++  for (int c = 0; c < 3; ++c)
++  {
++    vm[c] = v3[c]->Mid();
++    vr[c] = IV::Up(std::max(vm[c] - v3[c]->Lo, v3[c]->Hi - vm[c]));
++  }
++  // N = M x V
++  for (int c = 0; c < 3; ++c)
++  {
++    const int a = (c + 1) % 3, b = (c + 2) % 3;
++    Nv[c]       = SPoly::Add(M[a].Scaled(vm[b], vr[b]), M[b].Scaled(vm[a], vr[a]), -1.0);
++  }
++  const SPoly S = SPoly::Add(SPoly::Add(SPoly::Mul(Nv[0], Nv[0]), SPoly::Mul(Nv[1], Nv[1]), 1.0),
++                             SPoly::Mul(Nv[2], Nv[2]), 1.0);
++  const double dm = theN.D.Mid(), dr = IV::Up(std::max(dm - theN.D.Lo, theN.D.Hi - dm));
++  // F = W^2 f(X / W), G = W grad f(X / W), NQN = N^T Q N (Q = half the Hessian of f)
++  SPoly F, G[3], NQN;
++  bool  aNQN = true;
++  switch (theN.Kind)
++  {
++    case 1: // plane z
++      F    = SPoly::Mul(W, X[2]);
++      G[0] = G[1] = SPoly::Constant(0.0);
++      G[2] = W;
++      aNQN = false;
++      break;
++    case 2:
++    case 4: {
++      const IV     R2 = IV::Sqr(theN.R);
++      const double r2 = R2.Mid(), r2r = IV::Up(std::max(r2 - R2.Lo, R2.Hi - r2));
++      F = SPoly::Add(SPoly::Mul(X[0], X[0]), SPoly::Mul(X[1], X[1]), 1.0);
++      if (theN.Kind == 4)
++        F = SPoly::Add(F, SPoly::Mul(X[2], X[2]), 1.0);
++      F    = SPoly::Add(F, SPoly::Mul(W, W).Scaled(r2, r2r), -1.0);
++      G[0] = X[0].Scaled(2.0, 0.0);
++      G[1] = X[1].Scaled(2.0, 0.0);
++      G[2] = theN.Kind == 4 ? X[2].Scaled(2.0, 0.0) : SPoly::Constant(0.0);
++      NQN  = SPoly::Add(SPoly::Mul(Nv[0], Nv[0]), SPoly::Mul(Nv[1], Nv[1]), 1.0);
++      if (theN.Kind == 4)
++        NQN = S;
++      break;
++    }
++    case 3: { // cone: x^2 + y^2 - (R + tan z)^2
++      const double R = theN.R.Mid(), Rr = IV::Up(std::max(R - theN.R.Lo, theN.R.Hi - R));
++      const double tm = theN.Tan.Mid(), tr = IV::Up(std::max(tm - theN.Tan.Lo, theN.Tan.Hi - tm));
++      const IV     T2 = IV::Sqr(theN.Tan);
++      const double t2 = T2.Mid(), t2r = IV::Up(std::max(t2 - T2.Lo, T2.Hi - t2));
++      const SPoly  Hc = SPoly::Add(W.Scaled(R, Rr), X[2].Scaled(tm, tr), 1.0); // R W + tan Z
++      F    = SPoly::Add(SPoly::Add(SPoly::Mul(X[0], X[0]), SPoly::Mul(X[1], X[1]), 1.0), SPoly::Mul(Hc, Hc), -1.0);
++      G[0] = X[0].Scaled(2.0, 0.0);
++      G[1] = X[1].Scaled(2.0, 0.0);
++      G[2] = Hc.Scaled(-2.0 * tm, 2.0 * tr);
++      NQN  = SPoly::Add(SPoly::Add(SPoly::Mul(Nv[0], Nv[0]), SPoly::Mul(Nv[1], Nv[1]), 1.0),
++                       SPoly::Mul(Nv[2], Nv[2]).Scaled(t2, t2r), -1.0);
++      break;
++    }
++    default:
++      return false;
++  }
++  // A = S F + d^2 W^2 NQN, B = d W (G . N)
++  SPoly A = SPoly::Mul(S, F);
++  if (aNQN)
++  {
++    const IV     D2 = IV::Sqr(theN.D);
++    const double d2 = D2.Mid(), d2r = IV::Up(std::max(d2 - D2.Lo, D2.Hi - d2));
++    A               = SPoly::Add(A, SPoly::Mul(SPoly::Mul(W, W), NQN).Scaled(d2, d2r), 1.0);
++  }
++  SPoly GN = SPoly::Add(SPoly::Add(SPoly::Mul(G[0], Nv[0]), SPoly::Mul(G[1], Nv[1]), 1.0), SPoly::Mul(G[2], Nv[2]), 1.0);
++  const SPoly B = SPoly::Mul(W, GN).Scaled(dm, dr);
++  const SPoly H = SPoly::Add(SPoly::Mul(A, A), SPoly::Mul(S, SPoly::Mul(B, B)), -1.0);
++  theOut.A = BPoly::From(A);
++  theOut.B = BPoly::From(B);
++  theOut.S = BPoly::From(S);
++  theOut.H = BPoly::From(H);
++  for (const BPoly* q : {&theOut.A, &theOut.B, &theOut.S, &theOut.H})
++    for (size_t k = 0; k < q->C.size(); ++k)
++      if (!std::isfinite(q->C[k]) || !std::isfinite(q->E[k]))
++        return false;
++  return true;
++}
++
++//! Work budget of the Bernstein isolation per call, in coefficient operations (one de Casteljau
++//! split of a degree-n polynomial ~ n^2 / 2): a COST cap. When it is spent, the parts not yet
++//! decided are REPORTED as not certified (never silently dropped).
++#ifdef SSI2_MUTANT_ISOWORK
++const double THE_ISOLATION_WORK = 0.0; // NEGATIVE CONTROL build only: every isolation is cut short and reported
++#else
++const double THE_ISOLATION_WORK = 0x1p25;
++#endif
++
++//! Split ratio of the isolation: not 1/2, so that a zero at a dyadic point of a piece (symmetric
++//! members) does not fall on every later node end; any ratio in (0, 1) is sound.
++const double THE_ISOLATION_SPLIT = 0.5 + 0x1p-5 * 0.41421356237309515;
++
++//! A part the isolation could not decide at its width limit, with the speed bound of its piece.
++struct RestPart
++{
++  double A = 0.0, B = 0.0, Speed = 0.0;
++  int    SL = 0, SR = 0; //!< certified sign of f(C) at A / B (0: not certain)
++};
++
++//! One node of the isolation: [S0, S1] of the piece parameter, the polynomials restricted to it.
++struct IsoNode
++{
++  double S0 = 0.0, S1 = 1.0;
++  BPoly  H, A, B, S; //!< A, B, S only for the conjugate (offset) form
++};
++
++//! Certified isolation of the zeros of f(C(t)) on one piece [T0, T1] from its polynomial form:
++//! theConj = false: H = the Bernstein form of W^2 f(C) (or W f for a plane), sign(f) = sign(H);
++//! theConj = true : the conjugate form above (zeros of g = zeros of H where A, B have certain
++//! opposite signs). Every isolated simple zero goes to theAdd(a, b) (exactly one zero of f(C) in
++//! (a, b)); parts that cannot be decided down to the width limit theW go to theRest (tiny parts:
++//! a zero at a node end, tangency, cusp of the offset), parts left when the work budget is spent
++//! go to theSpentParts (reported not certified by the caller); coincidence nodes (certified
++//! within the stock null band, H zero to rounding) go to theBandParts (Completer::resolveBand).
++//! theFBound(node) returns an upper bound of |f| on the node (+inf when not known), compared with
++//! theBandF (the stock null band EPSNUL as a band of f).
++template <typename AddFn, typename FBoundFn>
++void isolatePiece(IsoNode                                        theRoot,
++                  bool                                           theConj,
++                  double                                         theT0,
++                  double                                         theT1,
++                  double                                         theW,
++                  double                                         theBandF,
++                  const StockSet&                                theSet,
++                  double&                                        theWork,
++                  AddFn                                          theAdd,
++                  FBoundFn                                       theFBound,
++                  double                                         theSpeed,
++                  std::vector<RestPart>&                         theRest,
++                  std::vector<std::pair<double, double>>&        theSpentParts,
++                  std::vector<std::pair<double, double>>&        theBandParts)
++{
++  const double h   = theT1 - theT0;
++  auto         tOf = [&](double s) { return s <= 0.0 ? theT0 : (s >= 1.0 ? theT1 : theT0 + s * h); };
++  std::vector<IsoNode> stack;
++  stack.push_back(std::move(theRoot));
++  while (!stack.empty())
++  {
++    IsoNode      nd = std::move(stack.back());
++    stack.pop_back();
++    const double t0 = tOf(nd.S0), t1 = tOf(nd.S1);
++    if (theSet.inside(t0, t1))
++      continue; // inside a stock null interval: nothing can be added (r1-seq C2)
++    if (theWork < 0.0)
++    {
++      theSpentParts.emplace_back(t0, t1);
++      continue;
++    }
++    bool aRoots = true; // the zeros of f(C) on the node are the zeros of H
++    int  sMap   = theConj ? 0 : 1; // sign(f(C)) = sMap sign(H) on the node (0: not known)
++    if (theConj)
++    {
++      if (!(nd.S.Min() > 0.0))
++        aRoots = false; // |N| may vanish (cusp of the offset): split
++      else if (nd.H.Sign() != 0)
++        continue; // |A| != sqrt(S) |B| everywhere: g has the sign of A (H > 0) or of B (H < 0)
++      else
++      {
++        const int sA = nd.A.Sign(), sB = nd.B.Sign();
++        if (sA != 0 && sA == sB)
++          continue; // g = A + sqrt(S) B has the sign of A
++        aRoots = sA != 0 && sB == -sA;
++        sMap   = aRoots ? sA : 0;
++      }
++    }
++    if (aRoots)
++    {
++      const int V = GeomCert_QuadricSigns::MaxVariations(nd.H.Deg(), nd.H.C.data(), nd.H.E.data());
++      if (V == 0)
++        continue; // no zero (Descartes)
++      if (V == 1)
++      {
++        theAdd(t0, t1); // exactly one zero, simple (certain opposite end signs, V = 1)
++        continue;
++      }
++      // numerical coincidence: H is zero to rounding on the whole node (no subdivision resolves
++      // a sign) and the curve is certified within the stock null band there - a null stretch by
++      // the stock criterion, nothing to certify or add (the solver's ZeroBand boxes). A node
++      // with any certain coefficient keeps being subdivided: shallow crossings inside the band
++      // are still separated (review r2-seq B2).
++      if (theBandF > 0.0 && nd.H.ZeroToRounding() && theFBound(nd) <= theBandF)
++      {
++        theBandParts.emplace_back(t0, t1); // resolved by Completer::resolveBand
++        continue;
++      }
++    }
++    const int n = nd.H.Deg();
++    const int sL = sMap * nd.H.EndSign(0), sR = sMap * nd.H.EndSign(1);
++    if (!(t1 - t0 > theW))
++    {
++      theRest.push_back({t0, t1, theSpeed, sL, sR});
++      continue;
++    }
++    const double sm = nd.S0 + THE_ISOLATION_SPLIT * (nd.S1 - nd.S0);
++    if (!(sm > nd.S0 && sm < nd.S1))
++    {
++      theRest.push_back({t0, t1, theSpeed, sL, sR});
++      continue;
++    }
++    IsoNode L, R;
++    L.S0 = nd.S0, L.S1 = sm, R.S0 = sm, R.S1 = nd.S1;
++    nd.H.Split(THE_ISOLATION_SPLIT, L.H, R.H);
++    double aWork = 0.5 * double(n + 1) * double(n + 1);
++    if (theConj)
++    {
++      nd.A.Split(THE_ISOLATION_SPLIT, L.A, R.A);
++      nd.B.Split(THE_ISOLATION_SPLIT, L.B, R.B);
++      nd.S.Split(THE_ISOLATION_SPLIT, L.S, R.S);
++      for (const BPoly* q : {&nd.A, &nd.B, &nd.S})
++        aWork += 0.5 * double(q->Deg() + 1) * double(q->Deg() + 1);
++    }
++    theWork -= aWork;
++    stack.push_back(std::move(R));
++    stack.push_back(std::move(L));
++  }
++}
++
++//! Round 4: the parts the isolation left at its width limit (a zero on a knot or a node end, a
++//! tangency, a cusp of an offset) are merged; a width-limit part holding a stock root is decided
++//! by that root (the rule of the solver's width-limit boxes); every other part goes to a certified
++//! solver run reaching one part width (at least w) beyond it - a zero on a knot is then interior
++//! to a solver box - whose undecided boxes are reported (Completer::run). Parts left when the
++//! isolation budget ran out are reported at once.
++template <typename RunFn>
++void resolveRest(std::vector<RestPart>&                         theRest,
++                 const std::vector<std::pair<double, double>>&  theSpentParts,
++                 double                                         theF,
++                 double                                         theL,
++                 Completer&                                     theDone,
++                 RunFn                                          theRun)
++{
++  for (const auto& sp : theSpentParts)
++    theDone.notCertified(sp.first, sp.second);
++  if (theRest.empty())
++    return;
++  std::sort(theRest.begin(), theRest.end(), [](const RestPart& a, const RestPart& b) { return a.A < b.A; });
++  std::vector<RestPart> aM;
++  for (const RestPart& r : theRest)
++  {
++    if (!aM.empty() && r.A <= aM.back().B)
++    {
++      if (r.B >= aM.back().B)
++      {
++        aM.back().B  = r.B;
++        aM.back().SR = r.SR;
++      }
++      aM.back().Speed = std::max(aM.back().Speed, r.Speed);
++    }
++    else
++      aM.push_back(r);
++  }
++  for (const RestPart& r : aM)
++  {
++    const double w = std::isfinite(r.Speed) && r.Speed > 0.0 ? theDone.EpsDist / r.Speed : 0.0;
++    if (r.B - r.A <= 2.5 * w && r.SL * r.SR < 0)
++    {
++      // certain opposite signs across a part whose 3D image is within ~2.5 EPSDIST: a zero lies
++      // in it and every zero there is one point by the stock tolerance (a zero on a knot)
++      theDone.addAtTolerance(r.A, r.B);
++      continue;
++    }
++    if (r.B - r.A <= 2.5 * w && theDone.stockRootNear(r.A, r.B))
++      continue;
++    const double ov = std::max(r.B - r.A, w);
++    theRun(std::max(theF, r.A - ov), std::min(theL, r.B + ov), r.Speed);
++  }
++}
++
++//! Pre-test of an offset-curve (sub)piece [theT0, theT1] of piece theK (review SSI-B2 r1-seq C1;
++//! the offset is not polynomial, so the Bernstein count of the B-spline route does not apply):
++//! true when the stock roots are certified to be ALL the zeros there. Certified by interval
++//! enclosures: f' without zero (GeomCert BoundJacobian) -> f strictly monotone, at most one zero,
++//! which is either a verified stock root (certain opposite signs within theDelta of it, as in
++//! decided()) or absent (equal certain end signs); f without zero (GeomCert Bound) -> no zero.
++//! Two or more stock roots: split at the midpoints between them (one root per part); otherwise
++//! halved; depth <= THE_SPLIT_DEPTH (a cost cap: undecided parts go to the certified solver).
++struct OffsetPretest
++{
++  GeomCert_ImplicitCurveFunction* F    = nullptr; //!< analytic route (whole-curve enclosure)
++  const StockSet&                 Set;
++  const OffsetNets*               Nets = nullptr; //!< window route: local enclosures of the nets
++  size_t                          K    = 0;
++
++  int sign(double theT) const { return Nets != nullptr ? Nets->sign(K, theT) : signAtPoint(*F, theT); }
++
++  bool decided(double theT0, double theT1, double theDelta, int theDepth) const
++  {
++    if (Set.inside(theT0, theT1))
++      return true;
++    const double  lo[1] = {theT0}, hi[1] = {theT1};
++    GeomCert_BoxN aBox  = GeomCert_BoxN::Make(1, lo, hi);
++    const bool    aIntv = Set.anyInterval(theT0 - theDelta, theT1 + theDelta);
++    std::vector<double> aRoots;
++    for (size_t i = Set.lower(theT0 - theDelta); i < Set.Pnts.size() && Set.Pnts[i] <= theT1 + theDelta; ++i)
++      aRoots.push_back(Set.Pnts[i]);
++    if (!aIntv && aRoots.size() <= 1)
++    {
++      IV     df, f;
++      double sp   = 0.0;
++      const bool aLoc = Nets != nullptr && Nets->range(K, theT0, theT1, f, df, sp);
++      // window route without a bounded local range (a cusp of the offset inside): split only
++      const bool aOk = aLoc || Nets == nullptr;
++      if (!aLoc)
++        f = IV::Entire();
++      if (aOk
++          && (aLoc ? !df.ContainsZero() : (F->BoundJacobian(aBox, &df) && df.IsBounded() && !df.ContainsZero())))
++      {
++        // strictly monotone: at most one zero
++        if (aRoots.size() == 1)
++        {
++          const double p = aRoots[0];
++          const double a = std::max(theT0, p - theDelta), b = std::min(theT1, p + theDelta);
++          if (b > a)
++          {
++            const int s0 = sign(a), s1 = sign(b);
++            if (s0 != 0 && s1 != 0 && s0 != s1)
++              return true; // the only zero is the verified stock root
++          }
++        }
++        else
++        {
++          const int s0 = sign(theT0), s1 = sign(theT1);
++          if (s0 != 0 && s0 == s1)
++            return true; // monotone with equal end signs: no zero
++        }
++      }
++      if (aRoots.empty())
++      {
++        if (aOk && (aLoc ? !f.ContainsZero() : (F->Bound(aBox, &f) && f.IsBounded() && !f.ContainsZero())))
++          return true; // no zero on the part
++      }
++    }
++    if (theDepth >= THE_SPLIT_DEPTH)
++      return false;
++    std::vector<double> aCut;
++    if (!aIntv && aRoots.size() >= 2)
++    {
++      for (size_t i = 0; i + 1 < aRoots.size(); ++i)
++      {
++        const double m = 0.5 * (aRoots[i] + aRoots[i + 1]);
++        if (m > theT0 && m < theT1 && (aCut.empty() || m > aCut.back()))
++          aCut.push_back(m);
++      }
++    }
++    if (aCut.empty())
++    {
++      const double m = theT0 + 0.5 * (theT1 - theT0);
++      if (!(m > theT0 && m < theT1))
++        return false;
++      aCut.push_back(m);
++    }
++    double a = theT0;
++    aCut.push_back(theT1);
++    for (double b : aCut)
++    {
++      if (!decided(a, b, theDelta, theDepth + 1))
++        return false;
++      a = b;
++    }
++    return true;
++  }
++};
++
++//! Offset curves (round 3, review SSI-B2 r1-seq C1): the enclosure covers only the pieces of the
++//! adaptor range (the basis spans under [First, Last], lazily blossomed by GeomCert_CurveWindow
++//! and offset by GeomCert_CurveEnclosure's offset-of-spans constructor), each piece is
++//! pre-tested (hull of the basis span grown by |d|, then OffsetPretest), and only runs of
++//! undecided pieces go to the certified solver, as in the B-spline route. A basis the window
++//! does not support (analytic: line, conic) keeps the whole-curve enclosure, whose cost does not
++//! depend on the range.
++int completeOffset(const occ::handle<Geom_Curve>&   theGC,
++                   const gp_Trsf&                   theTrsf,
++                   const occ::handle<Geom_Surface>& theGS,
++                   StockSet&                        theSet,
++                   Completer&                       theDone,
++                   double                           theF,
++                   double                           theL,
++                   double                           theNullTol,
++                   double                           theEpsDist)
++{
++  occ::handle<Geom_Curve> c = theGC;
++  while (!c.IsNull() && c->IsKind(STANDARD_TYPE(Geom_TrimmedCurve)))
++    c = occ::handle<Geom_TrimmedCurve>::DownCast(c)->BasisCurve();
++  const occ::handle<Geom_OffsetCurve> aOff = occ::handle<Geom_OffsetCurve>::DownCast(c);
++  if (aOff.IsNull() || !GeomCert_ImplicitCurveFunction::IsQuadric(theGS))
++    return 0;
++  const GeomCert_QuadricSigns aQS(theGS);
++  if (!aQS.IsValid())
++    return 0;
++  const GeomCert_CurveWindow               aW(aOff->BasisCurve(), theTrsf, aQS.Frame());
++  std::unique_ptr<GeomCert_CurveEnclosure> E;
++  occ::handle<Geom_Surface>                aSurf;
++  std::vector<double>                      aCuts; // piece limits: theF, the interior breaks, theL
++  OffsetNets                               aNets;
++  std::vector<char>                        aHullFree;
++  std::vector<double>                      aBandF; // round 4: EPSNUL as a band of f per piece
++  std::function<void()>                    makeE;
++  if (aW.IsSupported())
++  {
++    std::vector<GeomCert_WindowPiece> aPieces;
++    if (!aW.Pieces(theF, theL, aPieces) || aPieces.empty())
++      return 0;
++    // The placement maps the offset curve of the basis with offset d and direction V onto the
++    // offset curve of the mapped basis with offset s d and direction L V (L = s Q the linear part,
++    // Q a rotation, s the signed scale factor: B' x V is carried to (L B') x (L V) / s^2); the
++    // frame rotation F^T keeps the cross product up to its determinant (indirect frame: -1).
++    gp_Mat aL;
++    double s = 1.0;
++    if (theTrsf.Form() != gp_Identity)
++    {
++      aL = theTrsf.VectorialPart();
++      s  = theTrsf.ScaleFactor();
++    }
++    else
++      aL.SetIdentity();
++    const gp_Ax3& aFr   = aQS.Frame();
++    const gp_XYZ  Fr[3] = {aFr.XDirection().XYZ(), aFr.YDirection().XYZ(), aFr.Direction().XYZ()};
++    const gp_XYZ  V     = aOff->Direction().XYZ();
++    gp_XYZ        aDir, aDirErr;
++    for (int i = 0; i < 3; ++i)
++    {
++      double v = 0.0, va = 0.0;
++      for (int k = 0; k < 3; ++k)
++      {
++        double lv = 0.0, lva = 0.0;
++        for (int j = 0; j < 3; ++j)
++        {
++          lv += aL.Value(k + 1, j + 1) * V.Coord(j + 1);
++          lva += std::fabs(aL.Value(k + 1, j + 1)) * std::fabs(V.Coord(j + 1));
++        }
++        v += Fr[i].Coord(k + 1) * lv;
++        va += std::fabs(Fr[i].Coord(k + 1)) * lva;
++      }
++      aDir.SetCoord(i + 1, v);
++      // rounding: L (1 u per entry, VectorialPart), two dot products of 3 terms (<= 4 u each)
++      aDirErr.SetCoord(i + 1, 16.0 * THE_U * va + 0x1p-1000);
++    }
++    const double d    = aOff->Offset() * s * (aFr.Direct() ? 1.0 : -1.0);
++    const double dErr = 4.0 * THE_U * std::fabs(d) + 0x1p-1000;
++    const int    p    = aW.Degree();
++    aNets.P           = p;
++    aNets.Rational    = aW.IsRational();
++    aNets.QS          = &aQS;
++    aNets.setQuadric(aQS.Canonical());
++    aNets.D           = IV(IV::Down(d - dErr), IV::Up(d + dErr));
++    aNets.Dir         = GeomCert_IVec3(IV(IV::Down(aDir.X() - aDirErr.X()), IV::Up(aDir.X() + aDirErr.X())),
++                               IV(IV::Down(aDir.Y() - aDirErr.Y()), IV::Up(aDir.Y() + aDirErr.Y())),
++                               IV(IV::Down(aDir.Z() - aDirErr.Z()), IV::Up(aDir.Z() + aDirErr.Z())));
++    aNets.Net.resize(4 * size_t(p + 1) * aPieces.size());
++    aNets.Err.resize(4 * aPieces.size());
++    aHullFree.assign(aPieces.size(), 0);
++    aBandF.assign(aPieces.size(), 0.0);
++    const double aDAbs = IV::Up(std::fabs(d) + dErr);
++    for (size_t k = 0; k < aPieces.size(); ++k)
++    {
++      const GeomCert_WindowPiece& pc  = aPieces[k];
++      double*                     net = &aNets.Net[4 * size_t(p + 1) * k];
++      double*                     err = &aNets.Err[4 * k];
++      aW.Net(pc, net, err);
++      aCuts.push_back(pc.T0);
++      // hull of the basis span grown by |d| (|U| <= 1 per coordinate) misses the surface: no zero
++      double aLo[3], aHi[3];
++      if (aW.HullBox(pc, aLo, aHi))
++      {
++        for (int i = 0; i < 3; ++i)
++        {
++          aLo[i] = IV::Down(aLo[i] - aDAbs);
++          aHi[i] = IV::Up(aHi[i] + aDAbs);
++        }
++        aHullFree[k] = aQS.SignOnBox(aLo, aHi) != 0 ? 1 : 0;
++        aBandF[k]    = aNets.bandOnBox(aLo, aHi, theNullTol);
++      }
++    }
++    aCuts.push_back(aPieces.back().T1);
++    aNets.T = aCuts;
++    // the GeomCert enclosure of the pieces is built only if a solver run is needed (makeE)
++    makeE = [&aNets, &E, d, dErr, aDir, aDirErr]() {
++      std::vector<GeomCert_BezierCurve> aSpans;
++      aSpans.reserve(aNets.T.size() - 1);
++      for (size_t k = 0; k + 1 < aNets.T.size(); ++k)
++        aSpans.emplace_back(aNets.P, &aNets.Net[4 * size_t(aNets.P + 1) * k], gp_XYZ(0.0, 0.0, 0.0), aNets.T[k],
++                            aNets.T[k + 1], aNets.Rational, &aNets.Err[4 * k]);
++      E.reset(new GeomCert_CurveEnclosure(aSpans, d, dErr, aDir, aDirErr));
++    };
++    aSurf = aQS.Canonical();
++  }
++  else
++  {
++    occ::handle<Geom_Curve> aG = theGC;
++    if (theTrsf.Form() != gp_Identity)
++      aG = occ::handle<Geom_Curve>::DownCast(theGC->Transformed(theTrsf));
++    if (aG.IsNull())
++      return 0;
++    E.reset(new GeomCert_CurveEnclosure(aG));
++    aSurf = theGS;
++    aCuts.push_back(theF);
++    for (double b : E->Breakpoints())
++      if (b > theF && b < theL)
++        aCuts.push_back(b);
++    aCuts.push_back(theL);
++    aHullFree.assign(aCuts.size() - 1, 0);
++  }
++  std::unique_ptr<GeomCert_ImplicitCurveFunction> Fp;
++  auto makeF = [&]() -> bool {
++    if (!Fp)
++    {
++      if (!E && makeE)
++        makeE();
++      if (!E || !E->IsSupported() || E->MaxOrder() < 1)
++        return false;
++      Fp.reset(new GeomCert_ImplicitCurveFunction(*E, aSurf));
++    }
++    return Fp->IsValid();
++  };
++  if (!aW.IsSupported() && !makeF())
++    return 0; // analytic route: the pretest needs the whole-curve enclosure
++#ifdef SSI2_TRACE
++  if (!makeF())
++    return 0;
++  {
++    // self-check of the offset enclosures (GeomCert and the local point evaluation) against the
++    // adaptor (frame coordinates)
++    const gp_Ax3 aFr  = aW.IsSupported() ? aQS.Frame() : gp_Ax3();
++    int          aBad = 0, aBadN = 0;
++    for (int q = 0; q <= 16; ++q)
++    {
++      const double t = theF + (theL - theF) * q / 16.0;
++      const gp_Pnt P = theDone.C->Value(t);
++      const gp_Vec dv(aFr.Location(), P);
++      const double x[3] = {dv.Dot(gp_Vec(aFr.XDirection())), dv.Dot(gp_Vec(aFr.YDirection())),
++                           dv.Dot(gp_Vec(aFr.Direction()))};
++      const GeomCert_CurveJet J     = E->Enclose(t, t);
++      const IV*               I3[3] = {&J.V.X, &J.V.Y, &J.V.Z};
++      for (int k = 0; k < 3; ++k)
++        if (!(x[k] >= I3[k]->Lo - 1e-9 && x[k] <= I3[k]->Hi + 1e-9))
++          ++aBad;
++      if (aW.IsSupported())
++      {
++        size_t k = size_t(std::upper_bound(aCuts.begin(), aCuts.end(), t) - aCuts.begin());
++        k        = std::min(std::max<size_t>(k, 1), aCuts.size() - 1) - 1;
++        double lo[3], hi[3];
++        if (!aNets.point(k, t, lo, hi))
++          ++aBadN;
++        else
++          for (int i = 0; i < 3; ++i)
++            if (!(x[i] >= lo[i] - 1e-9 && x[i] <= hi[i] + 1e-9))
++              ++aBadN;
++      }
++    }
++    // local range vs a dense sample of the adaptor's f (plane/cyl/sphere/cone values in the frame)
++    int aBadR = 0;
++    if (aW.IsSupported())
++      for (size_t k = 0; k + 1 < aCuts.size(); ++k)
++      {
++        IV     f, df;
++        double sp = 0.0;
++        if (!aNets.range(k, aCuts[k], aCuts[k + 1], f, df, sp))
++          continue;
++        for (int q = 0; q <= 8; ++q)
++        {
++          const double t = aCuts[k] + (aCuts[k + 1] - aCuts[k]) * q / 8.0;
++          double       lo[3], hi[3];
++          if (!aNets.point(k, t, lo, hi))
++            continue;
++          const IV X(lo[0], hi[0]), Y(lo[1], hi[1]), Z(lo[2], hi[2]);
++          IV       fp;
++          switch (aNets.Kind)
++          {
++            case 1: fp = Z; break;
++            case 2: fp = IV::Sqr(X) + IV::Sqr(Y) - IV::Sqr(aNets.R); break;
++            case 3: fp = IV::Sqr(X) + IV::Sqr(Y) - IV::Sqr(aNets.R + aNets.Tan * Z); break;
++            default: fp = IV::Sqr(X) + IV::Sqr(Y) + IV::Sqr(Z) - IV::Sqr(aNets.R);
++          }
++          if (fp.Hi < f.Lo || fp.Lo > f.Hi)
++            ++aBadR;
++        }
++      }
++    std::fprintf(stderr, "SSI2OFFCHECK window=%d bad=%d badnets=%d badrange=%d\n", int(aW.IsSupported()), aBad, aBadN, aBadR);
++  }
++#endif
++  const size_t        aN = aCuts.size() - 1;
++  std::vector<double> aSpeed(aN, -1.0);
++  auto                speed = [&](size_t k) {
++    if (aSpeed[k] < 0.0)
++    {
++      IV     f, df;
++      double sp = 0.0;
++      if (aW.IsSupported())
++        aSpeed[k] = aNets.range(k, aCuts[k], aCuts[k + 1], f, df, sp) ? sp : std::numeric_limits<double>::infinity();
++      else
++        aSpeed[k] = speedOf(*E, aCuts[k], aCuts[k + 1]);
++    }
++    return aSpeed[k];
++  };
++  std::vector<char> aUndecided(aN, 0);
++  bool              aAny = false;
++  OffsetPretest     aPre{Fp.get(), theSet, aW.IsSupported() ? &aNets : nullptr, 0};
++  for (size_t k = 0; k < aN; ++k)
++  {
++    const double T0 = aCuts[k], T1 = aCuts[k + 1];
++    if (!(T1 > T0) || aHullFree[k] || theSet.inside(T0, T1))
++      continue;
++    // verification half-width, as in the B-spline route (only needed with stock roots near)
++    double     aDelta = theDone.StockTolX;
++    const bool aNear  = theSet.lower(T0 - (T1 - T0)) < theSet.lower(T1 + (T1 - T0))
++                       || theSet.anyInterval(T0 - (T1 - T0), T1 + (T1 - T0));
++    if (aNear)
++    {
++      const double sp   = speed(k);
++      const double aRes = std::isfinite(sp) && sp > 0.0 ? theEpsDist / sp : 0.0;
++      aDelta            = std::max(theDone.StockTolX, aRes);
++    }
++    aDelta -= paramMargin(std::max(std::fabs(T0), std::fabs(T1)));
++    aPre.K = k;
++    if (!(aDelta > 0.0) || !aPre.decided(T0, T1, aDelta, 0))
++    {
++      aUndecided[k] = 1;
++      aAny          = true;
++    }
++  }
++#ifdef SSI2_TRACE
++  {
++    int nu = 0, nh = 0;
++    for (size_t k = 0; k < aN; ++k)
++      nu += aUndecided[k], nh += aHullFree[k];
++    std::fprintf(stderr, "SSI2OFF pieces=%d hullfree=%d undecided=%d stock=%d intv=%d\n", int(aN), nh, nu,
++                 int(theSet.Pnts.size()), int(theSet.Intv.size()));
++  }
++#endif
++  if (!aAny)
++    return 0; // the stock root set is certified complete: stock output, bit for bit
++  theDone.WithinBand = [&](double a, double b) { return makeF() && withinBand(*Fp, a, b, theNullTol); };
++  // Round 4 (review r2-seq B1/B2): every undecided window piece is decided by the certified
++  // Bernstein isolation of its conjugate form (block comment above isolatePiece); the solver
++  // only resolves the tiny parts left at the width limit and the pieces the form cannot take.
++  std::vector<RestPart>                  aRest;
++  std::vector<std::pair<double, double>> aSpent;
++  auto aUlp = [](double a, double b) { return 64.0 * 2.0 * THE_U * std::max(std::fabs(a), std::fabs(b)); };
++#ifdef SSI2_TRACE
++  const int aAdd0 = theDone.NbAdded;
++  int       aConj = 0;
++#endif
++  if (aW.IsSupported())
++    for (size_t k = 0; k < aN; ++k)
++    {
++      if (!aUndecided[k])
++        continue;
++      ConjPiece cp;
++      if (!buildConj(aNets, k, cp))
++        continue; // stays undecided: solver route below
++      cp.BandF         = aBandF[k];
++      const double sp  = speed(k);
++      const double w   = std::max(std::isfinite(sp) && sp > 0.0 ? theEpsDist / sp : 0.0, aUlp(aCuts[k], aCuts[k + 1]));
++      const double wm2 = IV::Down(cp.WMin * cp.WMin);
++      IsoNode      root;
++      root.H           = std::move(cp.H);
++      root.A           = std::move(cp.A);
++      root.B           = std::move(cp.B);
++      root.S           = std::move(cp.S);
++      isolatePiece(
++        std::move(root), true, aCuts[k], aCuts[k + 1], w, cp.BandF, theSet, theDone.IsoWork,
++        [&](double a, double b) { theDone.addIsolated(a, b); },
++        [wm2](const IsoNode& nd) {
++          // |f(C)| = |g| / (W^2 S), |g| = |H| / |A - sqrt(S) B| <= Hmax / (Amin + sqrt(Smin) Bmin)
++          const double Smin = nd.S.Min();
++          if (!(Smin > 0.0) || !(wm2 > 0.0))
++            return std::numeric_limits<double>::infinity();
++          const IV den = (IV(nd.A.MinAbs()) + IV::Sqrt(IV(Smin)) * IV(nd.B.MinAbs())) * IV(wm2) * IV(Smin);
++          if (!(den.Lo > 0.0))
++            return std::numeric_limits<double>::infinity();
++          return (IV(nd.H.MaxAbs()) / den).Hi;
++        },
++        sp, aRest, aSpent, theDone.BandParts);
++      aUndecided[k] = 0;
++#ifdef SSI2_TRACE
++      ++aConj;
++#endif
++    }
++#ifdef SSI2_TRACE
++  std::fprintf(stderr, "SSI2ISO offset conj=%d added=%d rest=%d spent=%d work=%.0f\n", aConj, theDone.NbAdded - aAdd0,
++               int(aRest.size()), int(aSpent.size()), THE_ISOLATION_WORK - theDone.IsoWork);
++#endif
++  const std::vector<double> aNoBreaks;
++  resolveRest(aRest, aSpent, theF, theL, theDone, [&](double a, double b, double sp) {
++    if (!makeF())
++      theDone.notCertified(a, b);
++    else
++      theDone.run(*Fp, a, b, aNoBreaks, sp);
++  });
++  // runs of the pieces the conjugate form could not take (analytic bases), reaching
++  // THE_RUN_OVERLAP into decided neighbours (as above)
++  for (size_t i = 0; i < aN;)
++  {
++    if (!aUndecided[i])
++    {
++      ++i;
++      continue;
++    }
++    size_t j = i;
++    for (; j < aN && aUndecided[j]; ++j)
++    {
++    }
++    if (!makeF())
++    {
++      theDone.notCertified(aCuts[i], aCuts[j]);
++      i = j;
++      continue;
++    }
++    const bool          aLeft = i > 0, aRight = j < aN;
++    const size_t        i0 = aLeft ? i - 1 : i, j1 = aRight ? j + 1 : j;
++    double              aSp = 0.0;
++    std::vector<double> aBreaks;
++    for (size_t k = i0; k < j1; ++k)
++    {
++      aSp = std::max(aSp, speed(k));
++      if (k > i0)
++        aBreaks.push_back(aCuts[k]);
++    }
++    const double aT0 = aLeft ? aCuts[i] - THE_RUN_OVERLAP * (aCuts[i] - aCuts[i - 1]) : aCuts[i];
++    const double aT1 = aRight ? aCuts[j] + THE_RUN_OVERLAP * (aCuts[j + 1] - aCuts[j]) : aCuts[j];
++    theDone.run(*Fp, aT0, aT1, aBreaks, aSp);
++    i = j;
++  }
++  theDone.resolveBand();
++  theDone.WithinBand = nullptr;
++  return theDone.NbAdded;
++}
++
++//! Round 4 (review SSI-B2 r2-seq B2): a call whose certification could not be completed says so
++//! through the OCCT messenger (FreeCAD shows it in the Report view as an "OCCT:" warning): the
++//! stock roots are kept, roots may be missing on the reported parameter range. Returns the
++//! number of roots added.
++int reportNotCertified(const Completer& theDone)
++{
++  if (theDone.NotCertified > 0)
++  {
++    char aBuf[256];
++    std::snprintf(aBuf, sizeof(aBuf),
++                  "IntCurveSurface: curve x quadric roots NOT CERTIFIED on %d part(s) in t = [%.10g, %.10g]; "
++                  "stock roots kept, roots may be missing there",
++                  theDone.NotCertified, theDone.NotCertLo, theDone.NotCertHi);
++    Message::SendWarning(TCollection_AsciiString(aBuf));
++  }
++  return theDone.NbAdded;
++}
++
++} // namespace
++
++int IntCurveSurface_CertifiedRoots::CompleteQuadric(const occ::handle<Adaptor3d_Surface>& theS,
++                                                    const occ::handle<Adaptor3d_Curve>&   theC,
++                                                    NCollection_Sequence<double>&         thePnts,
++                                                    const NCollection_Sequence<double>&   theIntv,
++                                                    int&                                  theNbPnts,
++                                                    double                                theNullTol,
++                                                    double                                theEpsX,
++                                                    double                                theEpsDist)
++{
++#ifdef SSI2_MUTANT_CERT_OFF
++  // NEGATIVE CONTROL build only: the stock fixed-count scan alone
++  (void)theS, (void)theC, (void)thePnts, (void)theIntv, (void)theNbPnts, (void)theNullTol;
++  (void)theEpsX, (void)theEpsDist;
++  return 0;
++#else
++#ifdef SSI2_TRACE
++  const double aTr0 = ssi2Now();
++#endif
++  if (theS.IsNull() || theC.IsNull() || theNbPnts < 0)
++    return 0;
++  const GeomAbs_CurveType aCT = theC->GetType();
++  if (aCT != GeomAbs_BSplineCurve && aCT != GeomAbs_BezierCurve && aCT != GeomAbs_OffsetCurve)
++    return 0; // conics are solved analytically upstream; other curves: stock result
++  const double aF = theC->FirstParameter(), aL = theC->LastParameter();
++  if (!(aL > aF) || !std::isfinite(aF) || !std::isfinite(aL))
++    return 0;
++  IntSurf_Quadric                 aQuadric;
++  const occ::handle<Geom_Surface> aGS = quadricOf(theS, aQuadric);
++  if (aGS.IsNull())
++    return 0;
++  occ::handle<Geom_Curve> aGC;
++  gp_Trsf                 aTrsf;
++  if (!geometryOf(theC, aGC, aTrsf))
++    return 0;
++
++  StockSet aSet;
++  aSet.Pnts.reserve(size_t(thePnts.Length()) + 4);
++  for (int i = 1; i <= thePnts.Length(); ++i)
++    aSet.Pnts.push_back(thePnts.Value(i));
++  std::sort(aSet.Pnts.begin(), aSet.Pnts.end());
++  for (int i = 1; i + 1 <= theIntv.Length(); i += 2)
++    aSet.Intv.emplace_back(theIntv.Value(i), theIntv.Value(i + 1));
++
++  IntCurveSurface_TheQuadCurvFuncOfTheQuadCurvExactHInter aFunc(aQuadric, theC);
++  Completer aDone{theC, aFunc, aSet, thePnts, theNbPnts, theNullTol, theEpsX, theEpsDist};
++  aDone.StockTolX = std::max(theEpsX, 1.0e-10 * (aL - aF)); // math_FunctionRoots NEpsX
++  aDone.IsoWork   = THE_ISOLATION_WORK;
++  aDone.DomF      = aF;
++  aDone.DomL      = aL;
++  aSet.makeCover(aDone.StockTolX);
++  if (aSet.inside(aF, aL))
++    return 0; // the whole range lies in a stock null interval (r1-seq C2): nothing can be added
++
++  if (aCT != GeomAbs_OffsetCurve)
++  {
++    // --- pre-test route: pieces of the adaptor range only (review r1 B2) ---
++    const GeomCert_QuadricSigns aQS(aGS);
++    const GeomCert_CurveWindow  aW(aGC, aTrsf, aQS.Frame());
++#ifdef SSI2_TRACE
++    const double aTr1 = ssi2Now();
++#endif
++    std::vector<GeomCert_WindowPiece> aPieces;
++    if (!aQS.IsValid() || !aW.IsSupported() || !aW.Pieces(aF, aL, aPieces))
++      return 0; // outside the supported representation: the stock result stands
++    const int p = aW.Degree(), n = aQS.Degree(p);
++    double    aNet[4 * (GEOMCERT_WINDOW_MAXDEG + 1)], aNetErr[4];
++    double    aCoef[2 * GEOMCERT_WINDOW_MAXDEG + 1], aErr[2 * GEOMCERT_WINDOW_MAXDEG + 1];
++    std::vector<char>   aUndecided(aPieces.size(), 0);
++    std::vector<double> aSpeed(aPieces.size(), 0.0);
++    bool                aAny = false;
++    std::vector<char> aHullFree(aPieces.size(), 0);
++    // round 4: pieces the Descartes pre-test leaves undecided are decided by the certified
++    // Bernstein isolation of g = W^2 f(C) (isolatePiece, the engine of the offset route); the
++    // solver resolves only the tiny parts left at the width limit (resolveRest)
++    const occ::handle<Geom_Surface> aCanon = aQS.Canonical();
++    aDone.WithinBand = [&](double a, double b) {
++      std::unique_ptr<GeomCert_CurveEnclosure> E = windowEnclosure(aW, a, b);
++      if (!E)
++        return false;
++      GeomCert_ImplicitCurveFunction F(*E, aCanon);
++      return F.IsValid() && withinBand(F, a, b, theNullTol);
++    };
++    QuadricParams aQP;
++    aQP.setQuadric(aCanon);
++    std::vector<RestPart>                  aRest;
++    std::vector<std::pair<double, double>> aSpent;
++    for (size_t i = 0; i < aPieces.size(); ++i)
++    {
++      const GeomCert_WindowPiece& pc = aPieces[i];
++      double                      aLo[3], aHi[3];
++      bool                        aHull = false;
++      if (aSet.inside(pc.T0, pc.T1) || ((aHull = aW.HullBox(pc, aLo, aHi)) && aQS.SignOnBox(aLo, aHi) != 0))
++      {
++        // (r1-seq C2) inside a stock null interval: nothing can be added (see StockSet::inside);
++        // (r1-seq F1) the hull of the span's poles misses the surface: no zero on the piece,
++        // nothing can be missing; O(p) instead of blossoming + composition
++        aHullFree[i] = 1;
++        continue;
++      }
++      aW.Net(pc, aNet, aNetErr);
++      aQS.Compose(p, aNet, aNetErr, aCoef, aErr);
++      aSpeed[i] = GeomCert_CurveWindow::SpeedBound(p, aW.IsRational(), aNet, aNetErr, pc.T0, pc.T1);
++      // verification half-width: EPSX, or the parameter length whose 3D image is <= EPSDIST;
++      // minus the parameter rounding (piece limits, local parameter)
++      const double aRes   = std::isfinite(aSpeed[i]) && aSpeed[i] > 0.0 ? theEpsDist / aSpeed[i] : 0.0;
++      const double aDelta = std::max(aDone.StockTolX, aRes) - paramMargin(std::max(std::fabs(pc.T0), std::fabs(pc.T1)));
++      if (!(aDelta > 0.0) || !decided(aSet, pc.T0, pc.T1, n, aCoef, aErr, aDelta, 0))
++      {
++        aUndecided[i] = 1;
++        aAny          = true;
++        double wmin   = 1.0;
++        if (aW.IsRational())
++        {
++          wmin = std::numeric_limits<double>::infinity();
++          for (int k = 0; k <= p; ++k)
++            wmin = std::min(wmin, IV::Down(aNet[4 * k + 3] - aNetErr[3]));
++        }
++        // g = W f (plane) or W^2 f: |f| <= max|g| / Wmin^k
++        const double wk = aQS.Kind() == 1 ? wmin : IV::Down(wmin * wmin);
++        const double w  = std::max(aRes, 64.0 * 2.0 * THE_U * std::max(std::fabs(pc.T0), std::fabs(pc.T1)));
++        IsoNode      root;
++        root.H.C.assign(aCoef, aCoef + n + 1);
++        root.H.E.assign(aErr, aErr + n + 1);
++        isolatePiece(
++          std::move(root), false, pc.T0, pc.T1, w, aHull ? aQP.bandOnBox(aLo, aHi, theNullTol) : 0.0, aSet,
++          aDone.IsoWork, [&](double a, double b) { aDone.addIsolated(a, b); },
++          [wk](const IsoNode& nd) {
++            return wk > 0.0 ? (IV(nd.H.MaxAbs()) / IV(wk)).Hi : std::numeric_limits<double>::infinity();
++          },
++          aSpeed[i], aRest, aSpent, aDone.BandParts);
++      }
++    }
++#ifdef SSI2_TRACE
++    {
++      int nu = 0;
++      for (char c : aUndecided)
++        nu += c;
++      const double aTr2 = ssi2Now();
++      std::fprintf(stderr, "SSI2TRACE type=%d pieces=%d undecided=%d stock=%d setup=%.0f pretest=%.0f ns\n", int(aCT),
++                   int(aPieces.size()), nu, int(aSet.Pnts.size()), (aTr1 - aTr0) * 1e9, (aTr2 - aTr1) * 1e9);
++    }
++#endif
++    if (!aAny)
++      return 0; // the stock root set is certified complete: stock output, bit for bit
++#ifdef SSI2_TRACE
++    std::fprintf(stderr, "SSI2ISO bspline added=%d rest=%d spent=%d work=%.0f\n", aDone.NbAdded, int(aRest.size()),
++                 int(aSpent.size()), THE_ISOLATION_WORK - aDone.IsoWork);
++#endif
++    const std::vector<double> aNoBreaks;
++    resolveRest(aRest, aSpent, aF, aL, aDone, [&](double a, double b, double sp) {
++      std::unique_ptr<GeomCert_CurveEnclosure> E = windowEnclosure(aW, a, b);
++      GeomCert_ImplicitCurveFunction*          F = nullptr;
++      std::unique_ptr<GeomCert_ImplicitCurveFunction> Fh;
++      if (E)
++      {
++        Fh.reset(new GeomCert_ImplicitCurveFunction(*E, aCanon));
++        if (Fh->IsValid())
++          F = Fh.get();
++      }
++      if (F == nullptr)
++      {
++        aDone.notCertified(a, b);
++        return;
++      }
++      int aDeg = 0; // degree sum of the pieces the run touches (the run's cost cap)
++      for (const GeomCert_WindowPiece& pc : aPieces)
++        if (pc.T1 >= a && pc.T0 <= b)
++          aDeg += n;
++      aDone.run(*F, a, b, aNoBreaks, sp, aDeg);
++    });
++    aDone.resolveBand();
++    aDone.WithinBand = nullptr;
++    return reportNotCertified(aDone);
++  }
++
++  completeOffset(aGC, aTrsf, aGS, aSet, aDone, aF, aL, theNullTol, theEpsDist);
++  return reportNotCertified(aDone);
++#endif
++}
+diff --git a/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.pxx b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.pxx
+new file mode 100644
+index 0000000000000000000000000000000000000000..52fd6a18af8ed435dc79f787c3b3fe6946746941
+--- /dev/null
++++ b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_CertifiedRoots.pxx
+@@ -0,0 +1,72 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// Copyright (c) 2026 the freecad-kernel-fixes contributors
++//
++// This file is part of Open CASCADE Technology software library.
++//
++// This library is free software; you can redistribute it and/or modify it under
++// the terms of the GNU Lesser General Public License version 2.1 as published
++// by the Free Software Foundation, with special exception defined in the file
++// OCCT_LGPL_EXCEPTION.txt. Consult the file LICENSE_LGPL_21.txt included in OCCT
++// distribution for complete text of the license and disclaimer of any warranty.
++
++#ifndef IntCurveSurface_CertifiedRoots_HeaderFile
++#define IntCurveSurface_CertifiedRoots_HeaderFile
++
++#include <Adaptor3d_Curve.hxx>
++#include <Adaptor3d_Surface.hxx>
++#include <NCollection_Sequence.hxx>
++
++//! Lane SSI-B2 (kernel roadmap): completion of the curve x quadric roots found by the stock
++//! fixed-count scan (IntCurveSurface_QuadricCurveExactInterUtils: math_FunctionSample with
++//! IntCurveSurface_TheHCurveTool::NbSamples <= 50 per C1 interval).
++//!
++//! CLASS: a curve with more sign changes of f(C(t)) (f = the implicit equation of the quadric)
++//! than the fixed sample count loses roots (aliasing).
++//!
++//! Round 2 (review SSI-B2 r1 B1, B2):
++//! 1. Completeness pre-test per knot-span piece INSIDE the adaptor range only (lazy blossoming,
++//!    GeomCert_CurveWindow): Bernstein coefficients of W^2 f(C(t)) with certified error bounds;
++//!    by Descartes' rule in Bernstein form the piece has at most V zeros (V = sign variations).
++//!    A stock root p VERIFIES a zero when the certified signs at p - d and p + d differ (d below).
++//!    If the number of disjoint verified zeros equals V, the piece's zero set is exactly the
++//!    stock roots: nothing to do. Otherwise the piece is halved (de Casteljau, depth <= 3: a cost
++//!    cap, the certifier decides the rest).
++//! 2. Only undecided pieces go to the certified solver (GeomCert v1.2 implicit route, Krawczyk
++//!    certificate), on an enclosure built from those pieces only.
++//! Every certified unique transversal zero that no stock root covers is added (refined by the
++//! stock math_FunctionRoot, accepted only under the stock null test |Distance| <= EPSNUL).
++//!
++//! Thresholds, all derived from the stock tolerances of the scan (review r1 B1):
++//! - E = max(EPSX, 1e-10 (Last - First)): the stock refinement accuracy in t (math_FunctionRoots
++//!   raises EpsX to NEpsX = 1e-10 x the interval it scans; every such interval lies in the
++//!   adaptor range);
++//! - a stock root p covers a certified zero t (certified box [a, b], exactly one zero) when p
++//!   lies in [a - E, b + E], or |C(p) - C(t)| <= EPSDIST (two points closer than the stock
++//!   distance tolerance are one intersection point, the same rule as the width limit below), or
++//!   the curve stays within EPSNUL of the surface on the whole hull of p and t (certified): the
++//!   stock null test accepts every point of such a stretch and reports one root for it;
++//! - the solver does not split below w = EPSDIST / sup|C'| (the curve Resolution of EPSDIST: the
++//!   parameter length whose 3D image is at most EPSDIST; zeros closer than that are one point by
++//!   the stock tolerance); sup|C'| is bounded from the hodograph net of the pieces;
++//! - the verification half-width d = max(E, EPSDIST / sup|C'|) minus the parameter rounding;
++//! - the coincidence band of the solver is EPSNUL (the stock null-interval tolerance), a distance
++//!   converted per box into a band of f (GeomCert_ImplicitCurveFunction::ZeroBandOn).
++namespace IntCurveSurface_CertifiedRoots
++{
++//! theC: the curve (GeomAdaptor_Curve, or a GeomAdaptor_TransformedCurve / BRepAdaptor_Curve with
++//! a 3D curve; B-spline and Bezier curves take the pre-test route, offset curves the whole-curve
++//! certifier; other adaptors / curve types are left to the stock result); theS: plane /
++//! cylinder / cone / sphere adaptor. theNullTol, theEpsX, theEpsDist: the stock EPSNUL, EPSX,
++//! EPSDIST of the scan. Returns the number of roots added (thePnts stays sorted, theNbPnts
++//! updated).
++int CompleteQuadric(const occ::handle<Adaptor3d_Surface>& theS,
++                    const occ::handle<Adaptor3d_Curve>&   theC,
++                    NCollection_Sequence<double>&         thePnts,
++                    const NCollection_Sequence<double>&   theIntv,
++                    int&                                  theNbPnts,
++                    double                                theNullTol,
++                    double                                theEpsX,
++                    double                                theEpsDist);
++} // namespace IntCurveSurface_CertifiedRoots
++
++#endif // IntCurveSurface_CertifiedRoots_HeaderFile
+diff --git a/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_TheQuadCurvExactHInter.cxx b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_TheQuadCurvExactHInter.cxx
+index d7b7b0c86ea053f2405247531e1e21029fab12a1..9c653283ddb069f84281077d4963525d4aaf8134 100644
+--- a/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_TheQuadCurvExactHInter.cxx
++++ b/src/ModelingAlgorithms/TKGeomAlgo/IntCurveSurface/IntCurveSurface_TheQuadCurvExactHInter.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1993-04-07
+ // Created by: Laurent BUCHARD
+ // Copyright (c) 1993-1999 Matra Datavision
+@@ -23,6 +24,7 @@
+ #include <IntCurveSurface_TheQuadCurvFuncOfTheQuadCurvExactHInter.hxx>
+ 
+ #include "IntCurveSurface_QuadricCurveExactInterUtils.pxx"
++#include "IntCurveSurface_CertifiedRoots.pxx"
+ 
+ //=================================================================================================
+ 
+@@ -38,6 +40,16 @@ IntCurveSurface_TheQuadCurvExactHInter::IntCurveSurface_TheQuadCurvExactHInter(
+     occ::handle<Adaptor3d_Curve>,
+     IntCurveSurface_TheHCurveTool,
+     IntCurveSurface_TheQuadCurvFuncOfTheQuadCurvExactHInter>(S, C, pnts, intv, nbpnts, nbintv);
++  // lane SSI-B2: add the certified roots the fixed-count scan lost (none added = stock output)
++  if (nbpnts >= 0)
++    IntCurveSurface_CertifiedRoots::CompleteQuadric(S,
++                                                    C,
++                                                    pnts,
++                                                    intv,
++                                                    nbpnts,
++                                                    IntCurveSurface_QuadricCurveExactInterUtils::EPSNUL,
++                                                    IntCurveSurface_QuadricCurveExactInterUtils::EPSX,
++                                                    IntCurveSurface_QuadricCurveExactInterUtils::EPSDIST);
+ }
+ 
+ //=================================================================================================

@@ -1,0 +1,3249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Gui: camera, frame counter, visibility in undo, modified
+ flag, links
+
+- An animated fit and Home are one movement that does not block and ends
+  exactly at the stock camera; placing the camera stops a movement that
+  is still running.
+- The frame counter reads idle time from the event loop and shows the
+  rate of a recurring stutter.
+- Showing or hiding objects is one undo step.
+- Saving a document into its own file resets the modified flag, whoever
+  started the save.
+- A link updates the view it shows; rendered SVG icons are kept instead
+  of being read again on every update.
+- Python: View3DInventorPy and the main-thread checks raise a Python
+  error instead of ending the program; observers do not see a view
+  provider under construction.
+---
+ src/Gui/Application.cpp                   |   7 +-
+ src/Gui/ApplicationPy.cpp                 | 118 +++-
+ src/Gui/BitmapFactory.cpp                 |  44 +-
+ src/Gui/CommandView.cpp                   | 109 ++++
+ src/Gui/Document.cpp                      |  38 +-
+ src/Gui/DocumentObserverPython.cpp        |  27 +
+ src/Gui/ManualAlignment.cpp               |   7 +-
+ src/Gui/Navigation/NavigationAnimator.cpp |  20 +
+ src/Gui/Navigation/NavigationAnimator.h   |   2 +
+ src/Gui/Navigation/NavigationStyle.cpp    |  22 +
+ src/Gui/Navigation/NavigationStyle.h      |   2 +
+ src/Gui/ProgressBar.cpp                   |  87 ++-
+ src/Gui/Quarter/QuarterWidget.cpp         |   7 +
+ src/Gui/Quarter/QuarterWidgetP.cpp        |  76 +++
+ src/Gui/Quarter/QuarterWidgetP.h          |  39 ++
+ src/Gui/Quarter/SoQTQuarterAdaptor.cpp    | 256 +++++++-
+ src/Gui/Quarter/SoQTQuarterAdaptor.h      |   2 +
+ src/Gui/Thumbnail.cpp                     |   6 +-
+ src/Gui/Tree.cpp                          |  42 +-
+ src/Gui/View3DInventorViewer.cpp          | 684 ++++++++++++++++++++--
+ src/Gui/View3DInventorViewer.h            |   5 +
+ src/Gui/View3DPy.cpp                      |  32 +-
+ src/Gui/View3DViewerPy.cpp                |  31 +-
+ src/Gui/ViewProviderLink.cpp              | 101 +++-
+ src/Gui/VisibilityTransaction.h           |  82 +++
+ src/Gui/propertyeditor/PropertyItem.cpp   |  90 ++-
+ src/Mod/Test/GuiDocument.py               |  32 +
+ 27 files changed, 1817 insertions(+), 151 deletions(-)
+ create mode 100644 src/Gui/VisibilityTransaction.h
+
+diff --git a/src/Gui/Application.cpp b/src/Gui/Application.cpp
+index b53b43c1fe5d35b57d2259ff84bdabc1b8d506dd..a06ef144301970e51a9cc398730956908f6b7a97 100644
+--- a/src/Gui/Application.cpp
++++ b/src/Gui/Application.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2004 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -1087,7 +1088,9 @@ void Application::slotDeleteDocument(const App::Document& Doc)
+     std::vector<Candidate> candidates;
+ 
+     try {
+-        std::vector<App::Document*> deps = const_cast<App::Document&>(Doc).getDependentDocuments();
++        // Closing needs reachability, not an execution order. Document-level cycles
++        // can occur without a cycle between their individual objects.
++        std::vector<App::Document*> deps = const_cast<App::Document&>(Doc).getDependentDocuments(false);
+ 
+         for (auto d : deps) {
+             if (d == &Doc) {  // Skip self
+@@ -1152,7 +1155,7 @@ void Application::slotDeleteDocument(const App::Document& Doc)
+                     }
+ 
+                     try {
+-                        std::vector<App::Document*> otherDeps = openDoc->getDependentDocuments();
++                        std::vector<App::Document*> otherDeps = openDoc->getDependentDocuments(false);
+                         if (std::find(otherDeps.begin(), otherDeps.end(), child) != otherDeps.end()) {
+                             isStillReferenced = true;
+                             break;
+diff --git a/src/Gui/ApplicationPy.cpp b/src/Gui/ApplicationPy.cpp
+index 589bb5ba269dd3368aa23bc42b3af75fe352a19c..0343c07c909f23cbffebf862ba82e49621986f64 100644
+--- a/src/Gui/ApplicationPy.cpp
++++ b/src/Gui/ApplicationPy.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2005 Werner Mayer <wmayer[at]users.sourceforge.net>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -91,13 +92,18 @@ using namespace Gui;
+ 
+ namespace
+ {
+-void requirePythonMainThread(const char* api)
++// The main-thread check of a FreeCADGui Python function. It sets a Python RuntimeError and returns false instead of
++// throwing: a C++ exception must not leave a Python C function (most callers are outside PY_TRY, so Python's
++// try/except never saw it).
++bool pythonMainThreadOk(const char* api)
+ {
+     try {
+         Gui::requireMainThread(api);
++        return true;
+     }
+     catch (const Base::Exception& exception) {
+-        throw Py::RuntimeError(exception.what());
++        PyErr_SetString(PyExc_RuntimeError, exception.what());
++        return false;
+     }
+ }
+ 
+@@ -511,7 +517,9 @@ PyObject* Gui::ApplicationPy::sEditDocument(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.editDocument");
++    if (!pythonMainThreadOk("FreeCADGui.editDocument")) {
++        return nullptr;
++    }
+ 
+     Document* pcDoc = Application::Instance->editDocument();
+     if (pcDoc) {
+@@ -527,7 +535,9 @@ PyObject* Gui::ApplicationPy::sActiveDocument(PyObject* /*self*/, PyObject* args
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.activeDocument");
++    if (!pythonMainThreadOk("FreeCADGui.activeDocument")) {
++        return nullptr;
++    }
+ 
+     Document* pcDoc = Application::Instance->activeDocument();
+     if (pcDoc) {
+@@ -544,7 +554,9 @@ PyObject* Gui::ApplicationPy::sActiveView(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.activeView");
++    if (!pythonMainThreadOk("FreeCADGui.activeView")) {
++        return nullptr;
++    }
+ 
+     PY_TRY
+     {
+@@ -588,7 +600,9 @@ PyObject* Gui::ApplicationPy::sActivateView(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.activateView");
++    if (!pythonMainThreadOk("FreeCADGui.activateView")) {
++        return nullptr;
++    }
+ 
+     Base::Type type = Base::Type::fromName(typeStr);
+     Application::Instance->activateView(type, Base::asBoolean(create));
+@@ -631,7 +645,9 @@ PyObject* Gui::ApplicationPy::sSetActiveDocument(PyObject* /*self*/, PyObject* a
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.setActiveDocument");
++    if (!pythonMainThreadOk("FreeCADGui.setActiveDocument")) {
++        return nullptr;
++    }
+ 
+     if (Application::Instance->activeDocument() != pcDoc) {
+         Gui::MDIView* view = pcDoc->getActiveView();
+@@ -643,7 +659,9 @@ PyObject* Gui::ApplicationPy::sSetActiveDocument(PyObject* /*self*/, PyObject* a
+ 
+ PyObject* ApplicationPy::sGetDocument(PyObject* /*self*/, PyObject* args)
+ {
+-    requirePythonMainThread("FreeCADGui.getDocument");
++    if (!pythonMainThreadOk("FreeCADGui.getDocument")) {
++        return nullptr;
++    }
+ 
+     if (!Application::Instance) {
+         PyErr_SetString(PyExc_ImportError, "FreeCADGui is not initialized");
+@@ -685,7 +703,9 @@ PyObject* ApplicationPy::sHide(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.hide");
++    if (!pythonMainThreadOk("FreeCADGui.hide")) {
++        return nullptr;
++    }
+ 
+     if (!Base::warnDeprecatedPythonApi(
+             "Method",
+@@ -715,7 +735,9 @@ PyObject* ApplicationPy::sShow(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.show");
++    if (!pythonMainThreadOk("FreeCADGui.show")) {
++        return nullptr;
++    }
+ 
+     if (!Base::warnDeprecatedPythonApi(
+             "Method",
+@@ -745,7 +767,9 @@ PyObject* ApplicationPy::sHideObject(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.hideObject");
++    if (!pythonMainThreadOk("FreeCADGui.hideObject")) {
++        return nullptr;
++    }
+ 
+     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+     App::DocumentObject* obj = static_cast<App::DocumentObjectPy*>(object)->getDocumentObjectPtr();
+@@ -761,7 +785,9 @@ PyObject* ApplicationPy::sShowObject(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.showObject");
++    if (!pythonMainThreadOk("FreeCADGui.showObject")) {
++        return nullptr;
++    }
+ 
+     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+     App::DocumentObject* obj = static_cast<App::DocumentObjectPy*>(object)->getDocumentObjectPtr();
+@@ -929,7 +955,9 @@ PyObject* ApplicationPy::sSendMsgToActiveView(PyObject* /*self*/, PyObject* args
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.SendMsgToActiveView");
++    if (!pythonMainThreadOk("FreeCADGui.SendMsgToActiveView")) {
++        return nullptr;
++    }
+ 
+     if (!Base::warnDeprecatedPythonApi(
+             "Method",
+@@ -961,7 +989,9 @@ PyObject* ApplicationPy::sSendMsgToFocusView(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.SendMsgToFocusView");
++    if (!pythonMainThreadOk("FreeCADGui.SendMsgToFocusView")) {
++        return nullptr;
++    }
+ 
+     if (!Application::Instance->sendMsgToFocusView(psCommandStr)) {
+         if (!Base::asBoolean(suppress)) {
+@@ -978,7 +1008,9 @@ PyObject* ApplicationPy::sGetMainWindow(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.getMainWindow");
++    if (!pythonMainThreadOk("FreeCADGui.getMainWindow")) {
++        return nullptr;
++    }
+ 
+     try {
+         return Py::new_reference_to(MainWindowPy::createWrapper(Gui::getMainWindow()));
+@@ -994,7 +1026,9 @@ PyObject* ApplicationPy::sUpdateGui(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.updateGui");
++    if (!pythonMainThreadOk("FreeCADGui.updateGui")) {
++        return nullptr;
++    }
+ 
+     qApp->processEvents();
+ 
+@@ -1115,7 +1149,9 @@ PyObject* ApplicationPy::sActivateWorkbench(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.activateWorkbench");
++    if (!pythonMainThreadOk("FreeCADGui.activateWorkbench")) {
++        return nullptr;
++    }
+ 
+     // search for workbench handler from the dictionary
+     PyObject* pcWorkbench = PyDict_GetItemString(Application::Instance->_pcWorkbenchDictionary, psKey);
+@@ -1427,7 +1463,9 @@ PyObject* ApplicationPy::sAddCommand(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.addCommand");
++    if (!pythonMainThreadOk("FreeCADGui.addCommand")) {
++        return nullptr;
++    }
+ 
+     // get the call stack to find the Python module name
+     //
+@@ -1526,7 +1564,9 @@ PyObject* ApplicationPy::sRunCommand(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.runCommand");
++    if (!pythonMainThreadOk("FreeCADGui.runCommand")) {
++        return nullptr;
++    }
+ 
+     Gui::Command::LogDisabler d1;
+     Gui::SelectionLogDisabler d2;
+@@ -1548,7 +1588,9 @@ PyObject* ApplicationPy::sDoCommand(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.doCommand");
++    if (!pythonMainThreadOk("FreeCADGui.doCommand")) {
++        return nullptr;
++    }
+ 
+     Gui::Command::LogDisabler d1;
+     Gui::SelectionLogDisabler d2;
+@@ -1580,7 +1622,9 @@ PyObject* ApplicationPy::sDoCommandGui(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.doCommandGui");
++    if (!pythonMainThreadOk("FreeCADGui.doCommandGui")) {
++        return nullptr;
++    }
+ 
+     Gui::Command::LogDisabler d1;
+     Gui::SelectionLogDisabler d2;
+@@ -1612,7 +1656,9 @@ PyObject* ApplicationPy::sDoCommandEval(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.doCommandEval");
++    if (!pythonMainThreadOk("FreeCADGui.doCommandEval")) {
++        return nullptr;
++    }
+ 
+     Gui::Command::LogDisabler d1;
+     Gui::SelectionLogDisabler d2;
+@@ -1641,7 +1687,9 @@ PyObject* ApplicationPy::sDoCommandSkip(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.doCommandSkip");
++    if (!pythonMainThreadOk("FreeCADGui.doCommandSkip")) {
++        return nullptr;
++    }
+ 
+     Gui::Command::LogDisabler d1;
+     Gui::SelectionLogDisabler d2;
+@@ -1674,7 +1722,9 @@ PyObject* ApplicationPy::sShowDownloads(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.showDownloads");
++    if (!pythonMainThreadOk("FreeCADGui.showDownloads")) {
++        return nullptr;
++    }
+ 
+     Gui::Dialog::DownloadManager::getInstance();
+ 
+@@ -1689,7 +1739,9 @@ PyObject* ApplicationPy::sShowPreferences(PyObject* /*self*/, PyObject* args)
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.showPreferences");
++    if (!pythonMainThreadOk("FreeCADGui.showPreferences")) {
++        return nullptr;
++    }
+ 
+     Gui::Dialog::DlgPreferencesImp cDlg(getMainWindow());
+     if (pstr) {
+@@ -1712,7 +1764,9 @@ PyObject* ApplicationPy::sShowPreferencesByName(PyObject* /*self*/, PyObject* ar
+         return nullptr;
+     }
+ 
+-    requirePythonMainThread("FreeCADGui.showPreferences");
++    if (!pythonMainThreadOk("FreeCADGui.showPreferences")) {
++        return nullptr;
++    }
+ 
+     Gui::Dialog::DlgPreferencesImp cDlg(getMainWindow());
+     if (pstr && prefType) {
+@@ -1740,7 +1794,9 @@ PyObject* ApplicationPy::sCreateViewer(PyObject* /*self*/, PyObject* args)
+         PyErr_Format(PyExc_ValueError, "views must be > 0");
+         return nullptr;
+     }
+-    requirePythonMainThread("FreeCADGui.createViewer");
++    if (!pythonMainThreadOk("FreeCADGui.createViewer")) {
++        return nullptr;
++    }
+     if (num_of_views == 1) {
+         auto viewer = new View3DInventor(nullptr, nullptr);
+         if (title) {
+@@ -1952,7 +2008,9 @@ PyObject* ApplicationPy::sApplyElementColorOverride(PyObject* /*self*/, PyObject
+ 
+     PY_TRY
+     {
+-        requirePythonMainThread("FreeCADGui.applyElementColorOverride");
++        if (!pythonMainThreadOk("FreeCADGui.applyElementColorOverride")) {
++            return nullptr;
++        }
+         auto target = pythonToCoinActionTarget(targetObj);
+         auto colors = pythonToColorOverrideMap(colorsObj);
+         applyElementColorOverrideAction(target, std::move(colors));
+@@ -1970,7 +2028,9 @@ PyObject* ApplicationPy::sClearElementColorOverride(PyObject* /*self*/, PyObject
+ 
+     PY_TRY
+     {
+-        requirePythonMainThread("FreeCADGui.clearElementColorOverride");
++        if (!pythonMainThreadOk("FreeCADGui.clearElementColorOverride")) {
++            return nullptr;
++        }
+         auto target = pythonToCoinActionTarget(targetObj);
+         applyElementColorOverrideAction(target, {});
+         Py_Return;
+diff --git a/src/Gui/BitmapFactory.cpp b/src/Gui/BitmapFactory.cpp
+index 1310976d2d1bb9b227e74ec6f8e382125352518c..a8629b8c0dc47660402ad239a01c72cff14e289f 100644
+--- a/src/Gui/BitmapFactory.cpp
++++ b/src/Gui/BitmapFactory.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2004 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -26,6 +27,9 @@
+ #include <QDirIterator>
+ #include <QFile>
+ #include <QFileInfo>
++#include <QCache>
++#include <QCoreApplication>
++#include <QThread>
+ #include <QMap>
+ #include <QImageReader>
+ #include <QPainter>
+@@ -52,6 +56,9 @@ class BitmapFactoryInstP
+ {
+ public:
+     QMap<std::string, QPixmap> xpmCache;
++    // K-MT: rendered SVG icons by everything the rendering depends on (see pixmapFromSvg); bounded by bytes
++    // (cost = device pixels x 4), the least recently used entries go first
++    QCache<QString, QPixmap> svgCache {8 * 1024 * 1024};
+ 
+     bool useIconTheme;
+     QString externalThemePath;
+@@ -243,6 +250,7 @@ bool BitmapFactoryInst::findPixmapInCache(const char* name, QPixmap& px) const
+ void BitmapFactoryInst::clearCache()
+ {
+     d->xpmCache.clear();
++    d->svgCache.clear();
+ }
+ 
+ void BitmapFactoryInst::reloadExternalThemeSettings()
+@@ -505,11 +513,40 @@ QPixmap BitmapFactoryInst::pixmapFromSvg(
+ {
+     static qreal dpr = getMaximumDPR();
+ 
++    // K-MT: the same icon is asked for again and again (e.g. the overlay of every App::Link on every update:
++    // 4 of 31 main-thread samples of an XY-table recompute were finding and parsing the same SVG file). Cached are
++    // only icons: names that resolve through Qt resources, the 'icons' search paths or the external theme, up to
++    // 128 x 128, on the GUI thread, never an empty result. A plain file path (an absolute path or a file that exists
++    // under the given name, e.g. the included file of an image plane, whose contents change under the same path)
++    // is read every time, as before. The key holds everything else the pixels depend on: the size, the colour map,
++    // the device pixel ratio, the search paths and the external theme settings - a change of any of them yields a
++    // new entry, never a stale one.
++    QString fn = QString::fromUtf8(name);
++    const bool fileExists = QFile(fn).exists();
++    const bool resourceName = fn.startsWith(QLatin1Char(':')) || fn.startsWith(QLatin1String("icons:"));
++    const bool plainPath = !resourceName && (fileExists || QDir::isAbsolutePath(fn));
++    const bool useCache = !plainPath && size.width() <= 128 && size.height() <= 128
++        && QCoreApplication::instance() && QThread::currentThread() == QCoreApplication::instance()->thread();
++    QString cacheKey;
++    if (useCache) {
++        cacheKey = fn;
++        cacheKey += QStringLiteral("|%1x%2|%3|").arg(size.width(), 0, 'g', 17).arg(size.height(), 0, 'g', 17).arg(dpr, 0, 'g', 17);
++        for (const auto& colorToColor : colorMapping) {
++            cacheKey += QStringLiteral("%1>%2,").arg(colorToColor.first).arg(colorToColor.second);
++        }
++        cacheKey += QStringLiteral("|%1%2|").arg(int(d->externalThemeEnabled)).arg(int(d->preferExternal));
++        cacheKey += d->externalThemePath;
++        cacheKey += QLatin1Char('|');
++        cacheKey += QDir::searchPaths(QStringLiteral("icons")).join(QLatin1Char(';'));
++        if (const QPixmap* cached = d->svgCache.object(cacheKey)) {
++            return *cached;
++        }
++    }
++
+     // If an absolute path is given
+     QPixmap icon;
+     QString iconPath;
+-    QString fn = QString::fromUtf8(name);
+-    if (QFile(fn).exists()) {
++    if (fileExists) {
+         iconPath = fn;
+     }
+ 
+@@ -549,6 +586,9 @@ QPixmap BitmapFactoryInst::pixmapFromSvg(
+         icon.setDevicePixelRatio(dpr);
+     }
+ 
++    if (useCache && !icon.isNull()) {
++        d->svgCache.insert(cacheKey, new QPixmap(icon), qsizetype(icon.width()) * icon.height() * 4);
++    }
+     return icon;
+ }
+ 
+diff --git a/src/Gui/CommandView.cpp b/src/Gui/CommandView.cpp
+index c5b0d4f13beab81fc7d54a5656b5d63b41d7e0ff..82c0fd390c325b4e0764432ea8f7561b3a74aa95 100644
+--- a/src/Gui/CommandView.cpp
++++ b/src/Gui/CommandView.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2002 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -94,6 +95,7 @@
+ #include "View3DInventorViewer.h"
+ #include "ViewParams.h"
+ #include "ViewProviderGeometryObject.h"
++#include "VisibilityTransaction.h"
+ #include "WaitCursor.h"
+ 
+ using namespace Gui;
+@@ -134,6 +136,84 @@ public:
+         }
+     }
+ };
++
++// Documents a visibility change of the current selection can touch: the selected object's, and
++// those of the sub-object and its parent the selection resolves to (a link to another document).
++std::vector<App::Document*> selectionDocuments()
++{
++    std::vector<App::Document*> docs;
++    for (const auto& sel : Selection().getCompleteSelection(ResolveMode::NoResolve)) {
++        if (!sel.pObject || !sel.pObject->isAttachedToDocument()) {
++            continue;
++        }
++        docs.push_back(sel.pObject->getDocument());
++        App::DocumentObject* parent = nullptr;
++        std::string element;
++        auto obj = sel.pObject->resolve(sel.SubName, &parent, &element);
++        if (obj && obj->isAttachedToDocument()) {
++            docs.push_back(obj->getDocument());
++        }
++        if (parent && parent->isAttachedToDocument()) {
++            docs.push_back(parent->getDocument());
++        }
++    }
++    return docs;
++}
++
++// Whether showing (@a show) or hiding the current selection changes anything (the element
++// visibility for a sub-object its parent handles, the view provider's otherwise).
++bool selectionChanges(bool show)
++{
++    for (const auto& sel : Selection().getCompleteSelection(ResolveMode::NoResolve)) {
++        if (!sel.pObject || !sel.pObject->isAttachedToDocument()) {
++            continue;
++        }
++        App::DocumentObject* parent = nullptr;
++        std::string element;
++        auto obj = sel.pObject->resolve(sel.SubName, &parent, &element);
++        if (!obj || !obj->isAttachedToDocument()) {
++            continue;
++        }
++        if (parent) {
++            int vis = parent->isElementVisible(element.c_str());
++            if (vis >= 0) {
++                if ((vis > 0) != show) {
++                    return true;
++                }
++                continue;
++            }
++        }
++        auto vp = Application::Instance->getViewProvider(obj);
++        if (vp && vp->isShow() != show) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Whether showing (@a show) or hiding all objects of the active document changes anything.
++bool documentChanges(bool show)
++{
++    Gui::Document* doc = Application::Instance->activeDocument();
++    if (!doc) {
++        return false;
++    }
++    for (auto obj : doc->getDocument()->getObjects()) {
++        if (doc->isShow(obj->getNameInDocument()) != show) {
++            return true;
++        }
++    }
++    return false;
++}
++
++std::vector<App::Document*> activeDocument()
++{
++    std::vector<App::Document*> docs;
++    if (auto doc = App::GetApplication().getActiveDocument()) {
++        docs.push_back(doc);
++    }
++    return docs;
++}
+ }  // namespace
+ 
+ //++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+@@ -980,6 +1060,14 @@ StdCmdToggleVisibility::StdCmdToggleVisibility()
+ void StdCmdToggleVisibility::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    if (VisibilityTransaction::enabled()) {
++        VisibilityTransaction transaction(
++            QT_TRANSLATE_NOOP("Command", "Toggle Visibility"),
++            selectionDocuments()
++        );
++        Selection().setVisible(SelectionSingleton::VisToggle);
++        return;
++    }
+     TransactionView transaction(
+         getActiveGuiDocument(),
+         QT_TRANSLATE_NOOP("Command", "Toggle Visibility")
+@@ -1187,6 +1275,11 @@ StdCmdShowSelection::StdCmdShowSelection()
+ void StdCmdShowSelection::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    VisibilityTransaction transaction(
++        QT_TRANSLATE_NOOP("Command", "Show Selection"),
++        selectionDocuments(),
++        selectionChanges(true)
++    );
+     Selection().setVisible(SelectionSingleton::VisShow);
+ }
+ 
+@@ -1215,6 +1308,11 @@ StdCmdHideSelection::StdCmdHideSelection()
+ void StdCmdHideSelection::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    VisibilityTransaction transaction(
++        QT_TRANSLATE_NOOP("Command", "Hide Selection"),
++        selectionDocuments(),
++        selectionChanges(false)
++    );
+     Selection().setVisible(SelectionSingleton::VisHide);
+ }
+ 
+@@ -1287,6 +1385,7 @@ StdCmdToggleObjects::StdCmdToggleObjects()
+ void StdCmdToggleObjects::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    VisibilityTransaction transaction(QT_TRANSLATE_NOOP("Command", "Toggle All Objects"), activeDocument());
+     // go through active document
+     Gui::Document* doc = Application::Instance->activeDocument();
+     App::Document* app = doc->getDocument();
+@@ -1339,6 +1438,11 @@ StdCmdShowObjects::StdCmdShowObjects()
+ void StdCmdShowObjects::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    VisibilityTransaction transaction(
++        QT_TRANSLATE_NOOP("Command", "Show All Objects"),
++        activeDocument(),
++        documentChanges(true)
++    );
+     // go through active document
+     Gui::Document* doc = Application::Instance->activeDocument();
+     App::Document* app = doc->getDocument();
+@@ -1381,6 +1485,11 @@ StdCmdHideObjects::StdCmdHideObjects()
+ void StdCmdHideObjects::activated(int iMsg)
+ {
+     Q_UNUSED(iMsg);
++    VisibilityTransaction transaction(
++        QT_TRANSLATE_NOOP("Command", "Hide All Objects"),
++        activeDocument(),
++        documentChanges(false)
++    );
+     // go through active document
+     Gui::Document* doc = Application::Instance->activeDocument();
+     App::Document* app = doc->getDocument();
+diff --git a/src/Gui/Document.cpp b/src/Gui/Document.cpp
+index 946fd33ad89ea51cd32c6e15d2834c11283df44e..3028daeb92f675fe8e2d4c1573bdebd2f11c0a8a 100644
+--- a/src/Gui/Document.cpp
++++ b/src/Gui/Document.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2004 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -42,12 +43,14 @@
+ 
+ #include <App/AutoTransaction.h>
+ #include <App/Document.h>
++#include <App/DocumentCopy.h>
+ #include <App/DocumentObject.h>
+ #include <App/DocumentObjectGroup.h>
+ #include <App/Transactions.h>
+ #include <App/ElementNamingUtils.h>
+ #include <Base/Console.h>
+ #include <Base/Exception.h>
++#include <Base/FileInfo.h>
+ #include <Base/Matrix.h>
+ #include <Base/Reader.h>
+ #include <Base/Writer.h>
+@@ -127,6 +130,7 @@ struct DocumentP
+     Connection connectRenObject;
+     AdvancedConnection connectActObject;
+     Connection connectSaveDocument;
++    Connection connectFinishSaveDocument;
+     Connection connectRestDocument;
+     Connection connectStartLoadDocument;
+     Connection connectFinishLoadDocument;
+@@ -500,6 +504,21 @@ Document::Document(App::Document* pcDocument, Application* app)
+     d->connectSaveDocument = pcDocument->signalSaveDocument.connect(
+         std::bind(&Gui::Document::Save, this, sp::_1)
+     );
++    // The modified flag lives here, not in App::Document, so every successful save of the
++    // document into its own file must reset it, whoever started the save: Std_Save/Std_SaveAs,
++    // App.Document.save()/saveAs() from a macro or script, FreeCAD.saveDocument(). The Gui save
++    // commands reset it themselves after the save; the App paths never did, so the document
++    // stayed "modified" and closing it asked to save unchanged data. App::Document::saveToFile()
++    // emits signalFinishSave only after the file is written. saveCopy() writes another file
++    // (its name differs from FileName by construction), so the document keeps its flag;
++    // recovery snapshots do not emit this signal at all.
++    d->connectFinishSaveDocument = pcDocument->signalFinishSave.connect(
++        [this](const App::Document& doc, const std::string& filename) {
++            if (&doc == d->_pcDocument && filename == doc.FileName.getStrValue()) {
++                setModified(false);
++            }
++        }
++    );
+     d->connectRestDocument = pcDocument->signalRestoreDocument.connect(
+         std::bind(&Gui::Document::Restore, this, sp::_1)
+     );
+@@ -583,6 +602,7 @@ Document::~Document()
+     d->connectRenObject.disconnect();
+     d->connectActObject.disconnect();
+     d->connectSaveDocument.disconnect();
++    d->connectFinishSaveDocument.disconnect();
+     d->connectRestDocument.disconnect();
+     d->connectStartLoadDocument.disconnect();
+     d->connectFinishLoadDocument.disconnect();
+@@ -1923,7 +1943,12 @@ void Document::Save(Base::Writer& writer) const
+         ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+             "User parameter:BaseApp/Preferences/Document"
+         );
+-        if (hGrp->GetBool("SaveThumbnail", true)) {
++        // CPP-CUTFAST: a document written for a copy made in memory (App::DocumentCopy) gets no
++        // thumbnail: nobody reads it (the copy takes the thumbnail of this file when it is saved,
++        // below), and with a 3D view it would be rendered for nothing
++        const bool forCopy = App::DocumentCopy::isWriting()
++            && writer.getMode(App::DocumentCopy::writerMode());
++        if (!forCopy && hGrp->GetBool("SaveThumbnail", true)) {
+             int size = hGrp->GetInt("ThumbnailSize", 256);
+             size = Base::clamp<int>(size, 64, 512);
+             std::list<MDIView*> mdi = getMDIViews();
+@@ -1936,7 +1961,16 @@ void Document::Save(Base::Writer& writer) const
+                 }
+             }
+ 
+-            d->thumb.setFileName(d->_pcDocument->FileName.getValue());
++            // A copy made in memory has no file of its own until its first save: without a 3D view
++            // its thumbnail is then the one of the file it was copied from, as for a copy of that file
++            std::string thumbFile = d->_pcDocument->FileName.getValue();
++            if (!view && !Base::FileInfo(thumbFile).exists()) {
++                const std::string origin = App::DocumentCopy::originOf(d->_pcDocument);
++                if (!origin.empty()) {
++                    thumbFile = origin;
++                }
++            }
++            d->thumb.setFileName(thumbFile.c_str());
+             d->thumb.setSize(size);
+             d->thumb.setViewer(view);
+             d->thumb.Save(writer);
+diff --git a/src/Gui/DocumentObserverPython.cpp b/src/Gui/DocumentObserverPython.cpp
+index 426aed9210dc62eb9d83d4aeaaa3b53138aa6a1c..dd1b109f9ca9978a8a64ac91fc0add903e6f0d68 100644
+--- a/src/Gui/DocumentObserverPython.cpp
++++ b/src/Gui/DocumentObserverPython.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2018 Stefan Tröger <stefantroeger@gmx.net>              *
+  *                                                                         *
+@@ -34,6 +35,26 @@ namespace sp = std::placeholders;
+ 
+ std::vector<DocumentObserverPython*> DocumentObserverPython::_instances;
+ 
++namespace
++{
++// A document view provider is attached to its object right after it is constructed
++// (Gui::Document::slotNewObject: createInstance() then attach()). Before that it is still being
++// constructed: base-class constructors already set properties (e.g. Selectable in
++// ViewProviderGeometryObject), and every such change is signalled. Handing the view provider to
++// Python at that point calls getPyObject() while only a base class is constructed, so the base
++// class's wrapper (e.g. ViewProviderGeometryObjectPy) is created and cached in pyViewObject for the
++// whole life of the view provider: its own Python API (ViewProviderAssembly.isInEditMode,
++// ViewProviderPartExt, PartDesign ViewProvider, Mesh, FEM ...) is lost. The property-name lookup
++// for the observer also merges the property table of the class under construction, so a
++// constructor that adds a property after such a signal throws "Cannot add static property"
++// (ViewProviderFemMesh). Python observers therefore see a view provider only once it is attached.
++bool isUnderConstruction(const Gui::ViewProvider& vp)
++{
++    return vp.isDerivedFrom<ViewProviderDocumentObject>()
++        && !static_cast<const ViewProviderDocumentObject&>(vp).getObject();
++}
++}  // namespace
++
+ void DocumentObserverPython::addObserver(const Py::Object& obj)
+ {
+     _instances.push_back(new DocumentObserverPython(obj));
+@@ -196,6 +217,9 @@ void DocumentObserverPython::slotBeforeChangeObject(
+     const App::Property& Prop
+ )
+ {
++    if (isUnderConstruction(Obj)) {
++        return;
++    }
+     Base::PyGILStateLocker lock;
+     try {
+         Py::Tuple args(2);
+@@ -216,6 +240,9 @@ void DocumentObserverPython::slotBeforeChangeObject(
+ 
+ void DocumentObserverPython::slotChangedObject(const Gui::ViewProvider& Obj, const App::Property& Prop)
+ {
++    if (isUnderConstruction(Obj)) {
++        return;
++    }
+     Base::PyGILStateLocker lock;
+     try {
+         Py::Tuple args(2);
+diff --git a/src/Gui/ManualAlignment.cpp b/src/Gui/ManualAlignment.cpp
+index 339bdb34101b4921b36d31b0c193ec06104f5674..498aada1941a07865dbe8894c8465de8899072aa 100644
+--- a/src/Gui/ManualAlignment.cpp
++++ b/src/Gui/ManualAlignment.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2012 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+  *                                                                         *
+@@ -939,6 +940,10 @@ void ManualAlignment::closeViewer()
+     if (!myViewer) {
+         return;
+     }
++    // Selection observers remain connected until deferred QWidget deletion.
++    // Release their document immediately, before it can be destroyed.
++    myViewer->getViewer(0)->setDocument(nullptr);
++    myViewer->getViewer(1)->setDocument(nullptr);
+     // Close the viewer
+     if (myViewer->parentWidget()) {
+         myViewer->parentWidget()->deleteLater();
+@@ -1247,7 +1252,7 @@ SoNode* ManualAlignment::pickedPointsSubGraph(const SbVec3f& p, const SbVec3f& n
+ void ManualAlignment::slotDeletedDocument(const Gui::Document& Doc)
+ {
+     if (&Doc == this->myDocument) {
+-        reset();
++        cancel();
+     }
+ }
+ 
+diff --git a/src/Gui/Navigation/NavigationAnimator.cpp b/src/Gui/Navigation/NavigationAnimator.cpp
+index 23508f3f32ce47133e0b7033e9f11298d89b335e..ccaf345211be033a1d1dc70983138fafc2366cee 100644
+--- a/src/Gui/Navigation/NavigationAnimator.cpp
++++ b/src/Gui/Navigation/NavigationAnimator.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2023 Bas Ruigrok (Rexbas) <Rexbas@proton.me>             *
+@@ -91,6 +92,25 @@ void NavigationAnimator::stop()
+     }
+ }
+ 
++/**
++ * @brief Brings a running finite animation to its end state at once, as if its time had run out
++ *
++ * The last update and onStop(true) run as at a normal end (exact target pose, finished and
++ * completed signals). An infinite animation (spinning) has no end state and keeps running.
++ */
++void NavigationAnimator::finish()
++{
++    if (!activeAnimation || activeAnimation->state() != QAbstractAnimation::State::Running) {
++        return;
++    }
++    if (activeAnimation->loopCount() < 0 || activeAnimation->totalDuration() < 0) {
++        return;
++    }
++    // Reaching the end emits finished(), whose handler resets activeAnimation: keep the object alive
++    const std::shared_ptr<NavigationAnimation> animation = activeAnimation;
++    animation->setCurrentTime(animation->totalDuration());
++}
++
+ /**
+  * @return Whether or not an animation is active
+  */
+diff --git a/src/Gui/Navigation/NavigationAnimator.h b/src/Gui/Navigation/NavigationAnimator.h
+index f208561a0145d5a63a55287a203653385acf1754..7500b2b491c9c5c1c1dd7a2963532a3b7669d62f 100644
+--- a/src/Gui/Navigation/NavigationAnimator.h
++++ b/src/Gui/Navigation/NavigationAnimator.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2023 Bas Ruigrok (Rexbas) <Rexbas@proton.me>             *
+@@ -41,6 +42,7 @@ public:
+     void start(const std::shared_ptr<NavigationAnimation>& animation);
+     bool startAndWait(const std::shared_ptr<NavigationAnimation>& animation);
+     void stop();
++    void finish();
+     bool isAnimating() const;
+ 
+ private:
+diff --git a/src/Gui/Navigation/NavigationStyle.cpp b/src/Gui/Navigation/NavigationStyle.cpp
+index e3af0920e612a00847107de099006da795e8afbe..fc015cc63d9c7262e4128490f8a6f6b15143c0f5 100644
+--- a/src/Gui/Navigation/NavigationStyle.cpp
++++ b/src/Gui/Navigation/NavigationStyle.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2008 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+  *                                                                         *
+@@ -646,6 +647,7 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::setCameraOrientation(
+     }
+ 
+     animator->stop();
++    viewer->endSeek(false);
+ 
+     const SbVec3f focalPoint = viewer->getFocalPoint();
+     SbVec3f translation(0, 0, 0);
+@@ -691,6 +693,7 @@ std::shared_ptr<NavigationAnimation> NavigationStyle::translateCamera(const SbVe
+     }
+ 
+     animator->stop();
++    viewer->endSeek(false);
+ 
+     // Start an animation and return it
+     if (isAnimationEnabled()) {
+@@ -1800,6 +1803,13 @@ void NavigationStyle::setOrientationLocked(const SbBool enable)
+ 
+ void NavigationStyle::startAnimating(const std::shared_ptr<NavigationAnimation>& animation, bool wait) const
+ {
++    // A seek still under way writes the camera pose absolutely on every step: it would undo this
++    // animation and, at its end (setSeekMode(false)), stop it. The new motion replaces it, as it
++    // replaces a running animation (NavigationAnimator::start stops that where it is).
++    if (viewer) {
++        viewer->endSeek(false);
++    }
++
+     if (wait) {
+         animator->startAndWait(animation);
+     }
+@@ -1813,6 +1823,18 @@ void NavigationStyle::stopAnimating() const
+     animator->stop();
+ }
+ 
++/**
++ * @brief Brings a running camera animation (view orientation, translation) to its end pose at once
++ *
++ * For callers that place the camera absolutely from its current pose (fit all, fit selection):
++ * a FixedTimeAnimation left running rotates the camera about its own rotation centre after the new
++ * placement and moves the fitted view away. Spinning is left running.
++ */
++void NavigationStyle::finishAnimating() const
++{
++    animator->finish();
++}
++
+ void NavigationStyle::setSensitivity(float val)
+ {
+     this->sensitivity = val;
+diff --git a/src/Gui/Navigation/NavigationStyle.h b/src/Gui/Navigation/NavigationStyle.h
+index 896ae90fc63d7743183eaca61bd4d6f89ff8ecbb..bf1a84160dbb6ea8fbd12d48a17ba5c0b0402040 100644
+--- a/src/Gui/Navigation/NavigationStyle.h
++++ b/src/Gui/Navigation/NavigationStyle.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2008 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+  *                                                                         *
+@@ -208,6 +209,7 @@ public:
+ 
+     void startAnimating(const std::shared_ptr<NavigationAnimation>& animation, bool wait = false) const;
+     void stopAnimating() const;
++    void finishAnimating() const;
+ 
+     void setSensitivity(float);
+     float getSensitivity() const;
+diff --git a/src/Gui/ProgressBar.cpp b/src/Gui/ProgressBar.cpp
+index fe9ca4e25029808db734ee61aa25c253632f6d41..aa570f6e1ae29b74b72f94e13e1783a19c0eca15 100644
+--- a/src/Gui/ProgressBar.cpp
++++ b/src/Gui/ProgressBar.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2004 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+  *                                                                         *
+@@ -85,6 +86,64 @@ struct ProgressBarPrivate
+         return false;
+     }
+ };
++
++/** The progress bar's event pump. A progress update can come from inside an event that an earlier pump delivered
++ * (a timer or a queued call that starts more kernel work, which reports progress again); pumping once more there
++ * would run arbitrary handlers ever deeper inside unfinished work. Only the outermost pump runs; a nested update
++ * still paints the bar (see setValue). After FreeCAD PR 32553 (issue 31457); the single pass of every pending
++ * event is kept as it was, so the window stays exactly as responsive as before. */
++static void pumpEvents()
++{
++    static bool inPump = false;
++    if (inPump) {
++        return;
++    }
++    inPump = true;
++    struct Reset
++    {
++        ~Reset()
++        {
++            inPump = false;
++        }
++    } reset;
++    qApp->processEvents();
++}
++
++/** User input that must not reach the application while an operation runs (handled in the main thread). */
++static bool isUserInput(QEvent::Type type)
++{
++    switch (type) {
++        case QEvent::KeyRelease:
++        case QEvent::Enter:
++        case QEvent::Leave:
++        case QEvent::MouseButtonDblClick:
++        case QEvent::MouseButtonRelease:
++        case QEvent::MouseMove:
++        case QEvent::NativeGesture:
++        case QEvent::ContextMenu:
++        // not filtered before; they reach the views and widgets just as a click does
++        case QEvent::Wheel:
++        case QEvent::HoverEnter:
++        case QEvent::HoverMove:
++        case QEvent::HoverLeave:
++        case QEvent::TabletPress:
++        case QEvent::TabletMove:
++        case QEvent::TabletRelease:
++        case QEvent::TouchBegin:
++        case QEvent::TouchUpdate:
++        case QEvent::TouchEnd:
++        case QEvent::TouchCancel:
++        case QEvent::Gesture:
++        case QEvent::GestureOverride:
++        case QEvent::Shortcut:
++        case QEvent::DragEnter:
++        case QEvent::DragMove:
++        case QEvent::Drop:
++            return true;
++        default:
++            return false;
++    }
++}
+ }  // namespace Gui
+ 
+ SequencerBar* SequencerBar::_pclSingleton = nullptr;
+@@ -185,7 +244,7 @@ void SequencerBar::checkAbort()
+             return;
+         }
+         d->checkAbortTime.restart();
+-        qApp->processEvents();
++        pumpEvents();
+         return;
+     }
+     // restore cursor
+@@ -272,7 +331,11 @@ void SequencerBar::setValue(int step)
+             }
+             else {
+                 d->bar->setValueEx(d->bar->value() + 1);
+-                qApp->processEvents();
++                if (d->bar->isVisible()) {
++                    d->bar->repaint();
++                }
++                d->bar->resetObserveEventFilter();
++                pumpEvents();
+             }
+         }
+     }
+@@ -296,9 +359,10 @@ void SequencerBar::setValue(int step)
+                 d->bar->setValueEx(step);
+                 if (d->bar->isVisible()) {
+                     showRemainingTime();
++                    d->bar->repaint();
+                 }
+                 d->bar->resetObserveEventFilter();
+-                qApp->processEvents();
++                pumpEvents();
+             }
+         }
+     }
+@@ -665,16 +729,11 @@ bool ProgressBar::eventFilter(QObject* o, QEvent* e)
+                 return true;
+             } break;
+ 
+-            // ignore all these events
+-            case QEvent::KeyRelease:
+-            case QEvent::Enter:
+-            case QEvent::Leave:
+-            case QEvent::MouseButtonDblClick:
+-            case QEvent::MouseButtonRelease:
+-            case QEvent::MouseMove:
+-            case QEvent::NativeGesture:
+-            case QEvent::ContextMenu: {
++            // a key bound to a shortcut is first offered to the focus widget: accept the offer, so no command
++            // runs and the key comes as a KeyPress (Esc cancels, others are dropped above)
++            case QEvent::ShortcutOverride: {
+                 if (!d->isModalDialog(o)) {
++                    e->accept();
+                     return true;
+                 }
+             } break;
+@@ -698,6 +757,10 @@ bool ProgressBar::eventFilter(QObject* o, QEvent* e)
+             } break;
+ 
+             default: {
++                // ignore all other user input
++                if (isUserInput(e->type()) && !d->isModalDialog(o)) {
++                    return true;
++                }
+             } break;
+         }
+ 
+diff --git a/src/Gui/Quarter/QuarterWidget.cpp b/src/Gui/Quarter/QuarterWidget.cpp
+index a301acedd015e5734c8689366a42760e0daf4c72..5123cfe98b879c00d5c9a5bea03552347552d7f1 100644
+--- a/src/Gui/Quarter/QuarterWidget.cpp
++++ b/src/Gui/Quarter/QuarterWidget.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-3-Clause AND LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: Kongsberg Oil & Gas Technologies AS
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -65,6 +66,7 @@
+ #include <QOpenGLWidget>
+ #include <QPaintEvent>
+ #include <QResizeEvent>
++#include <QScopeGuard>
+ #include <QWindow>
+ 
+ #include <Inventor/C/basic.h>
+@@ -838,6 +840,11 @@ void QuarterWidget::paintEvent(QPaintEvent* event)
+ {
+     ZoneScoped;
+ 
++    // For the frame counter (QuarterWidgetP::takeFrameActivity): was this frame asked for? A request
++    // made while the frame is painted is satisfied by it, whichever way the paint ends.
++    PRIVATE(this)->framerequested = PRIVATE(this)->redrawrequested;
++    auto requestsSatisfied = qScopeGuard([this] { PRIVATE(this)->redrawrequested = false; });
++
+     if (updateDevicePixelRatio()) {
+         qreal dev_pix_ratio = devicePixelRatio();
+         int width = static_cast<int>(dev_pix_ratio * this->width());
+diff --git a/src/Gui/Quarter/QuarterWidgetP.cpp b/src/Gui/Quarter/QuarterWidgetP.cpp
+index c428fd023a10cde64100a9712d38877b52a97b3b..a466e4a5f1751a22ab5c4be3dc49d5b9163850b6 100644
+--- a/src/Gui/Quarter/QuarterWidgetP.cpp
++++ b/src/Gui/Quarter/QuarterWidgetP.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /**************************************************************************\
+  * Copyright (c) Kongsberg Oil & Gas Technologies AS
+  * All rights reserved.
+@@ -41,6 +42,7 @@
+ #include <algorithm>
+ #include <cmath>
+ 
++#include <QAbstractEventDispatcher>
+ #include <QActionGroup>
+ #include <QApplication>
+ #include <QCursor>
+@@ -107,10 +109,15 @@ QuarterWidgetP::QuarterWidgetP(QuarterWidget * masterptr, const QOpenGLWidget *
+ #ifdef HAVE_SPACENAV_LIB // fixes #0001970
+   qApp->setEventFilter(QuarterWidgetP::nativeEventFilter);
+ #endif
++
++  this->watchEventLoopIdle();
+ }
+ 
+ QuarterWidgetP::~QuarterWidgetP()
+ {
++  QObject::disconnect(this->abouttoblockconnection);
++  QObject::disconnect(this->awakeconnection);
++
+   // The timer is a child of the master widget and would outlive this object,
+   // so make sure it can no longer fire into the callback below.
+   delete this->redrawtimer;
+@@ -180,6 +187,9 @@ QuarterWidgetP::setMaxFrameRate(int fps)
+ void
+ QuarterWidgetP::requestRedraw()
+ {
++  // A redraw is outstanding until the frame is painted (QuarterWidget::paintEvent; the frame counter).
++  this->redrawrequested = true;
++
+   const int wait = this->millisecondsUntilNextFrame();
+   if (wait == 0) {
+     this->issueRedraw();
+@@ -223,6 +233,72 @@ QuarterWidgetP::frameRendered()
+   this->redrawdeferred = false;
+ }
+ 
++/*!
++  Measures how long this widget was idle before each frame, from the event loop's own state: the
++  GUI thread's event dispatcher announces when it is about to block waiting for events and when it
++  wakes up. Blocked time is idle unless the frame rate limit is holding back a requested frame of
++  this widget (requestRedraw() deferred it; the timer issues it): that wait is the viewer's own
++  frame pacing. Busy time (event handlers, recomputes, other widgets' frames) never blocks the loop
++  and so is never idle. A redraw that was issued but cannot be painted (a hidden or covered tab of
++  the MDI area, a minimized window) no longer makes the time until the widget is shown again a wait
++  for a frame; Qt's own delivery of an issued paint to a shown widget blocks for at most a display
++  refresh, far below the motion gap of the frame counter.
++*/
++void
++QuarterWidgetP::watchEventLoopIdle()
++{
++  QAbstractEventDispatcher * dispatcher = QAbstractEventDispatcher::instance(this->master->thread());
++  if (!dispatcher) {
++    return;
++  }
++  this->idleclock.start();
++  this->abouttoblockconnection = QObject::connect(
++    dispatcher, &QAbstractEventDispatcher::aboutToBlock, this->master, [this] {
++      // Only the frame rate limit's own wait for a requested frame is not idle (see above)
++      if (!this->redrawrequested || !this->redrawdeferred) {
++        this->blockstart = this->idleclock.nsecsElapsed();
++      }
++    });
++  this->awakeconnection = QObject::connect(
++    dispatcher, &QAbstractEventDispatcher::awake, this->master, [this] {
++      if (this->blockstart >= 0) {
++        this->idleseconds += double(this->idleclock.nsecsElapsed() - this->blockstart) * 1e-9;
++        this->blockstart = -1;
++      }
++    });
++}
++
++/*!
++  The frame counter's cadence state (SoQTQuarterAdaptor::addFrametime). Kept here: the adaptor's
++  class layout is exported.
++*/
++QuarterWidgetP::FrameCadence &
++QuarterWidgetP::frameCadence(const QuarterWidget * widget)
++{
++  return widget->pimpl->framecadence;
++}
++
++/*!
++  For SoQTQuarterAdaptor's frame counter, after each paint: returns whether a redraw was requested
++  before the paint (QuarterWidget::paintEvent) - a paint without a request (expose, resize, a child
++  widget's update, the same frame painted again) repaints what is already shown and is not a new
++  frame - and, for a requested frame, the idle time before it (see watchEventLoopIdle()); then
++  starts a new count. After a paint without a request nothing is reset: the idle time keeps adding
++  up to the next frame.
++*/
++bool
++QuarterWidgetP::takeFrameActivity(const QuarterWidget * widget, double & idleseconds)
++{
++  QuarterWidgetP * self = widget->pimpl;
++  if (!self->framerequested) {
++    return false;
++  }
++  idleseconds = self->idleseconds;
++  self->idleseconds = 0.0;
++  self->framerequested = false;
++  return true;
++}
++
+ SoCamera *
+ QuarterWidgetP::searchForCamera(SoNode * root)
+ {
+diff --git a/src/Gui/Quarter/QuarterWidgetP.h b/src/Gui/Quarter/QuarterWidgetP.h
+index 5abefb3b94c99d40355e645fdc37876b1b3fd72d..d980408c8d280b6d5ed2a392862a8365b2c20204 100644
+--- a/src/Gui/Quarter/QuarterWidgetP.h
++++ b/src/Gui/Quarter/QuarterWidgetP.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ #pragma once
+ 
+ /**************************************************************************\
+@@ -35,6 +36,7 @@
+ #include <Inventor/SbBasic.h>
+ #include <QElapsedTimer>
+ #include <QList>
++#include <QMetaObject>
+ #include <QUrl>
+ 
+ class QOpenGLWidget;
+@@ -78,6 +80,29 @@ public:
+   void requestRedraw();
+   void issueRedraw();
+   void frameRendered();
++  static bool takeFrameActivity(const QuarterWidget * widget, double & idleseconds);
++  // The frame counter's cadence state (SoQTQuarterAdaptor::addFrametime); kept here because the
++  // adaptor's class layout is exported
++  struct FrameCadence {
++    // A run: consecutive intervals off the cadence
++    int runintervals {0};      // intervals in the run; 0 = no run
++    double runtime {0.0};      // their total
++    double runshown {0.0};     // time the run's own rate has been shown (its intervals after the first two)
++    double runinterval {0.0};  // the run's cadence (moving average)
++    double runstart {0.0};     // the run began at the end of this frame ...
++    int runstartframe {0};     // ... (the counter's framecount)
++    double lastend {-1.0};     // end of the previous run (or phase boundary) of this cadence; < 0 = none
++    int lastendframe {0};
++    // A stutter: runs that recur and change the rate
++    bool stutter {false};
++    int cycleintervals {0};    // the last cycle (run end to run end): intervals, ...
++    double cycletime {0.0};    // ... duration ...
++    int cyclebase {0};         // ... and intervals outside its run
++    int maxbase {0};           // the stutter's longest base phase ...
++    int maxburst {0};          // ... and longest run, in intervals
++    double shownrate {0.0};    // the rate shown for the stutter
++  };
++  static FrameCadence & frameCadence(const QuarterWidget * widget);
+ 
+   QuarterWidget * const master;
+   SoNode * scene;
+@@ -108,6 +133,20 @@ public:
+   QElapsedTimer timesincelastframe;
+   bool redrawdeferred {false};
+ 
++  // For the frame counter (SoQTQuarterAdaptor::addFrametime): whether a redraw was requested since
++  // the previous frame, and the idle time before it - the time the GUI thread's event loop slept
++  // (blocked waiting for events) except while the frame rate limit held back a requested frame.
++  // Busy time (event handlers, recomputes, other widgets' rendering) and that wait are not idle.
++  bool redrawrequested {false};
++  bool framerequested {false};
++  FrameCadence framecadence;  // see frameCadence()
++  qint64 blockstart {-1};
++  double idleseconds {0.0};
++  QElapsedTimer idleclock;
++  QMetaObject::Connection abouttoblockconnection;
++  QMetaObject::Connection awakeconnection;
++  void watchEventLoopIdle();
++
+   SoScXMLStateMachine * currentStateMachine;
+   qreal device_pixel_ratio;
+ 
+diff --git a/src/Gui/Quarter/SoQTQuarterAdaptor.cpp b/src/Gui/Quarter/SoQTQuarterAdaptor.cpp
+index d4bb870db0a5b2630a004d7ef1a5310d273d1504..95eb9adeddc59d2832e5743306dc631f6d32aade 100644
+--- a/src/Gui/Quarter/SoQTQuarterAdaptor.cpp
++++ b/src/Gui/Quarter/SoQTQuarterAdaptor.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2014 Stefan Tröger <stefantroeger@gmx.net>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -23,6 +24,8 @@
+ 
+ #include <FCConfig.h>
+ 
++#include <algorithm>
++#include <cmath>
+ #include <numbers>
+ 
+ #include <Base/Console.h>
+@@ -56,6 +59,7 @@
+ # endif
+ 
+ #include "SoQTQuarterAdaptor.h"
++#include "QuarterWidgetP.h"
+ 
+ #ifdef BUILD_TRACY_FRAME_PROFILER
+ #include <tracy/Tracy.hpp>
+@@ -471,6 +475,35 @@ void SIM::Coin3D::Quarter::SoQTQuarterAdaptor::seekToPoint(const SbVec3f& scenep
+     interactiveCountInc();
+ }
+ 
++/*!
++  Ends a seek that is still under way (the timed flight of seekToPoint). The seek writes the
++  camera pose absolutely on every step, so another camera motion started or placed while it runs
++  would be overwritten by it. With \a finish the camera takes the seek's end pose first, as at its
++  last step; otherwise it stays where the seek has brought it. A seek started from seek mode ends
++  as at its own end (setSeekMode(false)); a seek started directly by seekToPoint leaves the modes
++  as they are. Nothing happens when no seek runs.
++*/
++void SIM::Coin3D::Quarter::SoQTQuarterAdaptor::endSeek(bool finish)
++{
++    if (!m_seeksensor->isScheduled()) {
++        return;
++    }
++
++    SoCamera* cam = getSoRenderManager()->getCamera();
++    if (finish && cam) {
++        cam->position = m_cameraendposition;
++        cam->orientation = m_cameraendorient;
++    }
++
++    if (m_inseekmode) {
++        this->setSeekMode(false);
++    }
++    else {
++        m_seeksensor->unschedule();
++        interactiveCountDec();
++    }
++}
++
+ void SIM::Coin3D::Quarter::SoQTQuarterAdaptor::setSeekDistance(const float distance)
+ {
+     m_seekdistance = distance;
+@@ -727,35 +760,232 @@ void SIM::Coin3D::Quarter::SoQTQuarterAdaptor::paintEvent(QPaintEvent* event)
+ 
+ void SIM::Coin3D::Quarter::SoQTQuarterAdaptor::resetFrameCounter()
+ {
+-    this->framecount = 0;
++    this->framecount = -1;  // no frame drawn yet: the first frame has no interval
+     this->frametime = 0.0F;
+     this->drawtime = 0.0F;
+     this->starttime = SbTime::getTimeOfDay().getValue();
+     this->framesPerSecond = SbVec2f(0, 0);
+ }
+ 
++/*
++  The frame counter shows the draw time and the frame rate of the frames being drawn, as moving
++  averages (factor FPS_FACTOR) over the frames of the current motion. A frame is a paint that follows
++  a redraw request; other paints repaint what is shown and are not counted.
++
++  A motion ends when the viewer was IDLE before a frame: the GUI event loop slept (had nothing to
++  do) while no redraw of this viewer was requested (or while the viewer could not be drawn), for
++  longer than MOTION_GAP_SECS. The idle time comes from the event loop itself
++  (QuarterWidgetP::takeFrameActivity), so a frame that waited for work - a recompute during a drag,
++  a heavy preselection, a slow render, a stall of the application - is never taken for idle,
++  however long it waited. MOTION_GAP_SECS is the longest idle gap that still joins two frames into
++  one motion. It is the refresh period of the FPS label, LABEL_PERIOD_SECS: frames whose idle gap is
++  shorter than one label refresh fall into what one reading of the label covers, so a steady
++  cadence driven by a timer (the event loop sleeps between the frames: an animation or simulation
++  playback at 4 Hz or more, a turntable macro) stays one motion and shows its rate; a longer gap
++  leaves the label a whole refresh without any frame, and the next frame starts a new motion. The
++  frame counter counts frames, so a limit from motion perception (about 10 Hz) does not apply: a
++  steady 5 Hz cadence is a motion of 5 frames per second. After an idle gap the
++  rate shown stays (the gap is not a frame interval), the draw time shown is that of the frame just
++  drawn, and the next interval starts the averages again.
++
++  Within a motion the frame interval is averaged as before (the CADENCE), except across a change of
++  cadence. The moving average follows a slow-down of the frames (interval x r) within a factor
++  1/FPS_FACTOR after one frame, for any r, but a speed-up (interval / s) only within FPS_FACTOR +
++  (1 - FPS_FACTOR) s, which grows without bound: after a stall or a slow phase the rate would ramp
++  up over many frames. Intervals off the cadence by more than CADENCE_STEP = (1/FPS_FACTOR -
++  FPS_FACTOR) / (1 - FPS_FACTOR) (2.43, where both bounds are equal) form a RUN that is kept apart
++  from the cadence. Its first interval alone says nothing yet: the rate shown is the stock reading
++  of it (the average of it and the cadence), nothing is committed. From its second interval on, a
++  run at its own cadence shows its own rate. The run then
++  - returns to the cadence: it was a burst (a stall of one or several frames, doubled frames). It
++    is left out of the cadence; whether it is part of the rate is decided by the recurrence test
++    below;
++  - becomes READABLE: its own rate has been shown for LABEL_PERIOD_SECS (its intervals after the
++    two that confirm it), the refresh period of the FPS label (View3DInventorViewer, 4 Hz): the label
++    can show it, so it is a cadence of its own (a slow-down, a speed-up) and becomes the cadence. The
++    old cadence's phase ended where the run began: that point counts as a run end (a boundary
++    between phases, see below);
++  - turns irregular (an interval near neither the cadence nor the run): the run and the interval
++    are averaged into the cadence.
++
++  A burst is left out only while it is isolated. When bursts recur (a periodic stutter, a stall of
++  two frames every few frames, random stalls, regular doubled frames), leaving them out would show
++  the rate of the other frames only. So at each run end after the first of a cadence, the rate of
++  the frames since the previous run end (n intervals in T, the run's k intervals of total x
++  included: n / T) is compared with the rate without the run ((n - k) / (T - x)). If they differ by
++  more than ACCURACY (0.2: the accuracy the reading is held to; the frame counter checks'
++  tolerance), the bursts are part of the rate: a STUTTER. Its rate shown is that of its last cycle,
++  n / T, exact for a periodic stutter whatever the length of its bursts. A run no longer than the
++  stutter's longest burst is one of its bursts (the stutter's rate stays shown); a longer run breaks
++  the stutter and is handled as above. Once the frames since the last run end outnumber that cycle's
++  own base phase, the rate shown is the cycle pooled with them (frames / time), and after the
++  stutter's longest base phase and one frame more without a burst, the stutter has ended and the
++  cadence's rate is shown again. A burst that the label could show by itself never forms a stutter:
++  it becomes the cadence first, so alternating phases that last longer than the label period each
++  show their own rate.
++
++  framecount: -1 = no frame yet, 0 = the next interval starts the averages, n > 0 = intervals in
++  the current averages.
++*/
+ SbVec2f SIM::Coin3D::Quarter::SoQTQuarterAdaptor::addFrametime(double starttime)
+ {
+     constexpr const double FPS_FACTOR = 0.7;
+-    constexpr const double FIVE_SECS = 5000.0;
++    constexpr const double CADENCE_STEP = (1.0 / FPS_FACTOR - FPS_FACTOR) / (1.0 - FPS_FACTOR);
++    constexpr const double ACCURACY = 0.2;
++    constexpr const double LABEL_PERIOD_SECS = 0.25;  // View3DInventorViewer::setEnabledFPSCounter
++    constexpr const double MOTION_GAP_SECS = LABEL_PERIOD_SECS;
+     constexpr const float ONE_SEC = 1000.0F;
+ 
+-    this->framecount++;
++    // A paint without a redraw request since the previous frame (expose, resize, a child widget's
++    // update, the same frame painted again) shows no new frame: it is not counted.
++    double idle = 0.0;
++    if (!QuarterWidgetP::takeFrameActivity(this, idle)) {
++        return this->framesPerSecond;
++    }
+ 
+-    double timeofday = SbTime::getTimeOfDay().getValue();
++    const double timeofday = SbTime::getTimeOfDay().getValue();
+ 
+     // draw time is the actual time spent on rendering
+-    double drawtime = timeofday - starttime;
+-    this->drawtime = (drawtime*FPS_FACTOR) + this->drawtime*(1.0 - FPS_FACTOR);
+-
+-    // frame time is the time spent since the last frame. There could an
+-    // indefinite pause between the last frame because the scene is not
+-    // changing. So we limit the skew to 5 second.
+-    double frametime = std::min(timeofday-this->starttime, std::max(drawtime, FIVE_SECS));
+-    this->frametime = (frametime*FPS_FACTOR) + this->frametime*(1.0 - FPS_FACTOR);
++    const double drawtime = timeofday - starttime;
+ 
++    // frame time is the time since the previous frame
++    const double interval = timeofday - this->starttime;
+     this->starttime = timeofday;
+-    return {ONE_SEC * float(this->drawtime), 1.0F / float(this->frametime)};
++
++    QuarterWidgetP::FrameCadence& cadence = QuarterWidgetP::frameCadence(this);
++    if (this->framecount < 0 || idle > MOTION_GAP_SECS) {
++        this->framecount = 0;
++        cadence = QuarterWidgetP::FrameCadence();
++        this->drawtime = drawtime;
++        // the rate stays (the gap is no frame interval); the draw time is this frame's
++        return {ONE_SEC * float(this->drawtime), this->framesPerSecond[1]};
++    }
++
++    const auto closeTo = [](double value, double reference) {
++        return value * CADENCE_STEP >= reference && value <= reference * CADENCE_STEP;
++    };
++    const auto average = [](double value, double previous) {
++        return (value*FPS_FACTOR) + previous*(1.0 - FPS_FACTOR);
++    };
++
++    this->framecount++;
++    this->drawtime = average(drawtime, this->drawtime);
++    const float ms = ONE_SEC * float(this->drawtime);
++    if (this->framecount == 1) {
++        this->frametime = interval;
++        if (this->frametime <= 0.0) {
++            return {ms, this->framesPerSecond[1]};
++        }
++        return {ms, 1.0F / float(this->frametime)};
++    }
++
++    double rate = -1.0;  // < 0: the cadence's
++    if (cadence.runintervals == 0) {
++        if (closeTo(interval, this->frametime)) {
++            this->frametime = average(interval, this->frametime);
++        }
++        else {
++            // a run starts; one interval says nothing yet: the stock reading of it, nothing committed
++            cadence.runintervals = 1;
++            cadence.runtime = interval;
++            cadence.runshown = 0.0;
++            cadence.runinterval = interval;
++            cadence.runstart = timeofday - interval;
++            cadence.runstartframe = this->framecount - 1;
++            rate = 1.0 / average(interval, this->frametime);
++        }
++    }
++    else if (closeTo(interval, this->frametime)) {
++        // back to the cadence: the run was a burst, left out of the cadence; recurrence test (above)
++        const double runend = timeofday - interval;
++        const int runendframe = this->framecount - 1;
++        if (cadence.lastend >= 0.0) {
++            const double span = runend - cadence.lastend;
++            const int intervals = runendframe - cadence.lastendframe;
++            const int k = cadence.runintervals;
++            const double x = cadence.runtime;
++            bool recurs = false;
++            if (intervals > k && span > x) {
++                const double with = double(intervals) / span;
++                const double without = double(intervals - k) / (span - x);
++                recurs = std::abs(without / with - 1.0) > ACCURACY;
++            }
++            if (!recurs) {
++                cadence.stutter = false;
++            }
++            else {
++                if (cadence.stutter) {
++                    cadence.maxbase = std::max(cadence.maxbase, intervals - k);
++                    cadence.maxburst = std::max(cadence.maxburst, k);
++                }
++                else {
++                    cadence.maxbase = intervals - k;
++                    cadence.maxburst = k;
++                }
++                cadence.stutter = true;
++                cadence.cycleintervals = intervals;
++                cadence.cycletime = span;
++                cadence.cyclebase = intervals - k;
++            }
++        }
++        cadence.lastend = runend;
++        cadence.lastendframe = runendframe;
++        this->frametime = average(interval, this->frametime);
++        cadence.runintervals = 0;
++    }
++    else if (closeTo(interval, cadence.runinterval)) {
++        // the run goes on at its own cadence
++        cadence.runintervals++;
++        if (cadence.runintervals > 2) {
++            cadence.runshown += interval;
++        }
++        cadence.runtime += interval;
++        cadence.runinterval = average(interval, cadence.runinterval);
++        if (!cadence.stutter || cadence.runintervals > cadence.maxburst) {
++            // not (or no longer) one of the stutter's bursts
++            cadence.stutter = false;
++            if (cadence.runshown >= LABEL_PERIOD_SECS) {
++                // readable: a cadence of its own; the old cadence's phase ended where the run began
++                this->frametime = cadence.runinterval;
++                cadence.runintervals = 0;
++                cadence.lastend = cadence.runstart;
++                cadence.lastendframe = cadence.runstartframe;
++            }
++            else {
++                rate = 1.0 / cadence.runinterval;
++            }
++        }
++    }
++    else {
++        // an irregular cadence: the run and this interval are averaged in
++        this->frametime = average(interval, average(cadence.runinterval, this->frametime));
++        cadence.runintervals = 0;
++    }
++
++    if (cadence.stutter && cadence.runintervals == 0) {
++        const int partial = this->framecount - cadence.lastendframe;
++        if (partial > cadence.maxbase + 1) {
++            cadence.stutter = false;  // a whole base phase and one frame more without a burst: ended
++        }
++        else if (partial > cadence.cyclebase) {
++            // longer than the last cycle's base phase: that cycle pooled with the frames since
++            cadence.shownrate = double(cadence.cycleintervals + partial)
++                / (cadence.cycletime + (timeofday - cadence.lastend));
++        }
++        else {
++            cadence.shownrate = double(cadence.cycleintervals) / cadence.cycletime;
++        }
++    }
++    if (cadence.stutter) {
++        rate = cadence.shownrate;
++    }
++    if (rate < 0.0) {
++        if (this->frametime <= 0.0) {
++            return {ms, this->framesPerSecond[1]};
++        }
++        rate = 1.0 / this->frametime;
++    }
++    return {ms, float(rate)};
+ }
+ // NOLINTEND(readability-implicit-bool-conversion)
+ 
+diff --git a/src/Gui/Quarter/SoQTQuarterAdaptor.h b/src/Gui/Quarter/SoQTQuarterAdaptor.h
+index a003d3ae1df3384faa9f455bf2ef64c6ff1c0296..a24e06676247e1aebfca90550c978e673b8cf2db 100644
+--- a/src/Gui/Quarter/SoQTQuarterAdaptor.h
++++ b/src/Gui/Quarter/SoQTQuarterAdaptor.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2014 Stefan Tröger <stefantroeger@gmx.net>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -114,6 +115,7 @@ public:
+     bool isSeekMode() const;
+     bool seekToPoint(const SbVec2s& screenpos);
+     void seekToPoint(const SbVec3f& scenepos);
++    void endSeek(bool finish);
+     void setSeekTime(float seconds);
+     float getSeekTime() const;
+     void setSeekDistance(float distance);
+diff --git a/src/Gui/Thumbnail.cpp b/src/Gui/Thumbnail.cpp
+index 8ad784e7d4ef029d621ae2a3a88c0044b6ca6fa3..1f4966a931c373eaeb05922baa5d79e143717436 100644
+--- a/src/Gui/Thumbnail.cpp
++++ b/src/Gui/Thumbnail.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2008 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+  *                                                                         *
+@@ -133,7 +134,10 @@ void Thumbnail::SaveDocFile(Base::Writer& writer) const
+                 zipios::ZipFile zf(fi.filePath());
+                 // getEntry uses default MatchPath=MATCH.
+                 zipios::ConstEntryPointer entry = zf.getEntry("thumbnails/Thumbnail.png");
+-                if (entry && entry->isValid()) {
++                // An entry of 0 bytes (written by an earlier save without a 3D view) has nothing to copy:
++                // inserting an empty stream buffer sets failbit on the writer's stream (see
++                // Base::ZipWriter::writeFiles), so it is left out and the entry stays empty as it was.
++                if (entry && entry->isValid() && entry->getSize() > 0) {
+                     // getInputStream returns a pointer that must be deleted
+                     std::istream* is = zf.getInputStream(entry);
+                     if (is) {
+diff --git a/src/Gui/Tree.cpp b/src/Gui/Tree.cpp
+index 7a1f4d385740046b491b85a7cfe2311e34a5dd71..e33010121b52158061ff24f71f7823b7c3b8a5f3 100644
+--- a/src/Gui/Tree.cpp
++++ b/src/Gui/Tree.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2004 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -66,6 +67,7 @@
+ #include "TreeParams.h"
+ #include "View3DInventor.h"
+ #include "ViewProviderDocumentObject.h"
++#include "VisibilityTransaction.h"
+ #include "Widgets.h"
+ #include "Workbench.h"
+ 
+@@ -1987,7 +1989,17 @@ void TreeWidget::keyPressEvent(QKeyEvent* event)
+     }
+ 
+     else if (event->key() == Qt::Key_Space && event->modifiers() == Qt::NoModifier) {
+-        // Toggle each selected feature's own visibility directly
++        // Toggle each selected feature's own visibility directly, as one undo step
++        std::vector<App::Document*> docs;
++        for (auto* raw : selectedItems()) {
++            if (raw->type() == ObjectType) {
++                auto* vp = static_cast<DocumentObjectItem*>(raw)->object();
++                if (vp && vp->getObject()) {
++                    docs.push_back(vp->getObject()->getDocument());
++                }
++            }
++        }
++        VisibilityTransaction transaction(QT_TRANSLATE_NOOP("Command", "Toggle Visibility"), docs);
+         for (auto* raw : selectedItems()) {
+             if (raw->type() != ObjectType) {
+                 continue;
+@@ -2057,11 +2069,20 @@ void TreeWidget::mousePressEvent(QMouseEvent* event)
+                 if (parent) {
+                     visible = parent->isElementVisible(objname);
+                 }
+-                if (parent && visible >= 0) {
++                bool element = parent && visible >= 0;
++                if (!element) {
++                    visible = obj->Visibility.getValue();
++                }
++                // one undo step per click
++                VisibilityTransaction transaction(
++                    visible ? QT_TRANSLATE_NOOP("Command", "Hide")
++                            : QT_TRANSLATE_NOOP("Command", "Show"),
++                    {obj->getDocument(), parent ? parent->getDocument() : nullptr}
++                );
++                if (element) {
+                     parent->setElementVisible(objname, !visible);
+                 }
+                 else {
+-                    visible = obj->Visibility.getValue();
+                     obj->Visibility.setValue(!visible);
+                 }
+                 visibilityIconDoubleClickTimer.start();
+@@ -3989,6 +4010,21 @@ void TreeWidget::onShowHidden()
+ void TreeWidget::onToggleVisibilityInTree()
+ {
+     const auto items = selectedItems();
++    // Hiding objects from the tree view (ShowInTree) or showing them again is one undo step
++    std::vector<App::Document*> docs;
++    for (auto item : items) {
++        if (item->type() == ObjectType) {
++            auto object = static_cast<DocumentObjectItem*>(item)->object();
++            if (object && object->getObject()) {
++                docs.push_back(object->getObject()->getDocument());
++            }
++        }
++    }
++    VisibilityTransaction transaction(
++        QT_TRANSLATE_NOOP("Command", "Toggle Visibility in Tree View"),
++        docs,
++        !docs.empty()
++    );
+     for (auto item : items) {
+         if (item->type() == ObjectType) {
+             auto objectItem = static_cast<DocumentObjectItem*>(item);
+diff --git a/src/Gui/View3DInventorViewer.cpp b/src/Gui/View3DInventorViewer.cpp
+index c3296fd67e4c3c7975b040c7e8e44283436eb2e6..02e6ec96483e9c63406f2c8c930e0077b53beee2 100644
+--- a/src/Gui/View3DInventorViewer.cpp
++++ b/src/Gui/View3DInventorViewer.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2004 Jürgen Riegel <juergen.riegel@web.de>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -25,6 +26,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <numbers>
+ #include <format>
+ 
+ #include <Inventor/SoFCPlacementIndicatorKit.h>
+@@ -42,6 +44,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <map>
+ 
+ #include <Inventor/SbBox.h>
+ #include <Inventor/sensors/SoTimerSensor.h>
+@@ -3241,8 +3244,313 @@ bool View3DInventorViewer::renderToFramebuffer(
+     return true;
+ }
+ 
++namespace
++{
++/**
++ * The camera fields an animated fit changes: position, focal distance, orthographic height or
++ * perspective height angle, and the near and far distances (which the render manager's automatic
++ * clipping rewrites during every render).
++ */
++struct FitPose
++{
++    SbVec3f position;
++    float focalDistance {0.0F};
++    float height {0.0F};  // orthographic height or perspective height angle
++    float nearDistance {0.0F};
++    float farDistance {0.0F};
++
++    static bool isOrthographic(const SoCamera* camera)
++    {
++        return camera->isOfType(SoOrthographicCamera::getClassTypeId());
++    }
++    static bool isPerspective(const SoCamera* camera)
++    {
++        return camera->isOfType(SoPerspectiveCamera::getClassTypeId());
++    }
++
++    static FitPose of(const SoCamera* camera)
++    {
++        FitPose pose;
++        pose.position = camera->position.getValue();
++        pose.focalDistance = camera->focalDistance.getValue();
++        if (isOrthographic(camera)) {
++            pose.height = static_cast<const SoOrthographicCamera*>(camera)->height.getValue();  // NOLINT
++        }
++        else if (isPerspective(camera)) {
++            pose.height = static_cast<const SoPerspectiveCamera*>(camera)->heightAngle.getValue();  // NOLINT
++        }
++        pose.nearDistance = camera->nearDistance.getValue();
++        pose.farDistance = camera->farDistance.getValue();
++        return pose;
++    }
++
++    // Sets the fields without notification: nothing is scheduled, no sensor fires
++    void setSilently(SoCamera* camera) const
++    {
++        const SbBool notify = camera->enableNotify(false);
++        camera->position.setValue(position);
++        camera->focalDistance.setValue(focalDistance);
++        if (isOrthographic(camera)) {
++            static_cast<SoOrthographicCamera*>(camera)->height.setValue(height);  // NOLINT
++        }
++        else if (isPerspective(camera)) {
++            static_cast<SoPerspectiveCamera*>(camera)->heightAngle.setValue(height);  // NOLINT
++        }
++        camera->nearDistance.setValue(nearDistance);
++        camera->farDistance.setValue(farDistance);
++        camera->enableNotify(notify);
++    }
++
++    // The same view (the fields a fit sets; near and far belong to the render manager)
++    bool sameView(const FitPose& other) const
++    {
++        return position == other.position && focalDistance == other.focalDistance
++            && height == other.height;
++    }
++};
++
++// Geometric (log-linear) interpolation of a positive scale, linear otherwise.
++float interpolateFitScale(float from, float to, float t)
++{
++    if (from > 0.0F && to > 0.0F) {
++        return from * std::pow(to / from, t);
++    }
++    return from + (to - from) * t;
++}
++
++class FitAnimation;
++std::map<const View3DInventorViewer*, FitAnimation*>& runningFits()
++{
++    static std::map<const View3DInventorViewer*, FitAnimation*> fits;
++    return fits;
++}
++
++/**
++ * An animated camera fit (viewAll, viewBoundBox and so viewSelection, animatedViewAll) as ONE
++ * non-blocking animation that keeps the camera (the model) apart from what is drawn (the
++ * presentation):
++ *
++ * - The caller sets the camera to the fitted view at once, with the computation stock ends with
++ *   (SoCamera::viewBoundingBox of the same box, aspect rule and slack). Everything that reads the
++ *   camera after the call - scripts, picking, offscreen images, printing, the next command - sees
++ *   the camera stock leaves, and the call returns at once instead of running 10 or 2 x 10 steps of
++ *   a nested event loop with user input excluded.
++ * - This animation only draws the way there: for each frame View3DInventorViewer::actualRedraw
++ *   sets the interpolated pose on the camera without notification, renders, and puts the fitted
++ *   pose back; the camera is touched before and after, so caches keyed on its node id see a change
++ *   and camera sensors see the fitted camera.
++ *
++ * Path: a fit does not change the orientation; the focal point moves linearly; the focal distance
++ * and the orthographic height change geometrically (constant relative zoom speed, van Wijk & Nuij
++ * 2004, IEEE TVCG 10(4)); a perspective height angle linearly. Duration and easing curve are the
++ * navigation animation preferences.
++ *
++ * The presentation ends as soon as the camera no longer holds the fitted view (a script, a
++ * navigation or another animation changed it) or is no longer the viewer's camera. Stopping or
++ * interrupting the animation (navigation input stops animations) also only ends the presentation:
++ * the camera already is at the fitted view, as in stock once its fit loop had finished and the
++ * queued input ran.
++ */
++class FitAnimation: public NavigationAnimation
++{
++public:
++    FitAnimation(
++        NavigationStyle* navigation,
++        View3DInventorViewer* viewer,
++        SoCamera* camera,
++        const FitPose& from,
++        int duration,
++        QEasingCurve::Type easingCurve
++    )
++        : NavigationAnimation(navigation)
++        , viewer(viewer)
++        , camera(camera)
++        , from(from)
++    {
++        camera->ref();
++        setDuration(duration);
++        setStartValue(0.0);
++        setEndValue(1.0);
++        setEasingCurve(easingCurve);
++    }
++
++    ~FitAnimation() override
++    {
++        forget();
++        camera->unref();
++    }
++
++    FitAnimation(const FitAnimation&) = delete;
++    FitAnimation& operator=(const FitAnimation&) = delete;
++    FitAnimation(FitAnimation&&) = delete;
++    FitAnimation& operator=(FitAnimation&&) = delete;
++
++    static FitAnimation* running(const View3DInventorViewer* viewer)
++    {
++        auto it = runningFits().find(viewer);
++        return it == runningFits().end() ? nullptr : it->second;
++    }
++
++    // View3DInventorViewer::actualRedraw: draw the presented pose ...
++    void beginFrame()
++    {
++        if (!stillFitted()) {
++            forget();
++            return;
++        }
++        camera->touch();
++        presented.setSilently(camera);
++        drawing = true;
++    }
++
++    // ... and put the fitted pose back
++    void endFrame()
++    {
++        if (!drawing) {
++            return;
++        }
++        drawing = false;
++        to.setSilently(camera);
++        camera->touch();
++    }
++
++private:
++    View3DInventorViewer* viewer;
++    SoCamera* camera;
++    FitPose from;
++    FitPose to;
++    FitPose presented;
++    SbRotation orientation;
++    bool drawing {false};
++
++    bool stillFitted() const
++    {
++        return viewer->getSoRenderManager()->getCamera() == camera
++            && camera->orientation.getValue() == orientation && FitPose::of(camera).sameView(to);
++    }
++
++    void forget()
++    {
++        auto it = runningFits().find(viewer);
++        if (it != runningFits().end() && it->second == this) {
++            runningFits().erase(it);
++        }
++    }
++
++    void initialize() override
++    {
++        to = FitPose::of(camera);
++        orientation = camera->orientation.getValue();
++        presented = from;
++        presented.nearDistance = to.nearDistance;
++        presented.farDistance = to.farDistance;
++        runningFits()[viewer] = this;
++    }
++
++    void update(const QVariant& value) override
++    {
++        if (running(viewer) != this) {
++            return;
++        }
++        const float t = value.toFloat();
++
++        SbVec3f direction;
++        orientation.multVec(SbVec3f(0, 0, -1), direction);
++        const SbVec3f fromFocalPoint = from.position + direction * from.focalDistance;
++        const SbVec3f toFocalPoint = to.position + direction * to.focalDistance;
++
++        presented.focalDistance = interpolateFitScale(from.focalDistance, to.focalDistance, t);
++        presented.position = fromFocalPoint + (toFocalPoint - fromFocalPoint) * t
++            - direction * presented.focalDistance;
++        presented.height = FitPose::isOrthographic(camera)
++            ? interpolateFitScale(from.height, to.height, t)
++            : from.height + (to.height - from.height) * t;
++
++        // The camera itself does not change: ask for the frame that draws the new pose
++        viewer->getSoRenderManager()->scheduleRedraw();
++    }
++
++    void onStop(bool /*finished*/) override
++    {
++        const bool presenting = running(viewer) == this;
++        forget();
++        if (presenting) {
++            // One more frame, of the camera itself
++            camera->touch();
++        }
++    }
++};
++
++// Sets the fitted view at once (fit) and presents the way there (FitAnimation above)
++// (duration < 0: the AnimationDuration preference)
++//
++// A navigation animation still running is handled as stock's nested fit loop let it end: a finite
++// one (a view orientation, a translation, Home, an earlier fit) and a seek (Quarter's timed flight,
++// which stock's loop let finish) are brought to their end pose first,
++// so the fit is computed for the orientation it was going to (callers that read the camera before
++// calling this finish it first themselves); an endless one (spinning) keeps running over the
++// fitted view. The fitted view is then set at once; a spin redraws every frame and turns the
++// camera, so there is no path to present and no FitAnimation replaces (stops) the spin.
++template<typename Fit>
++void fitWithAnimation(
++    View3DInventorViewer* viewer,
++    NavigationStyle* navigation,
++    SoCamera* camera,
++    Fit fit,
++    int duration = -1
++)
++{
++    navigation->finishAnimating();
++    viewer->endSeek(true);
++    const FitPose from = FitPose::of(camera);
++    fit();
++    if (navigation->isAnimating()) {
++        return;
++    }
++    ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/View"
++    );
++    if (duration < 0) {
++        duration = static_cast<int>(hGrp->GetInt("AnimationDuration", 500));
++    }
++    const auto easingCurve = static_cast<QEasingCurve::Type>(
++        hGrp->GetInt("NavigationAnimationEasingCurve", QEasingCurve::Type::InOutCubic)
++    );
++    navigation->startAnimating(
++        std::make_shared<FitAnimation>(navigation, viewer, camera, from, duration, easingCurve)
++    );
++}
++
++// The fit that ends stock View3DInventorViewer::viewBoundBox: aspect-ratio rule, Coin call, slack 1.
++void fitCameraToBoundBox(View3DInventorViewer* viewer, SoCamera* cam, const SbBox3f& box)
++{
++    float aspectratio = viewer->getSoRenderManager()->getViewportRegion().getViewportAspectRatio();
++    switch (cam->viewportMapping.getValue()) {
++        case SoCamera::CROP_VIEWPORT_FILL_FRAME:
++        case SoCamera::CROP_VIEWPORT_LINE_FRAME:
++        case SoCamera::CROP_VIEWPORT_NO_FRAME:
++            aspectratio = 1.0f;
++            break;
++        default:
++            break;
++    }
++    cam->viewBoundingBox(box, aspectratio, 1.0);
++}
++}  // namespace
++
+ void View3DInventorViewer::actualRedraw()
+ {
++    // A running animated fit draws its presented pose (FitAnimation)
++    FitAnimation* fit = FitAnimation::running(this);
++    if (fit) {
++        fit->beginFrame();
++    }
++    auto endFit = qScopeGuard([this, fit] {
++        if (fit && FitAnimation::running(this) == fit) {
++            fit->endFrame();
++        }
++    });
++
+     switch (renderType) {
+         case Native:
+             renderScene();
+@@ -3512,7 +3820,7 @@ void View3DInventorViewer::setSeekMode(bool on)
+     // SoQtFlyViewer and SoQtPlaneViewer, so migrate any changes.
+ 
+     if (this->isAnimating()) {
+-        this->stopAnimating();
++        navigation->stopAnimating();
+     }
+ 
+     inherited::setSeekMode(on);
+@@ -3653,12 +3961,25 @@ SbVec3f View3DInventorViewer::getViewDirection() const
+ 
+ void View3DInventorViewer::setViewDirection(SbVec3f dir)
+ {
+-    if (!navigation) {
++    SoCamera* cam = getCamera();
++    const SbRotation orientation(SbVec3f(0, 0, -1), dir);
++    if (!navigation || !cam
++        || !navigation->canChangeCameraOrientation(
++            cam->orientation.getValue(),
++            orientation,
++            NavigationStyle::OrientationChangeSource::Programmatic
++        )) {
+         return;
+     }
++    // An absolute placement replaces a view animation that still runs (as setCameraOrientation and
++    // translateCamera stop it before their own): FixedTimeAnimation turns and moves the camera
++    // relatively to its previous step, so left running it would turn this new pose about its own
++    // old rotation centre (e.g. a saved view restored during the animated turn to a sketch), and a
++    // running seek would overwrite it (see stopAnimating).
++    stopAnimating();
+     navigation->setCameraOrientationValue(
+-        getCamera(),
+-        SbRotation(SbVec3f(0, 0, -1), dir),
++        cam,
++        orientation,
+         NavigationStyle::OrientationChangeSource::Programmatic
+     );
+ }
+@@ -4182,6 +4503,25 @@ void View3DInventorViewer::pubSeekToPoint(const SbVec3f& pos)
+     this->seekToPoint(pos);
+ }
+ 
++/**
++ * @brief Starts a seek (Quarter's timed flight to the picked point)
++ *
++ * The seek writes the camera pose absolutely on every step: a view animation still running would
++ * go on turning the pose about its own rotation centre at the same time, so it is stopped first
++ * (as setSeekMode(true) stops it before the seek mode's point is picked).
++ */
++bool View3DInventorViewer::seekToPoint(const SbVec2s& screenpos)
++{
++    navigation->stopAnimating();
++    return inherited::seekToPoint(screenpos);
++}
++
++void View3DInventorViewer::seekToPoint(const SbVec3f& scenepos)
++{
++    navigation->stopAnimating();
++    inherited::seekToPoint(scenepos);
++}
++
+ std::shared_ptr<NavigationAnimation> View3DInventorViewer::setCameraOrientation(
+     const SbRotation& orientation,
+     const bool moveToCenter
+@@ -4259,6 +4599,13 @@ bool View3DInventorViewer::applyCameraState(const SoCamera& sourceCamera)
+         return false;
+     }
+ 
++    // An absolute placement replaces a view animation that still runs (as setCameraOrientation and
++    // translateCamera stop it before their own): FixedTimeAnimation turns and moves the camera
++    // relatively to its previous step, so left running it would turn this new pose about its own
++    // old rotation centre (e.g. a saved view restored during the animated turn to a sketch), and a
++    // running seek would overwrite it (see stopAnimating).
++    stopAnimating();
++
+     if (sourceCamera.getTypeId() != targetCamera->getTypeId()) {
+         setCameraType(sourceCamera.getTypeId());
+         targetCamera = getCamera();
+@@ -4317,6 +4664,13 @@ void View3DInventorViewer::moveCameraTo(const SbRotation& orientation, const SbV
+         return;
+     }
+ 
++    // An absolute placement replaces a view animation that still runs (as setCameraOrientation and
++    // translateCamera stop it before their own): FixedTimeAnimation turns and moves the camera
++    // relatively to its previous step, so left running it would turn this new pose about its own
++    // old rotation centre (e.g. a saved view restored during the animated turn to a sketch), and a
++    // running seek would overwrite it (see stopAnimating).
++    stopAnimating();
++
+     if (isAnimationEnabled()) {
+         startAnimation(
+             orientation,
+@@ -4425,6 +4779,10 @@ bool View3DInventorViewer::getSceneBoundBox(SbBox3f& box) const
+ 
+ void View3DInventorViewer::animatedViewAll(const SbBox3f& box, int steps, int ms)
+ {
++    // A view animation or a seek still running: its end pose first (see fitWithAnimation)
++    navigation->finishAnimating();
++    endSeek(true);
++
+     SoCamera* cam = this->getSoRenderManager()->getCamera();
+     if (!cam) {
+         return;
+@@ -4469,24 +4827,28 @@ void View3DInventorViewer::animatedViewAll(const SbBox3f& box, int steps, int ms
+         pos = box.getCenter() - direction * movelength;
+     }
+ 
+-    QEventLoop loop;
+-    QTimer timer;
+-    timer.setSingleShot(true);
+-    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+-
+-    for (int i = 0; i < steps; i++) {
+-        float par = float(i) / float(steps);
+-
+-        if (isOrthographic) {
+-            float camHeight = height + diff * par;
+-            static_cast<SoOrthographicCamera*>(cam)->height.setValue(camHeight);  // NOLINT
+-        }
+-
+-        SbVec3f curpos = campos * (1.0F - par) + pos * par;
+-        cam->position.setValue(curpos);
+-        timer.start(Base::clamp<int>(ms, 0, 5000));  // NOLINT
+-        loop.exec(QEventLoop::ExcludeUserInputEvents);
++    if (steps <= 0) {
++        return;
+     }
++
++    // The camera ends where the stock step loop left it (its last step, par = (steps - 1) / steps),
++    // set at once; the way there is one non-blocking animation of steps x ms (FitAnimation) instead
++    // of 'steps' nested event loops with a timer each.
++    const float par = float(steps - 1) / float(steps);
++    fitWithAnimation(
++        this,
++        navigation,
++        cam,
++        [&]() {
++            if (isOrthographic) {
++                float camHeight = height + diff * par;
++                static_cast<SoOrthographicCamera*>(cam)->height.setValue(camHeight);  // NOLINT
++            }
++            SbVec3f curpos = campos * (1.0F - par) + pos * par;
++            cam->position.setValue(curpos);
++        },
++        steps * Base::clamp<int>(ms, 0, 5000)  // NOLINT
++    );
+ }
+ 
+ void View3DInventorViewer::boxZoom(const SbBox2s& box)
+@@ -4506,6 +4868,178 @@ SbBox3f View3DInventorViewer::getBoundingBox() const
+     return action.getBoundingBox();
+ }
+ 
++namespace
++{
++/**
++ * Home as ONE animation: from the current camera straight to the fitted view at the home
++ * orientation, instead of a rotation followed by a second fit phase (animatedViewAll, which runs
++ * nested event loops with a 20 ms timer per step).
++ *
++ * Path: the orientation turns along the shortest arc exactly as FixedTimeAnimation turns it (axis
++ * and angle of current^-1 * target, applied with the eased progress); the focal point moves
++ * linearly from the current one to the centre of the fitted view; the focal distance and the
++ * orthographic height change geometrically (constant relative zoom speed, van Wijk & Nuij 2004);
++ * a perspective height angle changes linearly to the 45 degrees viewAll() sets. The camera
++ * position follows as focal point - direction * focal distance.
++ *
++ * End: what stock Home ends with - the target orientation set exactly, then viewAll()'s fit
++ * (perspective height angle 45 degrees, viewBoundBox's aspect rule, SoCamera::viewBoundingBox with
++ * slack 1) of the scene bounding box taken when Home was called, with the zoom the camera had then.
++ * Stock takes that box after its rotation, which keeps the zoom; nodes that keep a constant size
++ * on screen (the origin axes, SoShapeScale) report a box that depends on the zoom of the last
++ * rendered frame, so a box taken at the end of this animation would fit a different view. No fit
++ * when the scene has no bounding box any more (as viewAll()). Interrupted: the camera stays where
++ * it is and no fit follows (as when the stock rotation is interrupted).
++ */
++class HomeAnimation: public NavigationAnimation
++{
++public:
++    HomeAnimation(
++        NavigationStyle* navigation,
++        View3DInventorViewer* viewer,
++        const SbRotation& orientation,
++        const SbBox3f& box,
++        int duration,
++        QEasingCurve::Type easingCurve
++    )
++        : NavigationAnimation(navigation)
++        , viewer(viewer)
++        , targetOrientation(orientation)
++        , box(box)
++    {
++        setDuration(duration);
++        setStartValue(0.0);
++        setEndValue(1.0);
++        setEasingCurve(easingCurve);
++    }
++
++private:
++    View3DInventorViewer* viewer;
++    SbRotation targetOrientation;
++    SbBox3f box;
++    SbRotation startOrientation;
++    SbVec3f rotationAxis;  // pre-multiplication axis, as in FixedTimeAnimation
++    float angle {0.0F};
++    SbVec3f startFocalPoint;
++    SbVec3f endFocalPoint;
++    float startDistance {0.0F};
++    float endDistance {0.0F};
++    float startHeight {0.0F};  // orthographic height or perspective height angle
++    float endHeight {0.0F};
++
++    static bool isOrthographic(const SoCamera* camera)
++    {
++        return camera->isOfType(SoOrthographicCamera::getClassTypeId());
++    }
++    static bool isPerspective(const SoCamera* camera)
++    {
++        return camera->isOfType(SoPerspectiveCamera::getClassTypeId());
++    }
++
++    void initialize() override
++    {
++#if (COIN_MAJOR_VERSION * 100 + COIN_MINOR_VERSION * 10 + COIN_MICRO_VERSION < 403)
++        navigation->findBoundingSphere();
++#endif
++        SoCamera* camera = navigation->getCamera();
++        if (!camera) {
++            return;
++        }
++
++        startOrientation = camera->orientation.getValue();
++        SbVec3f rotationAxisPost;
++        SbRotation(startOrientation.inverse() * targetOrientation).getValue(rotationAxisPost, angle);
++        if (angle > std::numbers::pi) {
++            angle -= float(2 * std::numbers::pi);
++        }
++        startOrientation.inverse().multVec(rotationAxisPost, rotationAxis);
++
++        startFocalPoint = viewer->getFocalPoint();
++        startDistance = camera->focalDistance.getValue();
++
++        // The fitted view at the target orientation, computed on a copy of the camera
++        auto end = static_cast<SoCamera*>(camera->copy());
++        end->ref();
++        end->orientation.setValue(targetOrientation);
++        if (isPerspective(end)) {
++            static_cast<SoPerspectiveCamera*>(end)->heightAngle = (float)(M_PI / 4.0);  // NOLINT
++        }
++        fitCameraToBoundBox(viewer, end, box);
++        SbVec3f direction;
++        targetOrientation.multVec(SbVec3f(0, 0, -1), direction);
++        endDistance = end->focalDistance.getValue();
++        endFocalPoint = end->position.getValue() + endDistance * direction;
++        if (isOrthographic(camera)) {
++            startHeight = static_cast<SoOrthographicCamera*>(camera)->height.getValue();  // NOLINT
++            endHeight = static_cast<SoOrthographicCamera*>(end)->height.getValue();       // NOLINT
++        }
++        else if (isPerspective(camera)) {
++            startHeight = static_cast<SoPerspectiveCamera*>(camera)->heightAngle.getValue();  // NOLINT
++            endHeight = static_cast<SoPerspectiveCamera*>(end)->heightAngle.getValue();       // NOLINT
++        }
++        end->unref();
++    }
++
++    void update(const QVariant& value) override
++    {
++        SoCamera* camera = navigation->getCamera();
++        if (!camera) {
++            return;
++        }
++        const float t = value.toFloat();
++
++        navigation->setCameraOrientationValue(
++            camera,
++            SbRotation(rotationAxis, angle * t) * startOrientation,
++            NavigationStyle::OrientationChangeSource::Programmatic
++        );
++        SbVec3f direction;
++        camera->orientation.getValue().multVec(SbVec3f(0, 0, -1), direction);
++
++        const float distance = interpolateFitScale(startDistance, endDistance, t);
++        const SbVec3f focalPoint = startFocalPoint + (endFocalPoint - startFocalPoint) * t;
++        if (isOrthographic(camera)) {
++            static_cast<SoOrthographicCamera*>(camera)->height =  // NOLINT
++                interpolateFitScale(startHeight, endHeight, t);
++        }
++        else if (isPerspective(camera)) {
++            static_cast<SoPerspectiveCamera*>(camera)->heightAngle =  // NOLINT
++                startHeight + (endHeight - startHeight) * t;
++        }
++        camera->focalDistance = distance;
++        camera->position = focalPoint - direction * distance;
++    }
++
++    void onStop(bool finished) override
++    {
++        if (!finished) {
++            return;
++        }
++        SoCamera* camera = navigation->getCamera();
++        if (!camera) {
++            return;
++        }
++
++        // Set exact target orientation
++        navigation->setCameraOrientationValue(
++            camera,
++            targetOrientation,
++            NavigationStyle::OrientationChangeSource::Programmatic
++        );
++
++        // What viewAll() does at the end of stock Home, with the box stock would use (see above)
++        SbBox3f current;
++        if (!viewer->getSceneBoundBox(current)) {
++            return;
++        }
++        if (isPerspective(camera)) {
++            static_cast<SoPerspectiveCamera*>(camera)->heightAngle = (float)(M_PI / 4.0);  // NOLINT
++        }
++        fitCameraToBoundBox(viewer, camera, box);
++    }
++};
++}  // namespace
++
+ void View3DInventorViewer::viewHome()
+ {
+     SoCamera* camera = getCamera();
+@@ -4514,6 +5048,36 @@ void View3DInventorViewer::viewHome()
+     }
+ 
+     const SbRotation orientation = Camera::defaultOrientation("Top");
++
++    // Animated Home: one animation straight to the fitted view (HomeAnimation above), with the
++    // duration and easing curve of the other navigation animations. It ends where the code below
++    // ends (target orientation, then viewAll()'s fit); that code stays for the other cases.
++    SbBox3f box;
++    if (isAnimationEnabled()
++        && navigation->canChangeCameraOrientation(
++            camera->orientation.getValue(),
++            orientation,
++            NavigationStyle::OrientationChangeSource::Programmatic
++        )
++        && getSceneBoundBox(box)) {
++        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++            "User parameter:BaseApp/Preferences/View"
++        );
++        const int duration = static_cast<int>(hGrp->GetInt("AnimationDuration", 500));
++        const auto easingCurve = static_cast<QEasingCurve::Type>(
++            hGrp->GetInt("NavigationAnimationEasingCurve", QEasingCurve::Type::InOutCubic)
++        );
++        // Stock keeps an orientation that already matches the home one (viewAll() only)
++        const SbRotation target = Camera::rotationsMatch(camera->orientation.getValue(), orientation)
++            ? camera->orientation.getValue()
++            : orientation;
++        navigation->startAnimating(
++            std::make_shared<HomeAnimation>(navigation, this, target, box, duration, easingCurve)
++        );
++        return;
++    }
++
++    // Stock path (no animation, orientation locked, no scene bounding box)
+     if (Camera::rotationsMatch(camera->orientation.getValue(), orientation)) {
+         viewAll();
+         return;
+@@ -4537,6 +5101,12 @@ void View3DInventorViewer::viewHome()
+ 
+ void View3DInventorViewer::viewAll()
+ {
++    // A view animation still running (e.g. Right view pressed just before) would keep turning the
++    // camera about its old rotation centre after this fit, a running seek would overwrite it: bring
++    // both to their end pose first.
++    navigation->finishAnimating();
++    endSeek(true);
++
+     SbBox3f box;
+     if (!getSceneBoundBox(box)) {
+         return;
+@@ -4549,10 +5119,8 @@ void View3DInventorViewer::viewAll()
+         static_cast<SoPerspectiveCamera*>(cam)->heightAngle = (float)(M_PI / 4.0);
+     }
+ 
+-    if (isAnimationEnabled()) {
+-        animatedViewAll(box, 10, 20);
+-    }
+-
++    // Stock animated twice here (animatedViewAll, then again in viewBoundBox); viewBoundBox now sets
++    // the fitted view at once and presents the way there as one animation.
+     viewBoundBox(box);
+ }
+ 
+@@ -4626,6 +5194,12 @@ void View3DInventorViewer::viewObjects(const std::vector<App::SubObjectT>& objs,
+         return;
+     }
+ 
++    // A view animation still running (e.g. Right view pressed just before) would keep turning the
++    // camera about its old rotation centre after this fit, a running seek would overwrite it: bring
++    // both to their end pose first.
++    navigation->finishAnimating();
++    endSeek(true);
++
+     SoCamera* cam = this->getSoRenderManager()->getCamera();
+     if (!cam) {
+         return;
+@@ -4711,6 +5285,16 @@ void View3DInventorViewer::viewObjects(const std::vector<App::SubObjectT>& objs,
+             }
+             box.setBounds(minx, miny, minz, maxx, maxy, maxz);
+         }
++        else {
++            // A selection without extent (one vertex, points that coincide) gives no size to fit:
++            // centre it at the current zoom instead of setting a camera of zero height.
++            SbSphere sphere;
++            sphere.circumscribe(box);
++            if (sphere.getRadius() == 0.0F) {
++                navigation->translateCamera(box.getCenter() - getFocalPoint());
++                return;
++            }
++        }
+         viewBoundBox(box);
+     }
+ }
+@@ -4921,26 +5505,27 @@ void View3DInventorViewer::alignToSelection()
+ 
+ void View3DInventorViewer::viewBoundBox(const SbBox3f& box)
+ {
+-    if (isAnimationEnabled()) {
+-        animatedViewAll(box, 10, 20);
+-    }
++    // A view animation still running (e.g. Right view pressed just before) would keep turning the
++    // camera about its old rotation centre after this fit, a running seek would overwrite it: bring
++    // both to their end pose first.
++    navigation->finishAnimating();
++    endSeek(true);
+ 
+     SoCamera* cam = getSoRenderManager()->getCamera();
+     if (!cam) {
+         return;
+     }
+ 
+-    float aspectratio = getSoRenderManager()->getViewportRegion().getViewportAspectRatio();
+-    switch (cam->viewportMapping.getValue()) {
+-        case SoCamera::CROP_VIEWPORT_FILL_FRAME:
+-        case SoCamera::CROP_VIEWPORT_LINE_FRAME:
+-        case SoCamera::CROP_VIEWPORT_NO_FRAME:
+-            aspectratio = 1.0f;
+-            break;
+-        default:
+-            break;
++    // Animated: the fitted view is set at once and the way there is presented by one non-blocking
++    // animation (FitAnimation). Stock animated only boxes with a bounding sphere (animatedViewAll).
++    SbSphere sphere;
++    sphere.circumscribe(box);
++    if (isAnimationEnabled() && sphere.getRadius() != 0) {
++        fitWithAnimation(this, navigation, cam, [&]() { fitCameraToBoundBox(this, cam, box); });
++        return;
+     }
+-    cam->viewBoundingBox(box, aspectratio, 1.0);
++
++    fitCameraToBoundBox(this, cam, box);
+ }
+ 
+ /**
+@@ -5059,9 +5644,30 @@ void View3DInventorViewer::startSpinningAnimation(const SbVec3f& axis, float vel
+     navigation->startAnimating(animation);
+ }
+ 
++/**
++ * @brief Stops every camera motion of the viewer where it is: the navigation animation (view
++ * turns, translations, spinning) and a seek still under way
++ */
+ void View3DInventorViewer::stopAnimating()
+ {
+-    navigation->stopAnimating();
++    if (navigation) {
++        navigation->stopAnimating();
++    }
++    endSeek(false);
++}
++
++/**
++ * @brief Restores the saved camera (Std_ViewRestoreCamera, "RecallWorkingView")
++ *
++ * An absolute placement: a view animation or a seek still running would go on moving the restored
++ * camera (see applyCameraState), so they are stopped first when there is a saved camera to restore.
++ */
++void View3DInventorViewer::resetToHomePosition()
++{
++    if (getCamera() && hasHomePosition()) {
++        stopAnimating();
++    }
++    inherited::resetToHomePosition();
+ }
+ 
+ void View3DInventorViewer::setPopupMenuEnabled(bool on)
+diff --git a/src/Gui/View3DInventorViewer.h b/src/Gui/View3DInventorViewer.h
+index c4a8f4f88a62a3517b7c4e6bd3c329a2785b88ef..24a62c4e41487ccb68616df657a427f6288df41a 100644
+--- a/src/Gui/View3DInventorViewer.h
++++ b/src/Gui/View3DInventorViewer.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2004 Jürgen Riegel <juergen.riegel@web.de>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -229,6 +230,7 @@ public:
+     ) const;
+     void startSpinningAnimation(const SbVec3f& axis, float velocity);
+     void stopAnimating();
++    void resetToHomePosition() override;
+ 
+     void setPopupMenuEnabled(bool on);
+     bool isPopupMenuEnabled() const;
+@@ -400,6 +402,9 @@ public:
+     const SoPickedPoint* getPickedPoint(SoEventCallback* n) const;
+     bool pubSeekToPoint(const SbVec2s& pos);
+     void pubSeekToPoint(const SbVec3f& pos);
++    // Hide Quarter's seekToPoint: a seek starting while a view animation runs stops it first
++    bool seekToPoint(const SbVec2s& screenpos);
++    void seekToPoint(const SbVec3f& scenepos);
+     //@}
+ 
+     /**
+diff --git a/src/Gui/View3DPy.cpp b/src/Gui/View3DPy.cpp
+index 16b5b75550c48eaa3a3a110c9773081feb65b72b..d517ac6e450a1907ab6f5d9bd9919eedddc0f877 100644
+--- a/src/Gui/View3DPy.cpp
++++ b/src/Gui/View3DPy.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2002 Jürgen Riegel <juergen.riegel@web.de>              *
+  *                                                                         *
+@@ -391,21 +392,28 @@ View3DInventorPy::method_varargs_handler View3DInventorPy::pycxx_handler = nullp
+ 
+ PyObject* View3DInventorPy::method_varargs_ext_handler(PyObject* _self_and_name_tuple, PyObject* _args)
+ {
++    // The Python interpreter calls this function itself (it replaces ml_meth of the PyCXX
++    // method object), so no C++ exception may leave it: thrown from here it unwinds through the
++    // interpreter's own C frames, which are never cleaned up - the whole Python call stack above
++    // is lost and the exception lands in QApplication::notify (e.g. saveImage when the offscreen
++    // render fails: a running script or test never returns). Set the Python error and return
++    // NULL instead; the exception type and message are the ones the throw produced.
+     try {
+         return pycxx_handler(_self_and_name_tuple, _args);
+     }
+     catch (const Base::Exception& e) {
+-        throw Py::RuntimeError(e.what());
++        PyErr_SetString(PyExc_RuntimeError, e.what());
+     }
+     catch (const std::exception& e) {
+-        throw Py::RuntimeError(e.what());
++        PyErr_SetString(PyExc_RuntimeError, e.what());
+     }
+     catch (const Py::Exception&) {
+-        throw;
++        // the Python error is already set
+     }
+     catch (...) {
+-        throw Py::RuntimeError("Unknown C++ exception");
++        PyErr_SetString(PyExc_RuntimeError, "Unknown C++ exception");
+     }
++    return nullptr;
+ }
+ 
+ // Since with PyCXX it's not possible to make a sub-class of MDIViewPy
+@@ -706,15 +714,25 @@ Py::Object View3DInventorPy::viewDefaultOrientation(const Py::Tuple& args)
+ 
+         auto* viewer = getView3DInventorPtr()->getViewer();
+         auto* navigation = viewer->navigationStyle();
+-        if (!navigation
+-            || !navigation->setCameraOrientationValue(
+-                viewer->getCamera(),
++        SoCamera* cam = viewer->getCamera();
++        if (!navigation || !cam
++            || !navigation->canChangeCameraOrientation(
++                cam->orientation.getValue(),
+                 rot,
+                 NavigationStyle::OrientationChangeSource::Programmatic
+             )) {
+             return Py::None();
+         }
+ 
++        // An absolute placement (orientation, height and position below): a view animation or a
++        // seek still running would go on moving this pose, see View3DInventorViewer::applyCameraState
++        viewer->stopAnimating();
++        navigation->setCameraOrientationValue(
++            cam,
++            rot,
++            NavigationStyle::OrientationChangeSource::Programmatic
++        );
++
+         if (scale < 0.0) {
+             ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+                 "User parameter:BaseApp/Preferences/View"
+diff --git a/src/Gui/View3DViewerPy.cpp b/src/Gui/View3DViewerPy.cpp
+index b897854be3b46cb016c6e3fef3cfb67675b3f0cf..e23f3c798ce01954cddb497864f2b1ce9ee8b951 100644
+--- a/src/Gui/View3DViewerPy.cpp
++++ b/src/Gui/View3DViewerPy.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2014 Stefan Tröger <stefantroeger@gmx.net>              *
+  *                                                                         *
+@@ -232,21 +233,28 @@ PyObject* View3DInventorViewerPy::method_varargs_ext_handler(
+     PyObject* _args
+ )
+ {
++    // The Python interpreter calls this function itself (it replaces ml_meth of the PyCXX
++    // method object), so no C++ exception may leave it: thrown from here it unwinds through the
++    // interpreter's own C frames, which are never cleaned up - the whole Python call stack above
++    // is lost and the exception lands in QApplication::notify (e.g. saveImage when the offscreen
++    // render fails: a running script or test never returns). Set the Python error and return
++    // NULL instead; the exception type and message are the ones the throw produced.
+     try {
+         return pycxx_handler(_self_and_name_tuple, _args);
+     }
+     catch (const Base::Exception& e) {
+-        throw Py::RuntimeError(e.what());
++        PyErr_SetString(PyExc_RuntimeError, e.what());
+     }
+     catch (const std::exception& e) {
+-        throw Py::RuntimeError(e.what());
++        PyErr_SetString(PyExc_RuntimeError, e.what());
+     }
+     catch (const Py::Exception&) {
+-        throw;
++        // the Python error is already set
+     }
+     catch (...) {
+-        throw Py::RuntimeError("Unknown C++ exception");
++        PyErr_SetString(PyExc_RuntimeError, "Unknown C++ exception");
+     }
++    return nullptr;
+ }
+ 
+ PyObject* View3DInventorViewerPy::method_keyword_ext_handler(
+@@ -255,21 +263,28 @@ PyObject* View3DInventorViewerPy::method_keyword_ext_handler(
+     PyObject* _keywords
+ )
+ {
++    // The Python interpreter calls this function itself (it replaces ml_meth of the PyCXX
++    // method object), so no C++ exception may leave it: thrown from here it unwinds through the
++    // interpreter's own C frames, which are never cleaned up - the whole Python call stack above
++    // is lost and the exception lands in QApplication::notify (e.g. saveImage when the offscreen
++    // render fails: a running script or test never returns). Set the Python error and return
++    // NULL instead; the exception type and message are the ones the throw produced.
+     try {
+         return pycxx_keyword_handler(_self_and_name_tuple, _args, _keywords);
+     }
+     catch (const Base::Exception& e) {
+-        throw Py::RuntimeError(e.what());
++        PyErr_SetString(PyExc_RuntimeError, e.what());
+     }
+     catch (const std::exception& e) {
+-        throw Py::RuntimeError(e.what());
++        PyErr_SetString(PyExc_RuntimeError, e.what());
+     }
+     catch (const Py::Exception&) {
+-        throw;
++        // the Python error is already set
+     }
+     catch (...) {
+-        throw Py::RuntimeError("Unknown C++ exception");
++        PyErr_SetString(PyExc_RuntimeError, "Unknown C++ exception");
+     }
++    return nullptr;
+ }
+ 
+ Py::Object View3DInventorViewerPy::getattr(const char* attr)
+diff --git a/src/Gui/ViewProviderLink.cpp b/src/Gui/ViewProviderLink.cpp
+index bbf29b75902700f990f1fe9da15717c17e1a6bd1..a5f5cddd3a285f1d2a780a36f08951181e527f81 100644
+--- a/src/Gui/ViewProviderLink.cpp
++++ b/src/Gui/ViewProviderLink.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2017 Zheng Lei (realthunder) <realthunder.dev@gmail.com>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -146,6 +147,9 @@ public:
+ 
+     ViewProviderDocumentObject* pcLinked;
+     std::unordered_set<Gui::LinkOwner*> links;
++    // pcLinked->forceUpdate(true) is held: a snapshot exists that can show the linked view provider
++    // while it is hidden in its own document (every type but SnapshotChild, see updateSwitch)
++    bool forced = false;
+ 
+     using Pointer = LinkInfoPtr;
+ 
+@@ -163,7 +167,14 @@ public:
+     using NodeMap = std::unordered_map<SoNode*, Pointer>;
+     NodeMap nodeMap;
+ 
+-    std::map<qint64, QIcon> iconMap;
++    // K-MT: the merged link icon per overlay pixmap, kept only while the target's icon pixmaps are the same
++    struct MergedIcon
++    {
++        qint64 offKey = 0;  // cacheKey of the target's Normal/Off pixmap the icon was merged from
++        qint64 onKey = 0;   // ... and of its Normal/On pixmap
++        QIcon icon;
++    };
++    std::map<qint64, MergedIcon> iconMap;
+ 
+     static ViewProviderDocumentObject* getView(App::DocumentObject* obj)
+     {
+@@ -240,7 +251,9 @@ public:
+         // NOLINTBEGIN
+         connChangeIcon = vp->signalChangeIcon.connect(std::bind(&LinkInfo::slotChangeIcon, this));
+         // NOLINTEND
+-        vp->forceUpdate(true);
++        // The update is forced only once a snapshot needs it (getSnapshot). A child of a linked
++        // group is drawn by its SnapshotChild only while the child is shown by its own view, in the
++        // same mode (updateSwitch), so the child's own update keeps that snapshot current.
+         sensor.setFunction(sensorCB);
+         sensor.setData(this);
+         switchSensor.setFunction(switchSensorCB);
+@@ -346,6 +359,19 @@ public:
+                 pcSwitches[i]->whichChild = 0;
+             }
+         }
++        // The snapshots show the default mode of the linked view provider (above); its own mode
++        // switch shows `index`. A view provider keeps current the nodes of the mode it shows and,
++        // while a link forces its update (getSnapshot), those of its default mode; it may defer the
++        // nodes of a mode it does not show (PartGui: a body showing its children). A snapshot shows
++        // a mode the view provider does not show while it is hidden (then only forced snapshots
++        // show it), and after setDefaultMode, which sets the default mode without the mode switch
++        // and is told only to the extensions, i.e. here: then also while it is shown, through any
++        // snapshot, a SnapshotChild too. A new update request lets it catch up with the mode the
++        // snapshots show; a view provider with nothing pending ignores the request.
++        if ((index < 0 && forced) || (index >= 0 && index != pcLinked->getDefaultMode())) {
++            pcLinked->forceUpdate(true);
++            pcLinked->forceUpdate(false);
++        }
+     }
+ 
+     inline void addref()
+@@ -365,7 +391,10 @@ public:
+                 FC_LOG("link release " << getLinkedNameSafe());
+                 auto ext = pcLinked->getExtensionByType<ViewProviderLinkObserver>(true);
+                 if (ext && ext->linkInfo == this) {
+-                    pcLinked->forceUpdate(false);
++                    if (forced) {
++                        pcLinked->forceUpdate(false);
++                        forced = false;
++                    }
+                     detach(true);
+                     ext->linkInfo.reset();
+                 }
+@@ -436,6 +465,13 @@ public:
+             return nullptr;
+         }
+ 
++        if (type != LinkView::SnapshotChild && !forced) {
++            // this snapshot shows the linked view provider also while it is hidden in its own
++            // document: keep its visual up to date
++            forced = true;
++            pcLinked->forceUpdate(true);
++        }
++
+         if (sensor.getAttachedNode() != root) {
+             sensor.detach();
+             sensor.attach(root);
+@@ -806,30 +842,26 @@ public:
+         if (px.isNull()) {
+             return pcLinked->getIcon();
+         }
+-        QIcon& iconLink = iconMap[px.cacheKey()];
+-        if (iconLink.isNull()) {
+-            QIcon icon = pcLinked->getIcon();
+-            iconLink = QIcon();
+-            iconLink.addPixmap(
+-                BitmapFactory().merge(
+-                    icon.pixmap(iconSize, iconSize, QIcon::Normal, QIcon::Off),
+-                    px,
+-                    BitmapFactoryInst::BottomLeft
+-                ),
+-                QIcon::Normal,
+-                QIcon::Off
+-            );
+-            iconLink.addPixmap(
+-                BitmapFactory().merge(
+-                    icon.pixmap(iconSize, iconSize, QIcon::Normal, QIcon::On),
+-                    px,
+-                    BitmapFactoryInst::BottomLeft
+-                ),
+-                QIcon::Normal,
+-                QIcon::On
+-            );
+-        }
+-        return iconLink;
++        // K-MT: the link icon follows the target's current icon. It is merged again whenever the target's icon
++        // pixmaps differ from the ones it was merged from (a target whose icon depends on its state need not emit
++        // signalChangeIcon), and reused while they are the same. One entry per overlay pixmap, so the map does not
++        // grow with the number of calls.
++        QIcon icon = pcLinked->getIcon();
++        QPixmap off = icon.pixmap(iconSize, iconSize, QIcon::Normal, QIcon::Off);
++        QPixmap on = icon.pixmap(iconSize, iconSize, QIcon::Normal, QIcon::On);
++        if (iconMap.size() > 16 && !iconMap.count(px.cacheKey())) {
++            iconMap.clear();  // overlay pixmaps are a handful; more means they were rendered anew
++        }
++        MergedIcon& merged = iconMap[px.cacheKey()];
++        if (merged.icon.isNull() || merged.offKey != off.cacheKey() || merged.onKey != on.cacheKey()) {
++            merged.offKey = off.cacheKey();
++            merged.onKey = on.cacheKey();
++            QIcon iconLink;
++            iconLink.addPixmap(BitmapFactory().merge(off, px, BitmapFactoryInst::BottomLeft), QIcon::Normal, QIcon::Off);
++            iconLink.addPixmap(BitmapFactory().merge(on, px, BitmapFactoryInst::BottomLeft), QIcon::Normal, QIcon::On);
++            merged.icon = iconLink;
++        }
++        return merged.icon;
+     }
+ };
+ 
+@@ -2039,8 +2071,9 @@ QIcon ViewProviderLink::getIcon() const
+         auto link = ext->getLinkedObjectValue();
+         if (link && link != getObject()) {
+             QPixmap overlay = getOverlayPixmap();
+-            overlayCacheKey = overlay.cacheKey();
++            // K-MT: the key of the merged icon (it changes with the overlay and with the target's icon)
+             QIcon icon = linkView->getLinkedIcon(overlay);
++            overlayCacheKey = icon.isNull() ? overlay.cacheKey() : icon.cacheKey();
+             if (!icon.isNull()) {
+                 return icon;
+             }
+@@ -2487,7 +2520,11 @@ void ViewProviderLink::checkIcon(const App::LinkBaseExtension* ext)
+     }
+     qint64 cacheKey = 0;
+     if (getObject()->getLinkedObject(false) != getObject()) {
+-        cacheKey = getOverlayPixmap().cacheKey();
++        // K-MT: the identity of the icon getIcon() returns (overlay and the target's current icon): the tree is
++        // told when either changes, also when the target changed its icon without signalChangeIcon
++        QPixmap overlay = getOverlayPixmap();
++        QIcon linked = linkView->getLinkedIcon(overlay);
++        cacheKey = linked.isNull() ? overlay.cacheKey() : linked.cacheKey();
+     }
+     if (icon != sPixmap || cacheKey != overlayCacheKey) {
+         sPixmap = icon;
+@@ -2556,6 +2593,7 @@ void ViewProviderLink::finishRestoring()
+     FC_TRACE("finish restoring");
+     auto ext = getLinkExtension();
+     if (!ext) {
++        inherited::finishRestoring();
+         return;
+     }
+     linkView->setDrawStyle(DrawStyle.getValue(), LineWidth.getValue(), PointSize.getValue());
+@@ -2581,6 +2619,11 @@ void ViewProviderLink::finishRestoring()
+     // TODO: notify the tree. This is ugly, any other way?
+     getDocument()->signalChangedObject(*this, ext->_LinkTouched);
+ 
++    // What every view provider does at the end of a restore (ViewProviderDocumentObject::finishRestoring): the
++    // view's Visibility follows the object's when no GuiDocument.xml was read (a file written without the GUI) -
++    // startRestoring() hid the link, and without this it stayed hidden while its object is visible.
++    inherited::finishRestoring();
++
+     if (childVp) {
+         childVp->finishRestoring();
+     }
+diff --git a/src/Gui/VisibilityTransaction.h b/src/Gui/VisibilityTransaction.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8b86d21ca44a33c0e88ba85c0b3a1c568f3771f
+--- /dev/null
++++ b/src/Gui/VisibilityTransaction.h
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++#pragma once
++
++#include <algorithm>
++#include <vector>
++
++#include <App/Application.h>
++#include <App/Document.h>
++
++namespace Gui
++{
++
++/** One undo step for one user action that shows or hides objects.
++ *
++ * Used by Std_ToggleVisibility, Std_ShowSelection, Std_HideSelection, Std_ShowObjects,
++ * Std_HideObjects, Std_ToggleObjects, the tree view's eye icon, Space key and Toggle Visibility in
++ * Tree View, and the property editor's Visibility and Show In Tree edits.
++ *
++ * App::DocumentObject::Visibility carries Property::NoModify, and App::Document::_checkTransaction
++ * never opens a transaction for a NoModify property, so a visibility change made outside an open
++ * transaction was not undoable: Ctrl+Z skipped it and undid the modeling step before it instead.
++ * The view provider's Visibility is recorded by an open transaction (TransactionViewProvider), and
++ * undo/redo of that record restores both properties.
++ *
++ * The transaction named @a name is booked on every given document that has none of its own, with
++ * one transaction ID, and committed when this object goes out of scope. Nothing is booked when a
++ * document already has a transaction booked or pending, a global transaction is active, or an undo
++ * or redo is running: then the change belongs to that step, as before. Nothing is booked either
++ * when the caller knows the action changes nothing (@a changes false): setting a Visibility to the
++ * value it has is still recorded, and would leave an undo step that does nothing.
++ *
++ * Preference BaseApp/Preferences/View/UndoVisibility (default true); false restores the previous
++ * behaviour (only Std_ToggleVisibility, and only with PropertyView/AutoTransactionView).
++ */
++class VisibilityTransaction
++{
++public:
++    static bool enabled()
++    {
++        return App::GetApplication()
++            .GetParameterGroupByPath("User parameter:BaseApp/Preferences/View")
++            ->GetBool("UndoVisibility", true);
++    }
++
++    VisibilityTransaction(const char* name, std::vector<App::Document*> docs, bool changes = true)
++    {
++        if (!changes || !enabled() || App::GetApplication().getGlobalTransaction() != 0) {
++            return;
++        }
++        std::vector<App::Document*> seen;
++        for (App::Document* doc : docs) {
++            if (!doc || std::find(seen.begin(), seen.end(), doc) != seen.end()) {
++                continue;
++            }
++            seen.push_back(doc);
++            if (doc->getBookedTransactionID() != 0 || doc->hasPendingTransaction()
++                || doc->transacting() || doc->isTransactionLocked()) {
++                continue;
++            }
++            int id = doc->openTransaction(App::TransactionName {.name = name, .temporary = false}, tid);
++            if (tid == 0) {
++                tid = id;
++            }
++        }
++    }
++
++    ~VisibilityTransaction()
++    {
++        if (tid != 0) {
++            App::GetApplication().commitTransaction(tid);
++        }
++    }
++
++    VisibilityTransaction(const VisibilityTransaction&) = delete;
++    VisibilityTransaction& operator=(const VisibilityTransaction&) = delete;
++
++private:
++    int tid {0};
++};
++
++}  // namespace Gui
+diff --git a/src/Gui/propertyeditor/PropertyItem.cpp b/src/Gui/propertyeditor/PropertyItem.cpp
+index ff9085d65500c20d8696aacab46d29243f550dca..aba2a6b9856ca12f6f2fbb6611404b1645af6eeb 100644
+--- a/src/Gui/propertyeditor/PropertyItem.cpp
++++ b/src/Gui/propertyeditor/PropertyItem.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2004 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+  *                                                                         *
+@@ -26,6 +27,8 @@
+ #include <format>
+ #include <iomanip>
+ #include <limits>
++#include <optional>
++#include <sstream>
+ #include <QApplication>
+ #include <QComboBox>
+ #include <QCheckBox>
+@@ -63,6 +66,7 @@
+ #include <Gui/SpinBox.h>
+ #include <Gui/VectorListEditor.h>
+ #include <Gui/ViewProviderDocumentObject.h>
++#include <Gui/VisibilityTransaction.h>
+ #include <Gui/Document.h>
+ 
+ // NOLINTBEGIN(cppcoreguidelines-pro-*,cppcoreguidelines-prefer-member-initializer)
+@@ -73,6 +77,64 @@ namespace
+ {
+ constexpr const int lowPrec = 2;
+ constexpr const int highPrec = 16;
++
++/// Visibility of an object or of its view provider (3D view) and ShowInTree (tree view): the
++/// properties whose edit shows or hides an object, as Std_ToggleVisibility, Std_HideSelection or
++/// the tree's eye icon do.
++bool isShowHideProperty(const App::Property* prop)
++{
++    App::PropertyContainer* container = prop->getContainer();
++    if (auto vp = freecad_cast<Gui::ViewProviderDocumentObject*>(container)) {
++        return prop == &vp->Visibility || prop == &vp->ShowInTree;
++    }
++    if (auto obj = freecad_cast<App::DocumentObject*>(container)) {
++        return prop == &obj->Visibility;
++    }
++    return false;
++}
++
++/// False only when assigning the Python literal @a value leaves the boolean @a prop as it is;
++/// a value this cannot read counts as a change.
++bool assignmentChanges(const App::Property* prop, const std::string& value)
++{
++    auto boolProp = dynamic_cast<const App::PropertyBool*>(prop);
++    if (!boolProp || (value != "True" && value != "False")) {
++        return true;
++    }
++    return boolProp->getValue() != (value == "True");
++}
++
++/// The name PropertyEditor::openEditor() gives the transaction of an edit of @a items.
++std::string editStepName(const std::vector<App::Property*>& items)
++{
++    const char* context = "Gui::PropertyEditor::PropertyEditor";
++    std::ostringstream str;
++    str << QCoreApplication::translate(context, "Edit").toUtf8().constData() << ' ';
++    App::PropertyContainer* parent = items.front()->getContainer();
++    auto obj = freecad_cast<App::DocumentObject*>(parent);
++    if (!obj) {
++        if (auto view = freecad_cast<Gui::ViewProviderDocumentObject*>(parent)) {
++            obj = view->getObject();
++        }
++    }
++    for (auto prop : items) {
++        if (prop->getContainer() != obj) {
++            obj = nullptr;
++            break;
++        }
++    }
++    if (obj && obj->isAttachedToDocument()) {
++        str << obj->getNameInDocument() << '.';
++    }
++    else {
++        str << QCoreApplication::translate(context, "property").toUtf8().constData() << ' ';
++    }
++    str << items.front()->getName();
++    if (items.size() > 1) {
++        str << "...";
++    }
++    return str.str();
++}
+ }  // namespace
+ 
+ 
+@@ -600,25 +662,29 @@ void PropertyItem::setPropertyValue(const std::string& value)
+     // intermediate changes caused by property change that may potentially
+     // invalidate the current property array.
+     std::ostringstream ss;
++    // Documents of the objects this assignment really shows or hides (issue 035)
++    bool showHide = false;
++    std::vector<App::Document*> showHideDocs;
+     for (auto prop : propertyItems) {
+         App::PropertyContainer* parent = prop->getContainer();
+         if (!parent || parent->isReadOnly(prop) || prop->testStatus(App::Property::ReadOnly)) {
+             continue;
+         }
+ 
++        App::Document* doc = nullptr;
+         if (parent->isDerivedFrom<App::Document>()) {
+-            auto doc = static_cast<App::Document*>(parent);
++            doc = static_cast<App::Document*>(parent);
+             ss << "FreeCAD.getDocument('" << doc->getName() << "').";
+         }
+         else if (parent->isDerivedFrom<App::DocumentObject>()) {
+             auto obj = static_cast<App::DocumentObject*>(parent);
+-            App::Document* doc = obj->getDocument();
++            doc = obj->getDocument();
+             ss << "FreeCAD.getDocument('" << doc->getName() << "').getObject('"
+                << obj->getNameInDocument() << "').";
+         }
+         else if (parent->isDerivedFrom<ViewProviderDocumentObject>()) {
+             App::DocumentObject* obj = static_cast<ViewProviderDocumentObject*>(parent)->getObject();
+-            App::Document* doc = obj->getDocument();
++            doc = obj->getDocument();
+             ss << "FreeCADGui.getDocument('" << doc->getName() << "').getObject('"
+                << obj->getNameInDocument() << "').";
+         }
+@@ -627,6 +693,13 @@ void PropertyItem::setPropertyValue(const std::string& value)
+         }
+ 
+         ss << parent->getPropertyPrefix() << prop->getName() << " = " << value << '\n';
++
++        if (isShowHideProperty(prop)) {
++            showHide = true;
++            if (assignmentChanges(prop, value)) {
++                showHideDocs.push_back(doc);
++            }
++        }
+     }
+ 
+     std::string cmd = ss.str();
+@@ -634,6 +707,17 @@ void PropertyItem::setPropertyValue(const std::string& value)
+         return;
+     }
+ 
++    // Showing or hiding objects here is one undo step, as with the show/hide commands and the
++    // tree (VisibilityTransaction: its preference; no step inside an open transaction, during
++    // undo/redo, or for an assignment that changes nothing). With PropertyView/AutoTransactionView
++    // the editor has already booked its own "Edit ..." transaction, and this books nothing.
++    // Other properties keep the editor's own handling.
++    std::optional<VisibilityTransaction> showHideStep;
++    if (showHide) {
++        std::string name = editStepName(propertyItems);
++        showHideStep.emplace(name.c_str(), showHideDocs, !showHideDocs.empty());
++    }
++
+     try {
+         Gui::Command::runCommand(Gui::Command::App, cmd.c_str());
+     }
+diff --git a/src/Mod/Test/GuiDocument.py b/src/Mod/Test/GuiDocument.py
+index 6e2f63d724799924526f42b45738b9b9ed398788..791e4cedf670299d1f448992e5e054b1572f2a56 100644
+--- a/src/Mod/Test/GuiDocument.py
++++ b/src/Mod/Test/GuiDocument.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ """**************************************************************************
+ *                                                                          *
+ *   Copyright (c) 2024 Ondsel <development@ondsel.com>                     *
+@@ -415,3 +416,34 @@ class TestGuiDocument(unittest.TestCase):
+             # Std_Save must reach the focused macro editor, not the active document,
+             # the macro is written and the document is left untouched
+             self.assertEqual(doc_mtime_after, doc_mtime_before)
++
++    def testAppSaveResetsGuiModified(self):
++        # A save into the document's own file leaves the Gui document unmodified, whoever calls it
++        # (Std_Save, a macro or a script through App.Document.save()/saveAs()).
++        gui_doc = FreeCADGui.getDocument(self.doc.Name)
++        with tempfile.TemporaryDirectory() as temp_dir:
++            self.doc.addObject("App::FeaturePython", "ModifiedObject")
++            self.assertTrue(gui_doc.Modified)
++            self.doc.saveAs(os.path.join(temp_dir, "TestDoc.FCStd"))
++            self.assertFalse(gui_doc.Modified)
++
++            self.doc.addObject("App::FeaturePython", "ModifiedObject2")
++            self.assertTrue(gui_doc.Modified)
++            self.doc.save()
++            self.assertFalse(gui_doc.Modified)
++
++    def testSaveCopyAndRecoveryKeepGuiModified(self):
++        # A copy into another file and a recovery snapshot do not save the document itself.
++        gui_doc = FreeCADGui.getDocument(self.doc.Name)
++        with tempfile.TemporaryDirectory() as temp_dir:
++            self.doc.saveAs(os.path.join(temp_dir, "TestDoc.FCStd"))
++            self.doc.addObject("App::FeaturePython", "ModifiedObject")
++            self.assertTrue(gui_doc.Modified)
++
++            copy_path = os.path.join(temp_dir, "Copy.FCStd")
++            self.doc.saveCopy(copy_path)
++            self.assertTrue(os.path.isfile(copy_path))
++            self.assertTrue(gui_doc.Modified)
++
++            self.assertTrue(FreeCAD.writeRecoverySnapshotToTransientDir(self.doc))
++            self.assertTrue(gui_doc.Modified)

@@ -1,0 +1,239 @@
+# HybridCAD, module HybridDesign. Copyright (c) 2026 Ilia Sidorov. Not open source, read only: HybridDesign/LICENSE
+"""The paper: the sheets of a drawing side by side, moved and zoomed as the 3D view is."""
+from PySide import QtCore, QtGui, QtWidgets
+
+from hybriddesign.drawdocs import paint
+
+GAP = 15.0
+MARGIN = 14
+BAND = 30
+NEAREST, FARTHEST = 400.0, 0.1
+_MIDDLE = int(QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap)
+DESK = {False: "#8A9099", True: "#2A3035"}
+
+
+def _layers(marks):
+    out, lines, letters = [], {}, []
+
+    def flush():
+        out.extend((path, pen, None) for path, pen in lines.values())
+        out.extend(letters)
+        lines.clear()
+        letters.clear()
+    for m in marks:
+        pen, brush = paint.mark_pen(m), paint.mark_brush(m)
+        if m["k"] == "text":
+            path = paint.mark_path(m)
+            path.setFillRule(QtCore.Qt.WindingFill)
+            letters.append((path, pen, brush))
+        elif brush is None:
+            if pen is not None:
+                key = (m["w"], tuple(m.get("dash") or ()), tuple(m.get("color") or ()), bool(m.get("round")))
+                if key not in lines:
+                    lines[key] = (QtGui.QPainterPath(), pen)
+                lines[key][0].addPath(paint.mark_path(m))
+        else:
+            if m["fill"] > 0:
+                flush()
+            out.append((paint.mark_path(m), pen, brush))
+    flush()
+    return out
+
+
+class Paper(QtWidgets.QWidget):
+    menu_asked = QtCore.Signal(QtCore.QPoint)
+    cancel_asked = QtCore.Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pages = []
+        self._drawn = []
+        self._size = (0.0, 0.0)
+        self._scale, self._at = 1.0, QtCore.QPointF()
+        self._fitted = True
+        self._grab = None
+        self._busy = self._message = self._warning = ""
+        self._since = QtCore.QElapsedTimer()
+        self._clock = QtCore.QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self.update)
+        self.cancel = QtWidgets.QPushButton("Cancel", self)
+        self.cancel.setToolTip("Stop drawing this sheet (Esc)")
+        self.cancel.setCursor(QtCore.Qt.ArrowCursor)
+        self.cancel.clicked.connect(self.cancel_asked.emit)
+        self.cancel.hide()
+        self.setObjectName("HDSheetPaper")
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setMinimumSize(200, 150)
+
+    def set_pages(self, pages):
+        self.pages, self._drawn, x, h = pages, [], 0.0, 0.0
+        for pg in pages:
+            self._drawn.append((x, pg, _layers(pg["marks"])))
+            x += pg["w"] + GAP
+            h = max(h, pg["h"])
+        size = (max(0.0, x - GAP), h)
+        if size != self._size:
+            self._size = size
+            self.fit()
+        self.update()
+
+    def busy(self, text=""):
+        if text != self._busy:
+            before, self._busy = self._busy, text
+            if text and not before:
+                self._since.start()
+                self._clock.start()
+            elif not text:
+                self._clock.stop()
+            self.cancel.setVisible(bool(text))
+            self._place_cancel()
+            self.update()
+
+    def _words(self):
+        took = self._since.elapsed() // 1000 if self._busy else 0
+        return "%s  %d s" % (self._busy, took) if took > 1 else self._busy or self._message
+
+    def message(self, text=""):
+        if text != self._message:
+            self._message = text
+            self.update()
+
+    def warn(self, text=""):
+        if text != self._warning:
+            self._warning = text
+            if self._fitted:
+                self.fit()
+            self.update()
+
+    def fit(self):
+        w, h = self._size
+        top = BAND if self._warning else 0
+        if w and h and self.width() > 2 * MARGIN and self.height() > 2 * MARGIN + top:
+            k = min((self.width() - 2 * MARGIN) / w, (self.height() - top - 2 * MARGIN) / h)
+            self._scale = k
+            self._at = QtCore.QPointF((self.width() - w * k) / 2, top + (self.height() - top - h * k) / 2)
+        self._fitted = True
+        self.update()
+
+    def zoom(self, factor, at=None):
+        at = at if at is not None else QtCore.QPointF(self.width() / 2, self.height() / 2)
+        k = max(FARTHEST, min(NEAREST, self._scale * factor))
+        self._at = at + (self._at - at) * (k / self._scale)
+        self._scale, self._fitted = k, False
+        self.update()
+
+    def sheet_at(self, pos):
+        x, y = (pos.x() - self._at.x()) / self._scale, (pos.y() - self._at.y()) / self._scale
+        for n, (left, pg, _layers_of) in enumerate(self._drawn):
+            if left <= x <= left + pg["w"] and 0 <= y <= pg["h"]:
+                return n, x - left, pg["h"] - y
+        return None
+
+    def paintEvent(self, _event):
+        from hybriddesign.gui import theme
+        p = QtGui.QPainter(self)
+        p.fillRect(self.rect(), QtGui.QColor(DESK[bool(theme.is_dark())]))
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        for left, pg, layers in self._drawn:
+            self._paint_sheet(p, left, pg, layers)
+        p.resetTransform()
+        if self._warning and self._drawn:
+            band = QtCore.QRectF(0, 0, self.width(), BAND)
+            p.fillRect(band, QtGui.QColor("#B3261E"))
+            p.setPen(QtGui.QColor("#FFFFFF"))
+            p.drawText(band, int(QtCore.Qt.AlignCenter), QtGui.QFontMetricsF(self.font()).elidedText(
+                self._warning, QtCore.Qt.ElideRight, band.width() - 16))
+        if self._busy or not self._drawn:
+            self._paint_words(p, self._words())
+        p.end()
+
+    def _paint_sheet(self, p, left, pg, layers):
+        k, dots = self._scale, self.devicePixelRatioF()
+        corner = QtCore.QPointF(self._at.x() + left * k, self._at.y())
+        sheet = QtCore.QRectF(corner, QtCore.QSizeF(pg["w"] * k, pg["h"] * k))
+        if not sheet.intersects(QtCore.QRectF(self.rect())):
+            return
+        p.resetTransform()
+        p.setPen(QtCore.Qt.NoPen)
+        p.fillRect(sheet.translated(2, 2), QtGui.QColor(0, 0, 0, 70))
+        p.fillRect(sheet, QtCore.Qt.white)
+        p.setTransform(QtGui.QTransform(k, 0, 0, -k, corner.x(), corner.y() + pg["h"] * k))
+        for path, pen, brush in layers:
+            if pen is not None:
+                pen = QtGui.QPen(pen)
+                w = pen.widthF()
+                shown = _shown_width(w * k * dots) / (k * dots)
+                if pen.style() == QtCore.Qt.CustomDashLine:
+                    pen.setDashPattern([v * w / shown for v in pen.dashPattern()])
+                pen.setWidthF(shown)
+            p.setPen(pen if pen is not None else QtCore.Qt.NoPen)
+            p.setBrush(brush if brush is not None else QtCore.Qt.NoBrush)
+            p.drawPath(path)
+
+    def _plate(self, words):
+        room = QtCore.QRectF(self.rect()).adjusted(40, 40, -40, -40)
+        box = QtGui.QFontMetricsF(self.font()).boundingRect(room, _MIDDLE, words).adjusted(-16, -9, 16, 9)
+        if self._drawn:
+            box.moveTop(12 + (BAND if self._warning else 0))
+        return box
+
+    def _place_cancel(self):
+        if self._busy:
+            box = self._plate(self._words())
+            self.cancel.adjustSize()
+            self.cancel.move(int(box.center().x() - self.cancel.width() / 2), int(box.bottom() + 8))
+
+    def _paint_words(self, p, words):
+        if not words:
+            return
+        box = self._plate(words)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(32, 38, 43, 225))
+        p.drawRoundedRect(box, 6, 6)
+        p.setPen(QtGui.QColor("#FFFFFF"))
+        p.drawText(box, _MIDDLE, words)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._fitted:
+            self.fit()
+        self._place_cancel()
+
+    def wheelEvent(self, event):
+        from hybriddesign.gui import review_nav
+        at_pointer, notch = review_nav.wheel()
+        steps = event.angleDelta().y() / 120.0
+        if steps:
+            self.zoom((1.0 / notch) ** steps, event.position() if at_pointer else None)
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton:
+            self._grab = event.position() - self._at
+            self.setCursor(QtCore.Qt.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._grab is not None:
+            self._at = event.position() - self._grab
+            self._fitted = False
+            self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton and self._grab is not None:
+            self._grab = None
+            self.unsetCursor()
+        elif event.button() == QtCore.Qt.RightButton and self.rect().contains(event.position().toPoint()):
+            self.menu_asked.emit(event.globalPosition().toPoint())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == QtCore.Qt.MiddleButton:
+            self.fit()
+        event.accept()
+
+
+def _shown_width(px):
+    return px if px >= 2.0 else 0.6 + 0.7 * px

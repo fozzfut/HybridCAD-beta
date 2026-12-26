@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] HybridCAD: list of the changed files
+
+- Every changed file carries a notice on its first lines (LGPL 2.1,
+  section 2b); the notice refers to this list.
+---
+ CHANGES-HybridCAD.txt | 58 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+ create mode 100644 CHANGES-HybridCAD.txt
+
+diff --git a/CHANGES-HybridCAD.txt b/CHANGES-HybridCAD.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..de22ddcd718db7cb8f19076f824711d1b002d2ba
+--- /dev/null
++++ b/CHANGES-HybridCAD.txt
+@@ -0,0 +1,58 @@
++Changes of HybridCAD in OndselSolver, https://github.com/FreeCAD/OndselSolver, commit 4be80eef02a3486cda0d78f3ccbb308d207a9639
++
++Every changed file carries a notice on its first lines. A = added, M = changed, D = removed.
++Files with a star have no place for a comment.
++
++M   OndselSolver/ASMTAssembly.cpp
++M   OndselSolver/ASMTAssembly.h
++A   OndselSolver/ASMTCouplingJoint.cpp
++A   OndselSolver/ASMTCouplingJoint.h
++M   OndselSolver/ASMTJoint.cpp
++M   OndselSolver/ASMTJoint.h
++M   OndselSolver/ASMTLimit.cpp
++A   OndselSolver/ASMTPinSlotJoint.cpp
++A   OndselSolver/ASMTPinSlotJoint.h
++M   OndselSolver/ASMTRotationLimit.cpp
++M   OndselSolver/ASMTRotationLimit.h
++M   OndselSolver/BasicQuasiIntegrator.cpp
++M   OndselSolver/BasicQuasiIntegrator.h
++M   OndselSolver/CMakeLists.txt
++M   OndselSolver/CoaxialGearConstraintIJ.cpp
++M   OndselSolver/CoaxialGearConstraintIJ.h
++M   OndselSolver/Constraint.cpp
++M   OndselSolver/Constraint.h
++A   OndselSolver/CouplingConstraintIJ.cpp
++A   OndselSolver/CouplingConstraintIJ.h
++A   OndselSolver/CouplingJoint.cpp
++A   OndselSolver/CouplingJoint.h
++M   OndselSolver/GearConstraintIJ.cpp
++M   OndselSolver/GearConstraintIJ.h
++M   OndselSolver/GearJoint.cpp
++M   OndselSolver/Joint.cpp
++M   OndselSolver/Joint.h
++M   OndselSolver/LimitIJ.cpp
++M   OndselSolver/LimitIJ.h
++M   OndselSolver/Part.cpp
++M   OndselSolver/Part.h
++M   OndselSolver/PartFrame.cpp
++M   OndselSolver/PartFrame.h
++A   OndselSolver/PinSlotJoint.cpp
++A   OndselSolver/PinSlotJoint.h
++M   OndselSolver/PosICDragNewtonRaphson.cpp
++M   OndselSolver/PosICNewtonRaphson.cpp
++M   OndselSolver/PosICNewtonRaphson.h
++M   OndselSolver/QuasiIntegrator.cpp
++M   OndselSolver/QuasiIntegrator.h
++M   OndselSolver/RackPinConstraintIJ.cpp
++M   OndselSolver/RackPinConstraintIJ.h
++M   OndselSolver/RackPinJoint.cpp
++M   OndselSolver/RedundantConstraint.cpp
++M   OndselSolver/RedundantConstraint.h
++M   OndselSolver/RotationLimitIJ.cpp
++M   OndselSolver/RotationLimitIJ.h
++M   OndselSolver/ScrewConstraintIJ.cpp
++M   OndselSolver/ScrewConstraintIJ.h
++M   OndselSolver/ScrewJoint.cpp
++M   OndselSolver/System.cpp
++M   OndselSolver/System.h
++M   OndselSolver/SystemSolver.h

@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Import, MeshPart, Measure, Show, Spreadsheet
+
+- Import: the glTF export meshes copies of the shapes at the export
+  quality and does not rely on the display mesh.
+- MeshPart: meshFromShape meshes the faces in parallel.
+- Measure: closing the panel without Save discards the whole
+  measurement.
+- Show: a document without a 3D view of its own, such as a part opened
+  through an assembly, uses the view of the document in edit.
+- Spreadsheet: cells keep the names of the elements they refer to.
+---
+ src/Mod/Import/App/WriterGltf.cpp         | 211 +++++++++++++++++++++-
+ src/Mod/Measure/Gui/TaskMeasure.cpp       |   7 +-
+ src/Mod/MeshPart/App/Mesher.cpp           |  13 +-
+ src/Mod/Show/SceneDetails/Camera.py       |  16 +-
+ src/Mod/Show/SceneDetails/ClipPlane.py    |  23 ++-
+ src/Mod/Show/ShowUtils.py                 |  29 +++
+ src/Mod/Spreadsheet/App/Cell.cpp          |  19 ++
+ src/Mod/Spreadsheet/App/Cell.h            |   3 +
+ src/Mod/Spreadsheet/App/PropertySheet.cpp |  53 +++++-
+ 9 files changed, 347 insertions(+), 27 deletions(-)
+
+diff --git a/src/Mod/Import/App/WriterGltf.cpp b/src/Mod/Import/App/WriterGltf.cpp
+index d22e17098aa4e132e06d7961451f319503bca102..7f6db073a9d4ad360f850b75bbab78eb9a1730c7 100644
+--- a/src/Mod/Import/App/WriterGltf.cpp
++++ b/src/Mod/Import/App/WriterGltf.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2023 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+@@ -22,18 +23,221 @@
+  **************************************************************************/
+ 
+ 
++#include <string>
++#include <utility>
++#include <vector>
++
+ #include <boost/core/ignore_unused.hpp>
+-#include <Standard_Version.hxx>
+-#include <TColStd_IndexedDataMapOfStringString.hxx>
++#include <BRepBuilderAPI_Copy.hxx>
++#include <BRepMesh_IncrementalMesh.hxx>
++#include <IMeshTools_Parameters.hxx>
+ #include <Message_ProgressRange.hxx>
++#include <Precision.hxx>
+ #include <RWGltf_CafWriter.hxx>
++#include <Standard_Failure.hxx>
++#include <Standard_Version.hxx>
++#include <TColStd_IndexedDataMapOfStringString.hxx>
++#include <TDF_Label.hxx>
++#include <TDF_LabelSequence.hxx>
++#include <TopExp.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <XCAFDoc_DocumentTool.hxx>
++#include <XCAFDoc_ShapeMapTool.hxx>
++#include <XCAFDoc_ShapeTool.hxx>
++#include <gp.hxx>
+ 
+ #include "WriterGltf.h"
++#include "Tools.h"
++#include <App/Application.h>
++#include <Base/Console.h>
+ #include <Base/Exception.h>
++#include <Base/Parameter.h>
++#include <Base/Tools.h>
++#include <Mod/Part/App/Tools.h>
+ #include <Mod/Part/App/encodeFilename.h>
+ 
+ using namespace Import;
+ 
++namespace
++{
++
++/// Mesh parameters of the glTF export: the tessellation settings of Mod/Part (MeshDeviation,
++/// MeshAngularDeflection) with the deflection formula of Part::Tools::getDeflection. They are read
++/// as PartGui::ViewProviderPartExt::loadParameter() reads them (float values), so a shape without
++/// view settings of its own gets the same mesh in the file as on screen. The quality of a particular
++/// view is not used: it is a display property, and FreeCADCmd has no views.
++IMeshTools_Parameters exportMeshParameters(const TopoDS_Shape& shape)
++{
++    ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
++        "User parameter:BaseApp/Preferences/Mod/Part"
++    );
++    const auto deviation = static_cast<float>(hGrp->GetFloat("MeshDeviation", 0.2));
++    const auto angularDeflection = static_cast<float>(hGrp->GetFloat("MeshAngularDeflection", 28.65));
++
++    Standard_Real deflection = Part::Tools::getDeflection(shape, deviation);
++    // OCCT 7.6+ rejects a zero deflection (e.g. a single vertex), handled as in the view
++    if (deflection < gp::Resolution()) {
++        deflection = Precision::Confusion();
++    }
++
++    IMeshTools_Parameters params;
++    params.Deflection = deflection;
++    params.Relative = Standard_False;
++    params.Angle = Base::toRadians(static_cast<double>(angularDeflection));
++    params.InParallel = Standard_True;
++    // the copy has no triangulation; a coarser one must never be taken over
++    params.AllowQualityDecrease = Standard_False;
++    return params;
++}
++
++std::string labelText(const TDF_Label& label)
++{
++    std::string name = Import::Tools::labelName(label);
++    return name.empty() ? std::string("<unnamed>") : name;
++}
++
++/// A label (part, component or assembly) with sub-shape labels, which carry face and edge styles.
++struct SubShapeOwner
++{
++    TDF_Label label;
++    TopoDS_Shape shape;
++    std::vector<std::pair<TDF_Label, TopoDS_Shape>> subShapes;
++};
++
++void collectSubShapeOwner(const TDF_Label& label, std::vector<SubShapeOwner>& owners)
++{
++    TDF_LabelSequence subLabels;
++    if (!XCAFDoc_ShapeTool::GetSubShapes(label, subLabels)) {
++        return;
++    }
++    SubShapeOwner owner {label, XCAFDoc_ShapeTool::GetShape(label), {}};
++    for (int i = 1; i <= subLabels.Length(); ++i) {
++        owner.subShapes.emplace_back(subLabels.Value(i), XCAFDoc_ShapeTool::GetShape(subLabels.Value(i)));
++    }
++    owners.push_back(std::move(owner));
++}
++
++/// Point the sub-shape labels of an owner whose shape was rebuilt from copies to the corresponding
++/// sub-shapes of its new shape. A topological copy keeps the structure, so the n-th sub-shape found
++/// by TopExp::MapShapes in the old shape corresponds to the n-th one in the new shape.
++void moveSubShapeLabels(const Handle(XCAFDoc_ShapeTool)& shapeTool, const SubShapeOwner& owner)
++{
++    const TopoDS_Shape newShape = XCAFDoc_ShapeTool::GetShape(owner.label);
++    if (newShape.IsEqual(owner.shape)) {
++        return;  // not built from a replaced part
++    }
++
++    TopTools_IndexedMapOfShape oldMap;
++    TopTools_IndexedMapOfShape newMap;
++    TopExp::MapShapes(owner.shape, oldMap);
++    TopExp::MapShapes(newShape, newMap);
++    const bool sameStructure = oldMap.Extent() == newMap.Extent();
++
++    int lost = 0;
++    for (const auto& [subLabel, oldSub] : owner.subShapes) {
++        const int index = oldMap.FindIndex(oldSub);
++        if (index == 0) {
++            // Not a sub-shape of the owner's shape: a label left behind when an exporter set the
++            // shape again (ExportOCAF::reallocateFreeShape sets the placed shape over the unplaced one).
++            // The writer only meets sub-shapes of the owner's shape, so this style never reached a
++            // file before either; there is nothing to move.
++            continue;
++        }
++        if (!sameStructure || newMap(index).ShapeType() != oldSub.ShapeType()) {
++            ++lost;
++            continue;
++        }
++        shapeTool->SetShape(subLabel, newMap(index).Oriented(oldSub.Orientation()));
++    }
++
++    // components keep their own sub-shape map (ExportOCAF2::setupObject)
++    Handle(XCAFDoc_ShapeMapTool) mapTool;
++    if (!XCAFDoc_ShapeTool::IsSimpleShape(owner.label)
++        && owner.label.FindAttribute(XCAFDoc_ShapeMapTool::GetID(), mapTool)) {
++        mapTool->SetShape(newShape);
++    }
++
++    if (lost > 0) {
++        Base::Console().warning(
++            "glTF export: {} face/edge style(s) of '{}' could not be transferred to the export mesh\n",
++            lost,
++            labelText(owner.label)
++        );
++    }
++}
++
++/// The glTF writer takes the triangulation stored in the shapes of the XCAF document. These are the
++/// shapes of the FreeCAD objects (the same TShape), so the file got whatever mesh a view or a tool
++/// left there, and nothing in FreeCADCmd. Meshing them here would write into the document shapes.
++/// Instead every part (simple shape label) of this temporary document gets a topological copy (own
++/// TShapes, shared geometry, no mesh) meshed at export quality, and the document is pointed to the
++/// copies; instances stay references to their part. Styles on sub-shapes are moved to the copies.
++void meshPartsOnCopies(const Handle(TDocStd_Document)& hDoc)
++{
++    if (hDoc.IsNull() || !XCAFDoc_DocumentTool::IsXCAFDocument(hDoc)) {
++        return;
++    }
++    Handle(XCAFDoc_ShapeTool) shapeTool = XCAFDoc_DocumentTool::ShapeTool(hDoc->Main());
++
++    TDF_LabelSequence labels;
++    shapeTool->GetShapes(labels);
++
++    std::vector<SubShapeOwner> owners;
++    for (int i = 1; i <= labels.Length(); ++i) {
++        const TDF_Label& label = labels.Value(i);
++        collectSubShapeOwner(label, owners);
++        TDF_LabelSequence components;
++        if (XCAFDoc_ShapeTool::GetComponents(label, components)) {
++            for (int j = 1; j <= components.Length(); ++j) {
++                collectSubShapeOwner(components.Value(j), owners);
++            }
++        }
++    }
++
++    int replaced = 0;
++    for (int i = 1; i <= labels.Length(); ++i) {
++        const TDF_Label& label = labels.Value(i);
++        if (!XCAFDoc_ShapeTool::IsSimpleShape(label)) {
++            continue;  // assemblies are rebuilt from their components below
++        }
++        const TopoDS_Shape shape = XCAFDoc_ShapeTool::GetShape(label);
++        if (Part::Tools::isShapeEmpty(shape)) {
++            continue;  // nothing to mesh (the view skips such shapes as well)
++        }
++        try {
++            BRepBuilderAPI_Copy copier(shape, Standard_False, Standard_False);
++            const TopoDS_Shape copy = copier.Shape();
++            BRepMesh_IncrementalMesh mesher(copy, exportMeshParameters(copy));
++            if (!mesher.IsDone()) {
++                Base::Console().warning(
++                    "glTF export: '{}' could not be meshed and is written without its own mesh\n",
++                    labelText(label)
++                );
++                continue;
++            }
++            shapeTool->SetShape(label, copy);
++            ++replaced;
++        }
++        catch (const Standard_Failure& e) {
++            Base::Console().warning(
++                "glTF export: '{}' could not be meshed ({}) and is written without its own mesh\n",
++                labelText(label),
++                e.GetMessageString()
++            );
++        }
++    }
++    if (replaced == 0) {
++        return;
++    }
++
++    shapeTool->UpdateAssemblies();
++    for (const auto& owner : owners) {
++        moveSubShapeLabels(shapeTool, owner);
++    }
++}
++
++}  // namespace
++
+ WriterGltf::WriterGltf(const Base::FileInfo& file)  // NOLINT
+     : file {file}
+ {}
+@@ -43,6 +247,9 @@ void WriterGltf::write(Handle(TDocStd_Document) hDoc) const  // NOLINT
+     std::string utf8Name = file.filePath();
+     std::string name8bit = Part::encodeFilename(utf8Name);
+ 
++    // the export builds its own mesh and never reads or writes the mesh of the document shapes
++    meshPartsOnCopies(hDoc);
++
+     TColStd_IndexedDataMapOfStringString aMetadata;
+     RWGltf_CafWriter aWriter(name8bit.c_str(), file.hasExtension("glb"));
+     aWriter.SetTransformationFormat(RWGltf_WriterTrsfFormat_Compact);
+diff --git a/src/Mod/Measure/Gui/TaskMeasure.cpp b/src/Mod/Measure/Gui/TaskMeasure.cpp
+index a77acb89016f8ba20acdcf5ea570610ec04e61de..9cf9b3babb5206daf640dcd3970b620498a770f1 100644
+--- a/src/Mod/Measure/Gui/TaskMeasure.cpp
++++ b/src/Mod/Measure/Gui/TaskMeasure.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2023 David Friedli <david[at]friedli-be.ch>             *
+@@ -564,10 +565,10 @@ bool TaskMeasure::reject()
+ {
+     removeObject();
+ 
+-    // Commit after removing the preview measurement so only intended changes (sector flip)
+-    // remain in the document transaction.
++    // Closing without Save discards the complete pending measurement command.
++    // Saved measurements were already committed by apply().
+     if (mTargetDoc) {
+-        mTargetDoc->commitCommand();
++        mTargetDoc->abortCommand();
+     }
+     closeDialog();
+     return false;
+diff --git a/src/Mod/MeshPart/App/Mesher.cpp b/src/Mod/MeshPart/App/Mesher.cpp
+index 30c665be6001fa05c415032bf18246b96428a057..841dc148926ffcdeeb0e324582813da6332779c3 100644
+--- a/src/Mod/MeshPart/App/Mesher.cpp
++++ b/src/Mod/MeshPart/App/Mesher.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2010 Werner Mayer <wmayer[at]users.sourceforge.net>     *
+@@ -228,7 +229,17 @@ Mesh::MeshObject* Mesher::createStandard() const
+ {
+     if (!shape.IsNull()) {
+         BRepTools::Clean(shape);
+-        BRepMesh_IncrementalMesh aMesh(shape, deflection, relative, angularDeflection);
++        // K-MESH-PREVIEW: faces in parallel, as FreeCAD's display mesh (ViewProviderPartExt) and
++        // TopoShape::getFaces (Part.Shape.tessellate) already mesh. BRepMesh discretises every edge
++        // before any face, so each face is meshed from the same boundary on any thread and the
++        // result does not depend on the scheduling (same triangulations as the serial call).
++        BRepMesh_IncrementalMesh aMesh(
++            shape,
++            deflection,
++            relative,
++            angularDeflection,
++            /*isInParallel*/ Standard_True
++        );
+     }
+ 
+     std::vector<Part::TopoShape::Domain> domains;
+diff --git a/src/Mod/Show/SceneDetails/Camera.py b/src/Mod/Show/SceneDetails/Camera.py
+index 56b0d68470bdb3aacdc1a6a7a49b9eddc00e0c18..02eead5ae2b2f19c6e535659a068f05f4fbd43f8 100644
+--- a/src/Mod/Show/SceneDetails/Camera.py
++++ b/src/Mod/Show/SceneDetails/Camera.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ # /***************************************************************************
+ # *   Copyright (c) 2019 Victor Titov (DeepSOIC) <vv.titov@gmail.com>       *
+@@ -37,14 +38,15 @@ class Camera(SceneDetail):
+         self.key = "the_cam"
+ 
+     def _viewer(self):
+-        gdoc = FreeCADGui.getDocument(self.doc.Name)
+-        v = gdoc.activeView()
+-        if not hasattr(v, "getCamera"):
+-            v = gdoc.mdiViewsOfType("Gui::View3DInventor")[0]
+-        return v
++        from Show.ShowUtils import viewer3D
++
++        return viewer3D(self.doc, "getCamera")
+ 
+     def scene_value(self):
+-        return self._viewer().getCamera()
++        viewer = self._viewer()
++        return viewer.getCamera() if viewer is not None else None
+ 
+     def apply_data(self, val):
+-        self._viewer().setCamera(val)
++        viewer = self._viewer()
++        if viewer is not None and val is not None:
++            viewer.setCamera(val)
+diff --git a/src/Mod/Show/SceneDetails/ClipPlane.py b/src/Mod/Show/SceneDetails/ClipPlane.py
+index c973e329cfac6f298229eb913d2aaa6684513287..976811a2d598db20b947f6358b8a0a9ff0cd5bf0 100644
+--- a/src/Mod/Show/SceneDetails/ClipPlane.py
++++ b/src/Mod/Show/SceneDetails/ClipPlane.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ # /***************************************************************************
+ # *   Copyright (c) 2019 Victor Titov (DeepSOIC) <vv.titov@gmail.com>       *
+@@ -53,19 +54,17 @@ class ClipPlane(SceneDetail):
+ 
+     def apply_data(self, val):
+         enable, pla = val
++        viewer = self._viewer()
++        if viewer is None:
++            return  # no 3D view to clip
+         if enable != 0:
+-            self._viewer().toggleClippingPlane(enable, pla=pla)
++            viewer.toggleClippingPlane(enable, pla=pla)
+         else:
+-            self._viewer().toggleClippingPlane(enable)
++            viewer.toggleClippingPlane(enable)
+ 
+     def _viewer(self):
+-        if self.doc is None:
+-            # Originally used edit document but now multiple documents can
+-            # be in edit so use the active document as fall back
+-            gdoc = Gui.ActiveDocument
+-        else:
+-            gdoc = Gui.getDocument(self.doc.Name)
+-        v = gdoc.activeView()
+-        if not hasattr(v, "toggleClippingPlane"):
+-            v = gdoc.mdiViewsOfType("Gui::View3DInventor")[0]
+-        return v
++        # Originally used edit document but now multiple documents can
++        # be in edit so use the active document as fall back (doc None)
++        from Show.ShowUtils import viewer3D
++
++        return viewer3D(self.doc, "toggleClippingPlane")
+diff --git a/src/Mod/Show/ShowUtils.py b/src/Mod/Show/ShowUtils.py
+index 58c1e2c296d9a850beb1f59dcd7b4003566335e6..d5f529ef3dad729d3b9298485a725b1af2f0b4f6 100644
+--- a/src/Mod/Show/ShowUtils.py
++++ b/src/Mod/Show/ShowUtils.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ # /***************************************************************************
+ # *   Copyright (c) 2019 Victor Titov (DeepSOIC) <vv.titov@gmail.com>       *
+@@ -23,6 +24,34 @@
+ # ***************************************************************************/
+ 
+ 
++def viewer3D(doc, attribute):
++    """viewer3D(doc, attribute): the 3D view a scene detail of App document `doc` works on (None: the active
++    document), or None when there is no 3D view at all.
++
++    First the document's active view if it has `attribute`, else the document's first 3D view - as before. A
++    document without a 3D view of its own (a part file opened through an assembly, whose sketch is edited in place in
++    the assembly's view) then takes the view of the document in edit, then the active document's."""
++    import FreeCADGui as Gui
++
++    candidates = []
++    if doc is None:
++        candidates.append(Gui.ActiveDocument)
++    else:
++        candidates.append(Gui.getDocument(doc.Name))
++    candidates.append(Gui.editDocument())
++    candidates.append(Gui.ActiveDocument)
++    for gdoc in candidates:
++        if gdoc is None:
++            continue
++        view = gdoc.activeView()
++        if hasattr(view, attribute):
++            return view
++        views = gdoc.mdiViewsOfType("Gui::View3DInventor")
++        if views:
++            return views[0]
++    return None
++
++
+ def is3DObject(obj):
+     """is3DObject(obj): tests if the object has some 3d geometry.
+     TempoVis is made only for objects in 3d view, so all objects that don't pass this check are ignored by TempoVis.
+diff --git a/src/Mod/Spreadsheet/App/Cell.cpp b/src/Mod/Spreadsheet/App/Cell.cpp
+index ea49571bc588dab12fd083ed67ca783429c05e69..c7818a28da61c6a7eb8ccf98f824bf44669d31a6 100644
+--- a/src/Mod/Spreadsheet/App/Cell.cpp
++++ b/src/Mod/Spreadsheet/App/Cell.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2015 Eivind Kvedalen <eivind@kvedalen.name>             *
+@@ -918,6 +919,11 @@ void Cell::save(Base::Writer& writer) const
+ }
+ 
+ void Cell::save(std::ostream& os, const char* indent, bool noContent) const
++{
++    save(os, indent, noContent, false);
++}
++
++void Cell::save(std::ostream& os, const char* indent, bool noContent, bool copied) const
+ {
+     if (!isUsed()) {
+         return;
+@@ -932,6 +938,19 @@ void Cell::save(std::ostream& os, const char* indent, bool noContent) const
+             std::string content;
+             getStringContent(content, true);
+             os << "content=\"" << App::Property::encodeAttribute(content) << "\" ";
++            // the element names that the references of the expression keep stand beside the
++            // content, which shows their indices only; a copy of the sheet is made by exporting it
++            const Sheet* sheet = owner->sheet();
++            const std::string kept = expression
++                ? owner->keptElementNameAttributes(
++                      *expression,
++                      content,
++                      copied || (sheet && sheet->isExporting())
++                  )
++                : std::string();
++            if (!kept.empty()) {
++                os << kept << ' ';
++            }
+         }
+     }
+ 
+diff --git a/src/Mod/Spreadsheet/App/Cell.h b/src/Mod/Spreadsheet/App/Cell.h
+index d038dd76da43237b94325c859c12aeedee77ab89..1e0f823c7ebed952b08ed892ebf43d3da4cff623 100644
+--- a/src/Mod/Spreadsheet/App/Cell.h
++++ b/src/Mod/Spreadsheet/App/Cell.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2015 Eivind Kvedalen <eivind@kvedalen.name>             *
+@@ -125,6 +126,8 @@ public:
+ 
+     void save(Base::Writer& writer) const;
+     void save(std::ostream& os, const char* indent, bool noContent) const;
++    /// As above; copied tells that the cell is written for a copy of it, not for its document
++    void save(std::ostream& os, const char* indent, bool noContent, bool copied) const;
+ 
+     bool isUsed() const;
+ 
+diff --git a/src/Mod/Spreadsheet/App/PropertySheet.cpp b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+index 80392cc4294502d34d7732430e80a3b145873a64..5e8318f77ffaace458326977cfdd255f7f4f3929 100644
+--- a/src/Mod/Spreadsheet/App/PropertySheet.cpp
++++ b/src/Mod/Spreadsheet/App/PropertySheet.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2015 Eivind Kvedalen <eivind@kvedalen.name>             *
+@@ -200,6 +201,25 @@ std::tuple<CellAddress, CellAddress> extractRange(const std::vector<CellAddress>
+     }
+     return std::make_tuple(firstRowAndColumn, lastRowAndColumn);
+ }
++
++// The element names read from a document for the cells of a sheet (see
++// App::PropertyExpressionContainer::KeptElementNames). Restore() reads them with the cells, and
++// they wait here for afterRestore(), which parses the content of the cells: a cell has no
++// expression to hand them to before that. Kept apart from Cell, whose layout the view of the
++// sheet is compiled with.
++using RestoredKeptElementNames
++    = std::map<CellAddress, PropertyExpressionContainer::KeptElementNames>;
++std::map<const PropertySheet*, RestoredKeptElementNames> restoredKeptElementNames;
++
++// The element names saved with the <Cell> element that the reader has just read
++PropertyExpressionContainer::KeptElementNames readKeptElementNamesOfCell(XMLReader& reader, bool copied)
++{
++    return PropertyExpressionContainer::readKeptElementNames(
++        reader,
++        reader.hasAttribute("content") ? reader.getAttribute<const char*>("content") : "",
++        copied
++    );
++}
+ }  // namespace
+ 
+ std::vector<CellAddress> PropertySheet::getUsedCells() const
+@@ -302,6 +322,7 @@ PropertySheet::PropertySheet(const PropertySheet& other)
+ 
+ PropertySheet::~PropertySheet()
+ {
++    restoredKeptElementNames.erase(this);
+     clear();
+ }
+ 
+@@ -429,6 +450,7 @@ void PropertySheet::Restore(Base::XMLReader& reader)
+         PropertyExpressionContainer::Restore(reader);
+     }
+ 
++    restoredKeptElementNames.erase(this);
+     for (int i = 0; i < Cnt; i++) {
+         reader.readElement("Cell");
+ 
+@@ -442,6 +464,12 @@ void PropertySheet::Restore(Base::XMLReader& reader)
+ 
+             cell->restore(reader);
+ 
++            // a sheet that is imported under another name is a copy
++            auto kept = readKeptElementNamesOfCell(reader, reader.doNameMapping());
++            if (!kept.empty()) {
++                restoredKeptElementNames[this].emplace(address, std::move(kept));
++            }
++
+             int rows, cols;
+             if (cell->getSpans(rows, cols) && (rows > 1 || cols > 1)) {
+                 mergeCells(address, CellAddress(address.row() + rows - 1, address.col() + cols - 1));
+@@ -477,7 +505,7 @@ void PropertySheet::copyCells(Base::Writer& writer, const std::vector<Range>& ra
+         do {
+             auto cell = getValue(*range);
+             if (cell && cell->isUsed()) {
+-                cell->save(writer);
++                cell->save(writer.Stream(), writer.ind(), false, true);
+             }
+         } while (range.next());
+         writer.decInd();
+@@ -575,6 +603,13 @@ void PropertySheet::pasteCells(XMLReader& reader, Range dstRange)
+                         coffset_cur = coffset;
+                         newCellAddr = dst;
+                         cell->restore(reader, true);
++                        // the content is parsed by now; the cells that follow copy this one
++                        if (cell->expression) {
++                            restoreKeptElementNames(
++                                *cell->expression,
++                                readKeptElementNamesOfCell(reader, true)
++                            );
++                        }
+                     }
+                     else {
+                         roffset_cur = r * range.rowCount();
+@@ -1780,7 +1815,13 @@ void PropertySheet::hasSetValue()
+ 
+     std::map<App::DocumentObject*, bool> deps;
+     std::vector<std::string> labels;
+-    unregisterElementReference();
++    // Same rule as in App::PropertyExpressionEngine::hasSetValue(): drop the
++    // element references only when the expressions are visited below, which
++    // registers them again. While restoring they are not visited, so the
++    // references registered by onContainerRestored() stay.
++    if (!restoring) {
++        unregisterElementReference();
++    }
+     UpdateElementReferenceExpressionVisitor<PropertySheet> v(*this);
+     for (auto& d : data) {
+         auto expr = d.second->expression.get();
+@@ -1859,8 +1900,16 @@ void PropertySheet::afterRestore()
+     PropertyExpressionContainer::afterRestore();
+     {
+         ObjectIdentifier::DocumentMapper mapper(this->_DocMap);
++        RestoredKeptElementNames kept;
++        if (auto restored = restoredKeptElementNames.extract(this)) {
++            kept = std::move(restored.mapped());
++        }
+         for (auto& d : data) {
+             d.second->afterRestore();
++            const auto names = kept.find(d.first);
++            if (names != kept.end() && d.second->expression) {
++                restoreKeptElementNames(*d.second->expression, names->second);
++            }
+         }
+     }
+ 

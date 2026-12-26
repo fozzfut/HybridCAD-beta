@@ -1,0 +1,957 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TKBool: sweeps that fold over themselves are refused with a
+ reason
+
+- BRepFill_PipeShell checks the sweep: a profile that folds over itself,
+  a sharp corner inside the path and an overrun of a mitre end with an
+  error and a witness on the path.
+- Faces of 2D offsets and of rebuilt fillets come in the order of the
+  input, not of addresses in memory.
+---
+ .../TKBool/BRepFill/BRepFill_OffsetWire.cxx   |  66 +-
+ .../TKBool/BRepFill/BRepFill_PipeShell.cxx    | 646 +++++++++++++++++-
+ .../TKBool/BRepFill/BRepFill_PipeShell.hxx    |  26 +
+ src/ModelingAlgorithms/TKBool/EXTERNLIB.cmake |   2 +
+ .../TopOpeBRepBuild/TopOpeBRepBuild_FREGU.cxx |  41 +-
+ 5 files changed, 759 insertions(+), 22 deletions(-)
+
+diff --git a/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_OffsetWire.cxx b/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_OffsetWire.cxx
+index d15528f65198774d8d79b1c9831073d2b500ca3e..29d937331eaea204613cf80658672f4d6ec71236 100644
+--- a/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_OffsetWire.cxx
++++ b/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_OffsetWire.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1995-04-20
+ // Created by: Bruno DUMORTIER
+ // Copyright (c) 1995-1999 Matra Datavision
+@@ -395,35 +396,68 @@ const NCollection_List<TopoDS_Shape>& BRepFill_OffsetWire::GeneratedShapes(
+     if (!myMapSpine.IsEmpty())
+     {
+       // myMapSpine can be empty if passed by PerformWithBilo.
+-      NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>::Iterator it(
+-        myMapSpine);
+-      for (; it.More(); it.Next())
++      // DET determinism class: the pieces of the work spine are visited in the work spine's own
++      // sub-shape order (TopExp::MapShapes), not in the hash order of myMapSpine (TShape addresses);
++      // the lists of generated shapes are concatenated in this order, so Generated() is the same on
++      // every run. Keys that are not sub-shapes of the work spine (not expected) follow, so none is lost.
++      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aKeys; // stored keys of myMapSpine
++      for (NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>::Iterator it(
++             myMapSpine);
++           it.More();
++           it.Next())
++      {
++        aKeys.Add(it.Key());
++      }
++      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aSpineOrder;
++      if (!myWorkSpine.IsNull())
++      {
++        TopExp::MapShapes(myWorkSpine, aSpineOrder);
++      }
++      NCollection_Map<int>           aSeen;
++      NCollection_List<TopoDS_Shape> aOrderedKeys;
++      for (int i = 1; i <= aSpineOrder.Extent(); ++i)
++      {
++        const int aKeyIdx = aKeys.FindIndex(aSpineOrder(i));
++        if (aKeyIdx > 0 && aSeen.Add(aKeyIdx))
++        {
++          aOrderedKeys.Append(aKeys(aKeyIdx));
++        }
++      }
++      for (int aKeyIdx = 1; aKeyIdx <= aKeys.Extent(); ++aKeyIdx)
++      {
++        if (aSeen.Add(aKeyIdx))
++        {
++          aOrderedKeys.Append(aKeys(aKeyIdx));
++        }
++      }
++      for (NCollection_List<TopoDS_Shape>::Iterator itK(aOrderedKeys); itK.More(); itK.Next())
+       {
+-        if (myMap.Contains(it.Key()))
++        const TopoDS_Shape& aKey   = itK.Value();
++        const TopoDS_Shape& aValue = myMapSpine.Find(aKey);
++        if (myMap.Contains(aKey))
+         {
+-          if (!myMap.Contains(it.Value()))
++          if (!myMap.Contains(aValue))
+           {
+             NCollection_List<TopoDS_Shape> L;
+-            myMap.Add(it.Value(), L);
++            myMap.Add(aValue, L);
+           }
+-          if (!it.Value().IsSame(it.Key()))
++          if (!aValue.IsSame(aKey))
+           {
+-            myMap.ChangeFromKey(it.Value()).Append(myMap.ChangeFromKey(it.Key()));
+-            myMap.RemoveKey(it.Key());
++            myMap.ChangeFromKey(aValue).Append(myMap.ChangeFromKey(aKey));
++            myMap.RemoveKey(aKey);
+           }
+         }
+-        if (myMap.Contains(it.Key().Reversed()))
++        if (myMap.Contains(aKey.Reversed()))
+         {
+-          if (!myMap.Contains(it.Value().Reversed()))
++          if (!myMap.Contains(aValue.Reversed()))
+           {
+             NCollection_List<TopoDS_Shape> L;
+-            myMap.Add(it.Value().Reversed(), L);
++            myMap.Add(aValue.Reversed(), L);
+           }
+-          if (!it.Value().IsSame(it.Key()))
++          if (!aValue.IsSame(aKey))
+           {
+-            myMap.ChangeFromKey(it.Value().Reversed())
+-              .Append(myMap.ChangeFromKey(it.Key().Reversed()));
+-            myMap.RemoveKey(it.Key().Reversed());
++            myMap.ChangeFromKey(aValue.Reversed()).Append(myMap.ChangeFromKey(aKey.Reversed()));
++            myMap.RemoveKey(aKey.Reversed());
+           }
+         }
+       }
+diff --git a/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.cxx b/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.cxx
+index 7fe332236ccce89c60d1c40f72cf137714c0c08c..2964d3ed2457c0760cd4d98183f1a4e8b7c37100 100644
+--- a/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.cxx
++++ b/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1998-07-22
+ // Created by: Philippe MANGIN
+ // Copyright (c) 1998-1999 Matra Datavision
+@@ -75,6 +76,27 @@
+ #include <TopoDS_Wire.hxx>
+ 
+ #include <cstdio>
++#include <Adaptor3d_Curve.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <Standard_Failure.hxx>
++#include <BRepBndLib.hxx>
++#include <BRepLib_FindSurface.hxx>
++#include <Bnd_Box.hxx>
++#include <GeomAdaptor_Curve.hxx>
++#include <GeomCert_CurveEnclosure.hxx>
++#include <GeomFill_LocationLaw.hxx>
++#include <Geom_Plane.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopoDS_Edge.hxx>
++#include <gp_Ax3.hxx>
++#include <gp_Circ.hxx>
++#include <gp_Elips.hxx>
++#include <gp_Mat.hxx>
++#include <gp_Vec2d.hxx>
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <vector>
+ IMPLEMENT_STANDARD_RTTIEXT(BRepFill_PipeShell, Standard_Transient)
+ 
+ // Specification Guide
+@@ -89,6 +111,554 @@ static bool BuildBoundaries(const BRepFill_Sweep&                   theSweep,
+                             TopoDS_Shape&                           theBottom,
+                             TopoDS_Shape&                           theTop);
+ 
++//=======================================================================
++// NS-3: regularity of the sweep (a sweep that folds over itself or turns
++// inside out is an error, not a valid body).
++//
++// The single-section sweep maps (s, p) -> V(s) + M(s) p, s on the spine, p in the
++// planar profile region placed in the local frame of the location law. Its Jacobian
++// with respect to (s, a, b) (a, b: orthonormal basis of the profile plane) is
++//   J(s, p) = (V'(s) + M'(s) p) . (M(s) a x M(s) b) = c0(s) + c(s) . p,
++// linear in p. The sweep of the section region is locally injective iff J keeps one
++// sign on (spine) x (profile region); J = 0 is the fold (Jacobian rank deficiency of
++// swept volumes, Abdel-Malek & Yeh 1997). For a section in the normal plane of a
++// tangent-following trihedron J = |V'| (1 - kappa * (N . p)): the regularity
++// condition 1 - d * kappa > 0 of offsets/sweeps (Maekawa 1999).
++//
++// Certified pass: for a tangent-following trihedron and a profile in the normal
++// plane, J > 0 is proved on a spine piece when kappa_max(piece) * (Rmax + Tol3d) < 1,
++// with kappa_max from the interval enclosure of the spine (TKGeomCert) and Rmax an
++// upper bound of |p| (bounding box of the local profile).
++// Otherwise the piece is sampled (density from the certified turning angle) and the
++// smallest margins are refined; a violation is reported only with a witness: a point
++// s where the profile comes within Tol3d of the fold line {J = 0} (or crosses it), or
++// two samples with J of opposite sign (a zero lies between them). A distance of the
++// profile to the fold line is a Jacobian margin, not a distance field of the body.
++//=======================================================================
++
++namespace
++{
++
++//! theM * theV
++static gp_XYZ NS3_Mul(const gp_Mat& theM, const gp_XYZ& theV)
++{
++  gp_XYZ aR = theV;
++  aR.Multiply(theM);
++  return aR;
++}
++
++//! Extremes of a linear functional g.p over the profile (local coordinates):
++//! exact for lines, circles and ellipses; genuine curve points for other curves.
++struct NS3_ProfileSupport
++{
++  struct Conic
++  {
++    gp_XYZ C, X, Y;
++    double RX, RY, T0, T1;
++  };
++
++  std::vector<gp_XYZ> Points;
++  std::vector<Conic>  Conics;
++
++  static bool InRange(double theT, double theT0, double theT1)
++  {
++    const double aPer = 2.0 * M_PI;
++    double       aT   = theT0 + std::fmod(theT - theT0, aPer);
++    if (aT < theT0)
++      aT += aPer;
++    return aT <= theT1;
++  }
++
++  void Extremes(const gp_XYZ& theG, double& theMin, double& theMax) const
++  {
++    theMin = RealLast();
++    theMax = RealFirst();
++    for (const gp_XYZ& aP : Points)
++    {
++      const double aV = theG.Dot(aP);
++      theMin          = std::min(theMin, aV);
++      theMax          = std::max(theMax, aV);
++    }
++    for (const Conic& aC : Conics)
++    {
++      const double aA = aC.RX * theG.Dot(aC.X);
++      const double aB = aC.RY * theG.Dot(aC.Y);
++      const double aR = std::sqrt(aA * aA + aB * aB);
++      if (aR <= 0.0)
++        continue;
++      const double aBase = theG.Dot(aC.C);
++      const double aTMax = std::atan2(aB, aA);
++      if (InRange(aTMax, aC.T0, aC.T1))
++        theMax = std::max(theMax, aBase + aR);
++      if (InRange(aTMax + M_PI, aC.T0, aC.T1))
++        theMin = std::min(theMin, aBase - aR);
++    }
++  }
++};
++
++//! Builds the support of a closed planar profile; returns false when the check does
++//! not apply (open or non-planar profile, degenerate data).
++static bool NS3_MakeProfile(const TopoDS_Wire&  theW,
++                            const double        theTol,
++                            NS3_ProfileSupport& theS,
++                            gp_XYZ&             theA,
++                            gp_XYZ&             theB,
++                            double&             theRmax)
++{
++  if (theW.IsNull())
++    return false;
++  TopoDS_Vertex aV1, aV2;
++  TopExp::Vertices(theW, aV1, aV2);
++  if (aV1.IsNull() || !aV1.IsSame(aV2))
++    return false; // open profile: not a region
++  BRepLib_FindSurface aFS(theW, theTol, true, true);
++  if (!aFS.Found())
++    return false; // non-planar profile
++  occ::handle<Geom_Plane> aPl = occ::down_cast<Geom_Plane>(aFS.Surface());
++  if (aPl.IsNull())
++    return false;
++  gp_Ax3 aPos = aPl->Position();
++  if (!aFS.Location().IsIdentity())
++    aPos.Transform(aFS.Location().Transformation());
++  theA = aPos.XDirection().XYZ();
++  theB = aPos.YDirection().XYZ();
++
++  for (TopExp_Explorer anExp(theW, TopAbs_EDGE); anExp.More(); anExp.Next())
++  {
++    const TopoDS_Edge& anE = TopoDS::Edge(anExp.Current());
++    if (BRep_Tool::Degenerated(anE))
++      continue;
++    BRepAdaptor_Curve aC(anE);
++    const double      aF = aC.FirstParameter(), aL = aC.LastParameter();
++    if (Precision::IsInfinite(aF) || Precision::IsInfinite(aL))
++      return false;
++    theS.Points.push_back(aC.Value(aF).XYZ());
++    theS.Points.push_back(aC.Value(aL).XYZ());
++    switch (aC.GetType())
++    {
++      case GeomAbs_Line:
++        break;
++      case GeomAbs_Circle: {
++        const gp_Circ aCi = aC.Circle();
++        theS.Conics.push_back({aCi.Location().XYZ(),
++                               aCi.XAxis().Direction().XYZ(),
++                               aCi.YAxis().Direction().XYZ(),
++                               aCi.Radius(),
++                               aCi.Radius(),
++                               aF,
++                               aL});
++        break;
++      }
++      case GeomAbs_Ellipse: {
++        const gp_Elips anEl = aC.Ellipse();
++        theS.Conics.push_back({anEl.Location().XYZ(),
++                               anEl.XAxis().Direction().XYZ(),
++                               anEl.YAxis().Direction().XYZ(),
++                               anEl.MajorRadius(),
++                               anEl.MinorRadius(),
++                               aF,
++                               aL});
++        break;
++      }
++      default: {
++        // genuine points of the curve (witness semantics: a sampled extreme never lies
++        // beyond the true one, so sampling can only miss a violation, never invent one)
++        const int aNbInt = std::max(1, aC.NbIntervals(GeomAbs_C2));
++        const int aN     = std::min(1024, std::max(64, 16 * aNbInt));
++        for (int i = 1; i < aN; ++i)
++          theS.Points.push_back(aC.Value(aF + (aL - aF) * i / aN).XYZ());
++        break;
++      }
++    }
++  }
++  if (theS.Points.empty())
++    return false;
++
++  // certified upper bound of |p| (the box encloses the profile)
++  Bnd_Box aBox;
++  BRepBndLib::Add(theW, aBox, false);
++  if (aBox.IsVoid())
++    return false;
++  double aX[2], aY[2], aZ[2];
++  aBox.Get(aX[0], aY[0], aZ[0], aX[1], aY[1], aZ[1]);
++  theRmax = 0.0;
++  for (int i = 0; i < 2; ++i)
++    for (int j = 0; j < 2; ++j)
++      for (int k = 0; k < 2; ++k)
++        theRmax = std::max(theRmax, gp_XYZ(aX[i], aY[j], aZ[k]).Modulus());
++  return true;
++}
++
++//! Jacobian of the sweep at spine parameter theS of one location law:
++//! [theMin, theMax] = range of J over the profile, theNorm = scale that turns J into
++//! a distance of the profile from the fold line (|c in plane| + 1/(parameter span)).
++static bool NS3_EvalJacobian(const occ::handle<GeomFill_LocationLaw>& theLaw,
++                             const double                             theS,
++                             const NS3_ProfileSupport&                theProf,
++                             const gp_XYZ&                            theA,
++                             const gp_XYZ&                            theB,
++                             const double                             theSpan,
++                             NCollection_Array1<gp_Pnt2d>&            theP2d,
++                             NCollection_Array1<gp_Vec2d>&            theV2d,
++                             double&                                  theMin,
++                             double&                                  theMax,
++                             double&                                  theNorm)
++{
++  gp_Mat aM, aDM;
++  gp_Vec aV, aDV;
++  if (!theLaw->D1(theS, aM, aV, aDM, aDV, theP2d, theV2d))
++    return false;
++  const gp_XYZ aW  = NS3_Mul(aM, theA).Crossed(NS3_Mul(aM, theB)); // world normal of the placed section
++  const double aC0 = aDV.XYZ().Dot(aW);
++  // c_j = (column j of M') . w, so that (M' p) . w = c . p
++  const gp_XYZ aCv(aDM.Column(1).Dot(aW), aDM.Column(2).Dot(aW), aDM.Column(3).Dot(aW));
++  const gp_XYZ aN      = theA.Crossed(theB);
++  const gp_XYZ aCPlane = aCv - aN * aCv.Dot(aN);
++  double       aLo, aHi;
++  theProf.Extremes(aCv, aLo, aHi);
++  theMin  = aC0 + aLo;
++  theMax  = aC0 + aHi;
++  theNorm = aCPlane.Modulus() + 1.0 / theSpan;
++  return true;
++}
++
++//! Tangent discontinuity (G0 corner) of the spine between law theI1 and law theI2,
++//! with the same angular criterion as the corner builder (BRepFill_Sweep::PerformCorner).
++static bool NS3_IsCorner(const occ::handle<BRepFill_LocationLaw>& theLoc,
++                         const int                                theI1,
++                         const int                                theI2,
++                         const double                             theAngMin)
++{
++  double aF, aL;
++  gp_Pnt aP;
++  gp_Vec aT1, aT2;
++  theLoc->Law(theI1)->GetDomain(aF, aL);
++  theLoc->Law(theI1)->GetCurve()->D1(aL, aP, aT1);
++  theLoc->Law(theI2)->GetDomain(aF, aL);
++  theLoc->Law(theI2)->GetCurve()->D1(aF, aP, aT2);
++  if (aT1.Magnitude() <= gp::Resolution() || aT2.Magnitude() <= gp::Resolution())
++    return false;
++  return aT1.Angle(aT2) > theAngMin;
++}
++
++//! Refines a local minimum of the margin on [theLo, theHi] (golden section).
++//! Returns true with theParam when a witness of a fold is found.
++static bool NS3_Refine(const occ::handle<GeomFill_LocationLaw>& theLaw,
++                       double                                   theLo,
++                       double                                   theHi,
++                       const int                                theSign,
++                       const NS3_ProfileSupport&                theProf,
++                       const gp_XYZ&                            theA,
++                       const gp_XYZ&                            theB,
++                       const double                             theSpan,
++                       const double                             theTol3d,
++                       NCollection_Array1<gp_Pnt2d>&            theP2d,
++                       NCollection_Array1<gp_Vec2d>&            theV2d,
++                       double&                                  theParam)
++{
++  const double aG = 0.5 * (std::sqrt(5.0) - 1.0);
++  for (int it = 0; it < 40 && theHi - theLo > Precision::PConfusion(); ++it)
++  {
++    const double aX[2] = {theHi - aG * (theHi - theLo), theLo + aG * (theHi - theLo)};
++    double       aM[2];
++    for (int q = 0; q < 2; ++q)
++    {
++      double aJLo, aJHi, aNorm;
++      if (!NS3_EvalJacobian(theLaw, aX[q], theProf, theA, theB, theSpan, theP2d, theV2d, aJLo, aJHi, aNorm))
++        return false;
++      if ((aJLo <= theTol3d * aNorm && aJHi >= -theTol3d * aNorm)
++          || (aJLo > 0.0 ? 1 : -1) != theSign)
++      {
++        theParam = aX[q];
++        return true;
++      }
++      aM[q] = (theSign > 0 ? aJLo : -aJHi) / aNorm;
++    }
++    if (aM[0] < aM[1])
++      theHi = aX[1];
++    else
++      theLo = aX[0];
++  }
++  return false;
++}
++
++//=======================================================================
++// function : NS3_CheckRegularity
++// purpose  : see the block comment above; fills theEdge/theParam with the witness
++//=======================================================================
++static BRepBuilderAPI_PipeError NS3_CheckRegularity(
++  const occ::handle<BRepFill_LocationLaw>& theLoc,
++  const TopoDS_Wire&                       theLocalSection,
++  const bool                               theTangentFrame,
++  const bool                               theNormalPlaneLaw,
++  const BRepFill_TransitionStyle           theTransition,
++  const double                             theAngMin,
++  const double                             theTol3d,
++  int&                                     theEdge,
++  double&                                  theParam)
++{
++  theEdge  = 0;
++  theParam = 0.0;
++  if (theLoc.IsNull())
++    return BRepBuilderAPI_PipeDone;
++  const int aNbLaw = theLoc->NbLaw();
++
++  // (2) G0 corners with the Transformed transition: the section cannot follow a
++  // trihedron that jumps with the tangent (it is carried over the corner and sheared).
++  if (theTransition == BRepFill_Modified && theTangentFrame)
++  {
++    for (int i = 2; i <= aNbLaw; ++i)
++    {
++      if (NS3_IsCorner(theLoc, i - 1, i, theAngMin))
++      {
++        double aF, aL;
++        theLoc->Law(i)->GetDomain(aF, aL);
++        theEdge  = i;
++        theParam = aF;
++        return BRepBuilderAPI_PipeSharpCorner;
++      }
++    }
++    if (aNbLaw > 0 && theLoc->IsClosed() && NS3_IsCorner(theLoc, aNbLaw, 1, theAngMin))
++    {
++      double aF, aL;
++      theLoc->Law(1)->GetDomain(aF, aL);
++      theEdge  = 1;
++      theParam = aF;
++      return BRepBuilderAPI_PipeSharpCorner;
++    }
++  }
++
++  // (2b) G0 corner inside one spine edge (a C0 knot where the tangent turns): no
++  // transition acts inside an edge, the tangent-following trihedron jumps there.
++  if (theTangentFrame)
++  {
++    for (int iLaw = 1; iLaw <= aNbLaw; ++iLaw)
++    {
++      const occ::handle<Adaptor3d_Curve>& aC = theLoc->Law(iLaw)->GetCurve();
++      double                              aF, aL;
++      theLoc->Law(iLaw)->GetDomain(aF, aL);
++      const int aNbI = aC->NbIntervals(GeomAbs_C1);
++      if (aNbI < 2)
++        continue;
++      NCollection_Array1<double> aKn(1, aNbI + 1);
++      aC->Intervals(aKn, GeomAbs_C1);
++      const double aDelta = 1.e-9 * (aL - aF);
++      for (int k = 2; k <= aNbI; ++k)
++      {
++        const double aT = aKn(k);
++        if (aT - aDelta <= aF || aT + aDelta >= aL)
++          continue;
++        gp_Pnt aP;
++        gp_Vec aTm, aTp;
++        aC->D1(aT - aDelta, aP, aTm);
++        aC->D1(aT + aDelta, aP, aTp);
++        if (aTm.Magnitude() > gp::Resolution() && aTp.Magnitude() > gp::Resolution()
++            && aTm.Angle(aTp) > theAngMin)
++        {
++          theEdge  = iLaw;
++          theParam = aT;
++          return BRepBuilderAPI_PipeSharpCorner;
++        }
++      }
++    }
++  }
++
++  // (1) fold of the section motion
++  NS3_ProfileSupport aProf;
++  gp_XYZ             aA, aB;
++  double             aRmax = 0.0;
++  if (!NS3_MakeProfile(theLocalSection, theTol3d, aProf, aA, aB, aRmax))
++    return BRepBuilderAPI_PipeDone; // not applicable: open or non-planar profile
++
++  // (3) mitre overrun of the Right corner: the bisector plane of a corner with turn angle
++  // theta cuts the swept line of profile point p on a straight leg at the distance
++  // -(M p).T_other / (1 + cos theta) from the corner (point V + s T + q meets the plane
++  // (P - V).(T1 + T2) = 0). Both cuts of a leg are linear in p; when their sum reaches the
++  // leg length for some profile point, the two mitre faces cross inside the leg: the sweep
++  // self-intersects.
++  if (theTransition == BRepFill_Right && aNbLaw > 1)
++  {
++    std::vector<gp_XYZ> aTrim(aNbLaw + 1, gp_XYZ(0.0, 0.0, 0.0)); // cut length = aTrim . p
++    std::vector<bool>   aCut(aNbLaw + 1, false);
++    const bool          aClosed = theLoc->IsClosed();
++    for (int j = aClosed ? 1 : 2; j <= aNbLaw; ++j)
++    {
++      const int i1 = (j == 1) ? aNbLaw : j - 1, i2 = j;
++      double    aF1, aL1, aF2, aL2;
++      theLoc->Law(i1)->GetDomain(aF1, aL1);
++      theLoc->Law(i2)->GetDomain(aF2, aL2);
++      gp_Pnt aP;
++      gp_Vec aT1, aT2;
++      theLoc->Law(i1)->GetCurve()->D1(aL1, aP, aT1);
++      theLoc->Law(i2)->GetCurve()->D1(aF2, aP, aT2);
++      if (aT1.Magnitude() <= gp::Resolution() || aT2.Magnitude() <= gp::Resolution())
++        continue;
++      aT1.Normalize();
++      aT2.Normalize();
++      const double aCos = aT1.Dot(aT2);
++      if (aT1.Angle(aT2) <= theAngMin || 1.0 + aCos <= gp::Resolution())
++        continue; // not a corner / reversal (the corner builder refuses it)
++      gp_Mat aM1, aM2;
++      gp_Vec aV;
++      if (!theLoc->Law(i1)->D0(aL1, aM1, aV) || !theLoc->Law(i2)->D0(aF2, aM2, aV))
++        continue;
++      // leg 2 (starts at the corner): cut = -(M2 p).T1 / (1 + cos)
++      gp_XYZ aG2 = aT1.XYZ();
++      aG2.Multiply(aM2.Transposed());
++      aTrim[i2] -= aG2 / (1.0 + aCos);
++      aCut[i2] = true;
++      // leg 1 (ends at the corner): cut = (M1 p).T2 / (1 + cos)
++      gp_XYZ aG1 = aT2.XYZ();
++      aG1.Multiply(aM1.Transposed());
++      aTrim[i1] += aG1 / (1.0 + aCos);
++      aCut[i1] = true;
++    }
++    for (int i = 1; i <= aNbLaw; ++i)
++    {
++      if (!aCut[i] || theLoc->Law(i)->GetCurve()->GetType() != GeomAbs_Line)
++        continue; // exact for straight legs only
++      double aF, aL;
++      theLoc->Law(i)->GetDomain(aF, aL);
++      const double aLen =
++        theLoc->Law(i)->GetCurve()->Value(aF).Distance(theLoc->Law(i)->GetCurve()->Value(aL));
++      double aLo, aHi;
++      aProf.Extremes(aTrim[i], aLo, aHi);
++      if (aHi >= aLen - theTol3d)
++      {
++        theEdge  = i;
++        theParam = aF;
++        return BRepBuilderAPI_PipeSelfIntersecting;
++      }
++    }
++  }
++
++  int aSign = 0; // sign of J on the whole sweep once known
++  for (int iLaw = 1; iLaw <= aNbLaw; ++iLaw)
++  {
++    const occ::handle<GeomFill_LocationLaw>& aLaw = theLoc->Law(iLaw);
++    double                                   aF, aL;
++    aLaw->GetDomain(aF, aL);
++    if (!(aL > aF))
++      continue;
++    const double                 aSpan = aL - aF;
++    const int                    aNb2d = std::max(1, aLaw->Nb2dCurves());
++    NCollection_Array1<gp_Pnt2d> aP2d(1, aNb2d);
++    NCollection_Array1<gp_Vec2d> aV2d(1, aNb2d);
++
++    // spine pieces (breakpoints of the representation) and certified curvature bounds
++    std::unique_ptr<GeomCert_CurveEnclosure> anEnc;
++    occ::handle<GeomAdaptor_Curve> anAC = occ::down_cast<GeomAdaptor_Curve>(aLaw->GetCurve());
++    if (!anAC.IsNull() && !anAC->Curve().IsNull())
++    {
++      anEnc = std::make_unique<GeomCert_CurveEnclosure>(anAC->Curve());
++      if (!anEnc->IsSupported())
++        anEnc.reset();
++    }
++    std::vector<double> aCuts{aF};
++    if (anEnc)
++      for (double aT : anEnc->Breakpoints())
++        if (aT > aF + Precision::PConfusion() && aT < aL - Precision::PConfusion())
++          aCuts.push_back(aT);
++    aCuts.push_back(aL);
++    std::sort(aCuts.begin(), aCuts.end());
++
++    // is the placed section in the normal plane of a tangent-following trihedron?
++    bool aNormalPlane = false;
++    if (theNormalPlaneLaw)
++    {
++      gp_Mat aM;
++      gp_Vec aV;
++      if (aLaw->D0(aF, aM, aV))
++      {
++        const gp_XYZ aW = NS3_Mul(aM, aA).Crossed(NS3_Mul(aM, aB));
++        const gp_XYZ aT = aM.Column(3);
++        aNormalPlane    = aW.Crossed(aT).Modulus() <= 1.e-9 * aW.Modulus() * aT.Modulus();
++      }
++    }
++
++    std::vector<double> aS, aMargin;
++    for (size_t iP = 0; iP + 1 < aCuts.size(); ++iP)
++    {
++      const double aT0 = aCuts[iP], aT1 = aCuts[iP + 1];
++      double       aKUp = RealLast(), aTurn = RealLast();
++      if (anEnc)
++      {
++        const GeomCert_CurveJet aJ = anEnc->Enclose(aT0, aT1);
++        if (aJ.Status == GeomCert_Status_Done && aJ.Order >= 2)
++        {
++          const double aD1Lo = aJ.D1.NormLower();
++          if (aD1Lo > 0.0)
++          {
++            aKUp  = GeomCert_IVec3::Cross(aJ.D1, aJ.D2).NormUpper() / (aD1Lo * aD1Lo * aD1Lo);
++            aTurn = aKUp * aJ.D1.NormUpper() * (aT1 - aT0);
++          }
++        }
++      }
++      if (aNormalPlane && aKUp * (aRmax + theTol3d) < 1.0)
++        continue; // certified regular piece: 1 - kappa |p| > 0 everywhere on it
++      int aN = 64;
++      if (aTurn < RealLast())
++        aN = std::min(128, std::max(8, int(std::ceil(aTurn / 0.05))));
++      for (int k = 0; k <= aN; ++k)
++      {
++        const double aT = aT0 + (aT1 - aT0) * k / aN;
++        double       aLo, aHi, aNorm;
++        if (!NS3_EvalJacobian(aLaw, aT, aProf, aA, aB, aSpan, aP2d, aV2d, aLo, aHi, aNorm))
++          return BRepBuilderAPI_PipeDone; // law without derivatives: not decided (unchecked)
++        if (aLo <= theTol3d * aNorm && aHi >= -theTol3d * aNorm)
++        {
++          theEdge  = iLaw;
++          theParam = aT;
++          return BRepBuilderAPI_PipeSelfIntersecting; // the fold line meets the profile
++        }
++        const int aSg = aLo > 0.0 ? 1 : -1;
++        if (aSign == 0)
++          aSign = aSg;
++        else if (aSg != aSign)
++        {
++          theEdge  = iLaw;
++          theParam = aT;
++          return BRepBuilderAPI_PipeSelfIntersecting; // J changed sign in between
++        }
++        aS.push_back(aT);
++        aMargin.push_back((aSg > 0 ? aLo : -aHi) / aNorm);
++      }
++    }
++
++    // refine the smallest local minima of the margin (a narrow fold between samples)
++    std::vector<size_t> aMinIdx;
++    for (size_t k = 0; k < aS.size(); ++k)
++    {
++      const bool aLeft  = (k == 0) || aMargin[k] <= aMargin[k - 1];
++      const bool aRight = (k + 1 == aS.size()) || aMargin[k] <= aMargin[k + 1];
++      if (aLeft && aRight)
++        aMinIdx.push_back(k);
++    }
++    std::sort(aMinIdx.begin(), aMinIdx.end(), [&](size_t i, size_t j) {
++      return aMargin[i] < aMargin[j];
++    });
++    if (aMinIdx.size() > 4)
++      aMinIdx.resize(4);
++    for (size_t k : aMinIdx)
++    {
++      const double aLo = aS[k > 0 ? k - 1 : k];
++      const double aHi = aS[k + 1 < aS.size() ? k + 1 : k];
++      if (!(aHi > aLo))
++        continue;
++      double aPar = 0.0;
++      if (NS3_Refine(aLaw, aLo, aHi, aSign, aProf, aA, aB, aSpan, theTol3d, aP2d, aV2d, aPar))
++      {
++        theEdge  = iLaw;
++        theParam = aPar;
++        return BRepBuilderAPI_PipeSelfIntersecting;
++      }
++    }
++  }
++  return BRepBuilderAPI_PipeDone;
++}
++
++} // namespace
++
+ //=======================================================================
+ // function :  ComputeSection
+ // purpose  : Construct an intermediary section
+@@ -228,7 +798,11 @@ BRepFill_PipeShell::BRepFill_PipeShell(const TopoDS_Wire& Spine)
+       myTrihedron(GeomFill_IsCorrectedFrenet),
+       myTransition(BRepFill_Modified),
+       myStatus(GeomFill_PipeOk),
+-      myIsBuildHistory(true)
++      myIsBuildHistory(true),
++      myCheckRegularity(true),
++      myRegularity(BRepBuilderAPI_PipeDone),
++      myRegularityEdge(0),
++      myRegularityParam(0.0)
+ {
+   myLocation.Nullify();
+   mySection.Nullify();
+@@ -720,6 +1294,46 @@ bool BRepFill_PipeShell::Build()
+     return false;
+   }
+ 
++  // 1b) NS-3: a sweep that folds over itself or is carried through a G0 corner of the
++  // spine by the Transformed transition is refused (status in RegularityStatus()).
++  myRegularity      = BRepBuilderAPI_PipeDone;
++  myRegularityEdge  = 0;
++  myRegularityParam = 0.0;
++  if (myCheckRegularity)
++  {
++    const bool isTangentFrame = (myTrihedron != GeomFill_IsFixed);
++    const bool isNormalPlaneLaw =
++      (myTrihedron == GeomFill_IsCorrectedFrenet || myTrihedron == GeomFill_IsFrenet
++       || myTrihedron == GeomFill_IsConstantNormal || myTrihedron == GeomFill_IsDiscreteTrihedron);
++    // the fold check needs one constant section: no evolving or scaled sections
++    const TopoDS_Wire aSection = (mySeq.Length() == 1 && myLaw.IsNull()) ? myLocalSection : TopoDS_Wire();
++    try
++    {
++      myRegularity = NS3_CheckRegularity(myLocation,
++                                         aSection,
++                                         isTangentFrame,
++                                         isNormalPlaneLaw,
++                                         myTransition,
++                                         angmin,
++                                         myTol3d,
++                                         myRegularityEdge,
++                                         myRegularityParam);
++    }
++    catch (const Standard_Failure&)
++    {
++      myRegularity = BRepBuilderAPI_PipeDone; // not decided: unchecked, as before NS-3
++    }
++    if (myRegularity != BRepBuilderAPI_PipeDone)
++    {
++      BRep_Builder B;
++      TopoDS_Shell Sh;
++      B.MakeShell(Sh);
++      myShape  = Sh; // Nullify
++      myStatus = GeomFill_PipeNotOk;
++      return false;
++    }
++  }
++
+   // 2) Calculate myFirst and myLast
+   mySection->Law(1)->GetDomain(FirstS, LastS);
+   mySection->D0(FirstS, myFirst);
+@@ -846,6 +1460,34 @@ bool BRepFill_PipeShell::Build()
+ 
+ //=================================================================================================
+ 
++void BRepFill_PipeShell::SetRegularityCheck(const bool theToCheck)
++{
++  if (myCheckRegularity != theToCheck)
++  {
++    mySection.Nullify(); // re-prepare: a refused build left the status NotOk
++  }
++  myCheckRegularity = theToCheck;
++}
++
++//=================================================================================================
++
++bool BRepFill_PipeShell::RegularityCheck() const
++{
++  return myCheckRegularity;
++}
++
++//=================================================================================================
++
++BRepBuilderAPI_PipeError BRepFill_PipeShell::RegularityStatus(int&    theEdgeIndex,
++                                                              double& theParameter) const
++{
++  theEdgeIndex = myRegularityEdge;
++  theParameter = myRegularityParam;
++  return myRegularity;
++}
++
++//=================================================================================================
++
+ bool BRepFill_PipeShell::MakeSolid()
+ {
+   if (myShape.IsNull())
+@@ -1036,6 +1678,7 @@ void BRepFill_PipeShell::Prepare()
+     gp_Trsf aTrsf;
+     Place(mySeq(1), theSect, aTrsf, p1);
+     TopoDS_Wire aLocalShape = theSect;
++    myLocalSection          = theSect; // NS-3: profile in the local frame of the location law
+     if (mySeq(1).IsLaw())
+     {
+       mySection = new BRepFill_ShapeLaw(aLocalShape, myLaw);
+@@ -1201,6 +1844,7 @@ void BRepFill_PipeShell::Prepare()
+       throw Standard_ConstructionError("PipeShell : uncompatible wires");
+     }
+     mySection = new (BRepFill_NSections)(WorkingSections, Transformations, Param, V1, V2);
++    myLocalSection.Nullify(); // NS-3: the fold check covers single constant sections only
+ 
+   } // else
+ 
+diff --git a/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.hxx b/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.hxx
+index b76bc9a2820925403c9469b3b64f1cd424a601cd..e690f400c0725eedd3c3d6f8e237ed0ad8e71b38 100644
+--- a/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.hxx
++++ b/src/ModelingAlgorithms/TKBool/BRepFill/BRepFill_PipeShell.hxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1998-07-22
+ // Created by: Philippe MANGIN
+ // Copyright (c) 1998-1999 Matra Datavision
+@@ -35,6 +36,7 @@
+ #include <GeomFill_PipeError.hxx>
+ #include <Standard_Transient.hxx>
+ #include <BRepFill_TypeOfContact.hxx>
++#include <BRepBuilderAPI_PipeError.hxx>
+ class Law_Function;
+ class BRepFill_LocationLaw;
+ class BRepFill_SectionLaw;
+@@ -167,6 +169,24 @@ public:
+   //! Get a status, when Simulate or Build failed.
+   Standard_EXPORT GeomFill_PipeError GetStatus() const;
+ 
++  //! Enables (default) or disables the regularity check of Build() (issue NS-3):
++  //! a sweep whose section folds over itself (BRepBuilderAPI_PipeSelfIntersecting) or a
++  //! Transformed sweep through a G0 corner of the spine (BRepBuilderAPI_PipeSharpCorner)
++  //! is refused instead of returning a self-intersecting or inside-out shape.
++  //! Disabling it restores the unchecked behaviour.
++  Standard_EXPORT void SetRegularityCheck(const bool theToCheck);
++
++  //! Returns true if the regularity check is enabled.
++  Standard_EXPORT bool RegularityCheck() const;
++
++  //! Result of the regularity check of the last Build(): BRepBuilderAPI_PipeDone,
++  //! BRepBuilderAPI_PipeSelfIntersecting or BRepBuilderAPI_PipeSharpCorner.
++  //! theEdgeIndex is the index of the spine edge (location law) where the defect was
++  //! found (for a corner: the edge that starts at the corner), theParameter the
++  //! parameter on that edge.
++  Standard_EXPORT BRepBuilderAPI_PipeError RegularityStatus(int&    theEdgeIndex,
++                                                            double& theParameter) const;
++
+   Standard_EXPORT void SetTolerance(const double Tol3d      = 1.0e-4,
+                                     const double BoundTol   = 1.0e-4,
+                                     const double TolAngular = 1.0e-2);
+@@ -257,6 +277,12 @@ private:
+   GeomFill_PipeError                             myStatus;
+   double                                         myErrorOnSurf;
+   bool                                           myIsBuildHistory;
++  // NS-3 regularity check (see SetRegularityCheck)
++  TopoDS_Wire                                    myLocalSection;
++  bool                                           myCheckRegularity;
++  BRepBuilderAPI_PipeError                       myRegularity;
++  int                                            myRegularityEdge;
++  double                                         myRegularityParam;
+ };
+ 
+ #endif // _BRepFill_PipeShell_HeaderFile
+diff --git a/src/ModelingAlgorithms/TKBool/EXTERNLIB.cmake b/src/ModelingAlgorithms/TKBool/EXTERNLIB.cmake
+index 824ab723f8ad45f1a753dcc972e6f87aaefe9ca6..d7a408e8cafd460a93f82bca2493d944212d6e50 100644
+--- a/src/ModelingAlgorithms/TKBool/EXTERNLIB.cmake
++++ b/src/ModelingAlgorithms/TKBool/EXTERNLIB.cmake
+@@ -1,3 +1,4 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # External dependencies for TKBool
+ set(OCCT_TKBool_EXTERNAL_LIBS
+   TKBRep
+@@ -11,4 +12,5 @@ set(OCCT_TKBool_EXTERNAL_LIBS
+   TKGeomBase
+   TKGeomAlgo
+   TKBO
++  TKGeomCert
+ )
+diff --git a/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_FREGU.cxx b/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_FREGU.cxx
+index 8cd175acb447b410637e5d91add2fc72953f0f64..dc9d43cf422ce692944f5495c42f8d5a18e9c4a5 100644
+--- a/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_FREGU.cxx
++++ b/src/ModelingAlgorithms/TKBool/TopOpeBRepBuild/TopOpeBRepBuild_FREGU.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1996-03-07
+ // Created by: Jean Yves LEBEY
+ // Copyright (c) 1996-1999 Matra Datavision
+@@ -14,6 +15,8 @@
+ // Alternatively, this file may be used under the terms of Open CASCADE
+ // commercial license or contractual agreement.
+ 
++#include <NCollection_IndexedMap.hxx>
++#include <TopExp_Explorer.hxx>
+ #include <TopoDS.hxx>
+ #include <TopoDS_Shape.hxx>
+ #include <TopOpeBRepBuild_GTopo.hxx>
+@@ -207,11 +210,39 @@ void TopOpeBRepBuild_Builder::RegularizeFace(const TopoDS_Shape&             FF,
+   if (usewtof)
+   {
+     TopOpeBRepBuild_WireToFace wtof;
+-    NCollection_DataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>::
+-      Iterator itownw(ownw);
+-    for (; itownw.More(); itownw.Next())
++    // DET determinism class: the old wires are visited in the order of the face (explorer order), not in
++    // the hash order of <ownw> (TShape addresses), so the new faces and their wires come out in the same
++    // order on every run. <ownw> is keyed by the wires of newFace (TopOpeBRepTool::RegularizeWires binds
++    // every wire of the face); a key that is not a wire of newFace (not expected) is still added, after
++    // the face's wires, so no wire is lost.
++    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aKeys; // the stored keys of <ownw>
++    for (NCollection_DataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>::
++           Iterator itownw(ownw);
++         itownw.More();
++         itownw.Next())
+     {
+-      const NCollection_List<TopoDS_Shape>& lw = itownw.Value();
++      aKeys.Add(itownw.Key());
++    }
++    NCollection_Map<int>           aVisitedW;
++    NCollection_List<TopoDS_Shape> aOldWires;
++    for (TopExp_Explorer aExpW(newFace, TopAbs_WIRE); aExpW.More(); aExpW.Next())
++    {
++      const int aKeyIdx = aKeys.FindIndex(aExpW.Current());
++      if (aKeyIdx > 0 && aVisitedW.Add(aKeyIdx))
++      {
++        aOldWires.Append(aKeys(aKeyIdx));
++      }
++    }
++    for (int aKeyIdx = 1; aKeyIdx <= aKeys.Extent(); ++aKeyIdx)
++    {
++      if (aVisitedW.Add(aKeyIdx))
++      {
++        aOldWires.Append(aKeys(aKeyIdx));
++      }
++    }
++    for (NCollection_List<TopoDS_Shape>::Iterator itow(aOldWires); itow.More(); itow.Next())
++    {
++      const NCollection_List<TopoDS_Shape>& lw = ownw.Find(itow.Value());
+ 
+       // xpu200798 : cto902D4 f14ou
+       // recall ownw = {(ow = old wire, lnw = {list of new wires descendant of old wire}}
+@@ -219,7 +250,7 @@ void TopOpeBRepBuild_Builder::RegularizeFace(const TopoDS_Shape&             FF,
+       bool kept = lw.IsEmpty();
+       if (kept)
+       {
+-        const TopoDS_Wire& ow = TopoDS::Wire(itownw.Key());
++        const TopoDS_Wire& ow = TopoDS::Wire(itow.Value());
+         wtof.AddWire(ow);
+       }
+       for (NCollection_List<TopoDS_Shape>::Iterator iw(lw); iw.More(); iw.Next())

@@ -1,0 +1,3870 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Solver: conflicts are found, mechanisms stay on their branch,
+ coupled joints
+
+- Position: the removal of redundant constraints is bounded and checked
+  at a witness point; what was removed and does not hold is reported as
+  a conflict.
+- The scale comes from the joints of each body, not from the place of
+  the model.
+- Coaxial joints that agree are solved; joints with a locked turn never
+  end on the opposite side.
+- Motion: a step keeps every joint on its branch or is divided.
+- Transmissions keep their phase between solutions; new: coupling of two
+  joints, pin in a slot, events of limits.
+---
+ OndselSolver/ASMTAssembly.cpp            | 188 +++++
+ OndselSolver/ASMTAssembly.h              |  22 +
+ OndselSolver/ASMTCouplingJoint.cpp       |  87 +++
+ OndselSolver/ASMTCouplingJoint.h         |  32 +
+ OndselSolver/ASMTJoint.cpp               |   9 +
+ OndselSolver/ASMTJoint.h                 |   7 +
+ OndselSolver/ASMTLimit.cpp               |  19 +
+ OndselSolver/ASMTPinSlotJoint.cpp        |  26 +
+ OndselSolver/ASMTPinSlotJoint.h          |  22 +
+ OndselSolver/ASMTRotationLimit.cpp       |  15 +
+ OndselSolver/ASMTRotationLimit.h         |   9 +
+ OndselSolver/BasicQuasiIntegrator.cpp    |  76 ++-
+ OndselSolver/BasicQuasiIntegrator.h      |   4 +
+ OndselSolver/CMakeLists.txt              |  11 +
+ OndselSolver/CoaxialGearConstraintIJ.cpp |  16 +
+ OndselSolver/CoaxialGearConstraintIJ.h   |   3 +
+ OndselSolver/Constraint.cpp              |  10 +
+ OndselSolver/Constraint.h                |   8 +
+ OndselSolver/CouplingConstraintIJ.cpp    | 293 ++++++++
+ OndselSolver/CouplingConstraintIJ.h      |  91 +++
+ OndselSolver/CouplingJoint.cpp           |  52 ++
+ OndselSolver/CouplingJoint.h             |  31 +
+ OndselSolver/GearConstraintIJ.cpp        |  16 +
+ OndselSolver/GearConstraintIJ.h          |   3 +
+ OndselSolver/GearJoint.cpp               |   5 +-
+ OndselSolver/Joint.cpp                   |  42 ++
+ OndselSolver/Joint.h                     |  16 +
+ OndselSolver/LimitIJ.cpp                 |  14 +
+ OndselSolver/LimitIJ.h                   |   4 +
+ OndselSolver/Part.cpp                    |   6 +
+ OndselSolver/Part.h                      |   2 +
+ OndselSolver/PartFrame.cpp               |  26 +
+ OndselSolver/PartFrame.h                 |   3 +
+ OndselSolver/PinSlotJoint.cpp            |  39 ++
+ OndselSolver/PinSlotJoint.h              |  26 +
+ OndselSolver/PosICDragNewtonRaphson.cpp  |  19 +
+ OndselSolver/PosICNewtonRaphson.cpp      | 829 ++++++++++++++++++++++-
+ OndselSolver/PosICNewtonRaphson.h        |  40 ++
+ OndselSolver/QuasiIntegrator.cpp         | 430 +++++++++++-
+ OndselSolver/QuasiIntegrator.h           |  42 ++
+ OndselSolver/RackPinConstraintIJ.cpp     |  13 +
+ OndselSolver/RackPinConstraintIJ.h       |   3 +
+ OndselSolver/RackPinJoint.cpp            |   3 +-
+ OndselSolver/RedundantConstraint.cpp     | 149 ++++
+ OndselSolver/RedundantConstraint.h       |  30 +-
+ OndselSolver/RotationLimitIJ.cpp         |   5 +
+ OndselSolver/RotationLimitIJ.h           |   5 +
+ OndselSolver/ScrewConstraintIJ.cpp       |  14 +
+ OndselSolver/ScrewConstraintIJ.h         |   3 +
+ OndselSolver/ScrewJoint.cpp              |   3 +-
+ OndselSolver/System.cpp                  |  10 +
+ OndselSolver/System.h                    |   4 +
+ OndselSolver/SystemSolver.h              |  20 +
+ 53 files changed, 2843 insertions(+), 12 deletions(-)
+ create mode 100644 OndselSolver/ASMTCouplingJoint.cpp
+ create mode 100644 OndselSolver/ASMTCouplingJoint.h
+ create mode 100644 OndselSolver/ASMTPinSlotJoint.cpp
+ create mode 100644 OndselSolver/ASMTPinSlotJoint.h
+ create mode 100644 OndselSolver/CouplingConstraintIJ.cpp
+ create mode 100644 OndselSolver/CouplingConstraintIJ.h
+ create mode 100644 OndselSolver/CouplingJoint.cpp
+ create mode 100644 OndselSolver/CouplingJoint.h
+ create mode 100644 OndselSolver/PinSlotJoint.cpp
+ create mode 100644 OndselSolver/PinSlotJoint.h
+
+diff --git a/OndselSolver/ASMTAssembly.cpp b/OndselSolver/ASMTAssembly.cpp
+index 27e90547a3d19deee40e6ea002345ad45b07b40a..321f084ecfa4aa3e08f8755575de35bd1b0aa00f 100644
+--- a/OndselSolver/ASMTAssembly.cpp
++++ b/OndselSolver/ASMTAssembly.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -50,7 +51,11 @@
+ #include "ASMTPerpendicularJoint.h"
+ #include "ASMTRackPinionJoint.h"
+ #include "ASMTScrewJoint.h"
++#include "ASMTCouplingJoint.h"
++#include "ASMTPinSlotJoint.h"
+ #include "SimulationStoppingError.h"
++#include <cmath>
++#include <set>
+ #include "ASMTKinematicIJ.h"
+ #include "ASMTRefPoint.h"
+ #include "ASMTRefCurve.h"
+@@ -702,6 +707,12 @@ void MbD::ASMTAssembly::readJoints(std::vector<std::string>& lines)
+         else if (jointsLines[0] == "\t\t\tScrewJoint") {
+             joint = CREATE<ASMTScrewJoint>::With();
+         }
++        else if (jointsLines[0] == "\t\t\tCouplingJoint") {
++            joint = CREATE<ASMTCouplingJoint>::With();
++        }
++        else if (jointsLines[0] == "\t\t\tPinSlotJoint") {
++            joint = CREATE<ASMTPinSlotJoint>::With();
++        }
+         // AtPointJoints
+         else if (jointsLines[0] == "\t\t\tConstantVelocityJoint") {
+             joint = CREATE<ASMTConstantVelocityJoint>::With();
+@@ -1103,6 +1114,164 @@ void MbD::ASMTAssembly::preMbDrun(std::shared_ptr<System> mbdSys)
+     std::static_pointer_cast<Part>(mbdObject)->asFixed();
+ }
+ 
++void MbD::ASMTAssembly::conditionBodyFrames()
++{
++    // World placement of a marker = container * refPoint * marker (FreeCAD adds every marker through its own
++    // refPoint at identity, but the composition is kept general).
++    auto markerLocal = [](const std::shared_ptr<ASMTMarker>& marker) {
++        auto ref = static_cast<ASMTSpatialItem*>(marker->owner);
++        return ref->position3D->plusFullColumn(ref->rotationMatrix->timesFullColumn(marker->position3D));
++    };
++    auto markerContainer = [](const std::shared_ptr<ASMTMarker>& marker) {
++        auto ref = static_cast<ASMTItem*>(marker->owner);
++        return static_cast<ASMTSpatialContainer*>(ref->owner);
++    };
++    auto toWorld = [](ASMTSpatialContainer* cont, const FColDsptr& local) {
++        return cont->position3D->plusFullColumn(cont->rotationMatrix->timesFullColumn(local));
++    };
++    auto markers = markerMap();
++
++    // Fixings: a Fixed joint between a marker of the assembly frame and a marker of a part. Their markers carry
++    // no geometry (the part frame and its placement), so they neither decide nor measure the conditioning.
++    struct Fixing {
++        std::shared_ptr<ASMTMarker> asmMarker, partMarker;
++        ASMTSpatialContainer* part;
++    };
++    std::vector<Fixing> fixings;
++    std::set<ASMTMarker*> fixingMarkers;
++    for (auto& joint : *joints) {
++        if (!std::dynamic_pointer_cast<ASMTFixedJoint>(joint)) {
++            continue;
++        }
++        auto itI = markers->find(joint->markerI);
++        auto itJ = markers->find(joint->markerJ);
++        if (itI == markers->end() || itJ == markers->end()) {
++            continue;
++        }
++        auto contI = markerContainer(itI->second);
++        auto contJ = markerContainer(itJ->second);
++        if (contI == this && contJ != this) {
++            fixings.push_back({ itI->second, itJ->second, contJ });
++        }
++        else if (contJ == this && contI != this) {
++            fixings.push_back({ itJ->second, itI->second, contI });
++        }
++        else {
++            continue;
++        }
++        fixingMarkers.insert(fixings.back().asmMarker.get());
++        fixingMarkers.insert(fixings.back().partMarker.get());
++    }
++
++    // Model size: bounding box of the joint markers in the world.
++    double lo[3] = { 0.0, 0.0, 0.0 }, hi[3] = { 0.0, 0.0, 0.0 };
++    bool any = false;
++    for (auto& [name, marker] : *markers) {
++        if (fixingMarkers.count(marker.get())) {
++            continue;
++        }
++        auto w = toWorld(markerContainer(marker), markerLocal(marker));
++        for (size_t i = 0; i < 3; i++) {
++            lo[i] = any ? std::min(lo[i], w->at(i)) : w->at(i);
++            hi[i] = any ? std::max(hi[i], w->at(i)) : w->at(i);
++        }
++        any = true;
++    }
++    if (!any) {
++        return;
++    }
++    auto norm = [](const FColDsptr& v) { return std::sqrt(v->at(0) * v->at(0) + v->at(1) * v->at(1) + v->at(2) * v->at(2)); };
++    auto modelCentre = std::make_shared<FullColumn<double>>(ListD{ 0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2]) });
++
++    // Size L of the model: the box of its joint markers, at least one length unit (the floor of the solver's own
++    // residual scale, RedundantConstraint::residualScale: extent at least 1). The solver's coordinates are the body
++    // reference points and the markers; after the per-body step below every reference point lies inside the box of
++    // its own markers, so all of them lie inside this box. A translation by c changes their rounding from
++    // (|c| + L) eps to L eps: it pays only when |c| > L. The parts' geometry is no measure here (round 5): it enters
++    // neither the constraint rows nor their Jacobian, and a large part that spans the distance (a floor under a
++    // door far from the origin) does not change the rounding of the joint coordinates.
++    auto diag = [](const double* a, const double* b) {
++        return std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
++    };
++    double size = std::max(1.0, diag(lo, hi));
++
++    for (auto& part : *parts) {
++        double plo[3] = { 0.0, 0.0, 0.0 }, phi[3] = { 0.0, 0.0, 0.0 };
++        bool has = false;
++        for (auto& refPoint : *part->refPoints) {
++            for (auto& marker : *refPoint->markers) {
++                if (fixingMarkers.count(marker.get())) {
++                    continue;
++                }
++                auto l = markerLocal(marker);
++                for (size_t i = 0; i < 3; i++) {
++                    plo[i] = has ? std::min(plo[i], l->at(i)) : l->at(i);
++                    phi[i] = has ? std::max(phi[i], l->at(i)) : l->at(i);
++                }
++                has = true;
++            }
++        }
++        // A body no joint touches (a grounded datum, the assembly origin, a grounded part without joints) has only
++        // its fixing: its reference point goes to the centre of the model, where its fixing then sits too (else the
++        // fixing puts the lever arm "model to origin" into the assembly frame's columns).
++        auto centre = has ? std::make_shared<FullColumn<double>>(ListD{ 0.5 * (plo[0] + phi[0]), 0.5 * (plo[1] + phi[1]), 0.5 * (plo[2] + phi[2]) })
++            : part->rotationMatrix->transposeTimesFullColumn(modelCentre->minusFullColumn(part->position3D));
++        auto& cm = part->principalMassMarker->position3D;
++        // Per-body criterion (round 5, BLOCKING 1 of the r4 review). The Jacobian columns of a body are its three
++        // translations (entries of order 1) and its rotations (entries of the order of the lever arms from its
++        // reference point to its markers); nothing else of the model enters them. The centre of the body's marker
++        // box bounds those lever arms by half the box diagonal e, the smallest bound any reference point gives
++        // (Nikravesh 1988: body frame at the body's own centre; column equilibration, Higham 2002). The move
++        // changes the column scaling only when the lever arm exceeds max(1, e); below that it would only reorder the
++        // pivots of the rank analysis, so the body is left as it is. A body no joint touches is measured against the
++        // model (its only rows are its fixing, whose lever arm is "model to reference point").
++        double threshold = has ? std::max(1.0, diag(plo, phi)) : size;
++        if (norm(centre->minusFullColumn(cm)) <= threshold) {
++            continue;
++        }
++        cm = centre;
++        // Re-attach the part's fixings at the new reference point: the part marker moves to it (same rotation),
++        // the assembly marker moves by the same displacement seen from the assembly side. The fixed joint then
++        // holds exactly the same part placements.
++        for (auto& fixing : fixings) {
++            if (fixing.part != part.get()) {
++                continue;
++            }
++            auto refP = static_cast<ASMTSpatialItem*>(fixing.partMarker->owner);
++            auto refA = static_cast<ASMTSpatialItem*>(fixing.asmMarker->owner);
++            auto pLocal = markerLocal(fixing.partMarker);
++            auto aLocal = markerLocal(fixing.asmMarker);
++            auto rotP = refP->rotationMatrix->timesFullMatrix(fixing.partMarker->rotationMatrix);
++            auto rotA = refA->rotationMatrix->timesFullMatrix(fixing.asmMarker->rotationMatrix);
++            auto shiftInMarker = rotP->transposeTimesFullColumn(centre->minusFullColumn(pLocal));
++            auto aNew = aLocal->plusFullColumn(rotA->timesFullColumn(shiftInMarker));
++            fixing.partMarker->position3D = refP->rotationMatrix->transposeTimesFullColumn(centre->minusFullColumn(refP->position3D));
++            fixing.asmMarker->position3D = refA->rotationMatrix->transposeTimesFullColumn(aNew->minusFullColumn(refA->position3D));
++        }
++    }
++
++    // A model that sits farther from the origin than it is large is solved translated to the origin: every part
++    // position and every marker of the assembly frame move by -centre (a rigid translation of the whole problem,
++    // exact for every joint, limit and motion). The absolute coordinates would otherwise carry their rounding
++    // (|x| * eps) into every constraint residual, amplified by the conditioning of the loop closures. The caller
++    // adds worldShift back to every position it reads and subtracts it from every position it writes.
++    worldShift = { 0.0, 0.0, 0.0 };
++    auto& centre = modelCentre;
++    if (norm(centre) > size) {
++        for (auto& part : *parts) {
++            part->position3D = part->position3D->minusFullColumn(centre);
++        }
++        auto inAssembly = rotationMatrix->transposeTimesFullColumn(centre);
++        for (auto& refPoint : *refPoints) {
++            auto inRef = refPoint->rotationMatrix->transposeTimesFullColumn(inAssembly);
++            for (auto& marker : *refPoint->markers) {
++                marker->position3D = marker->position3D->minusFullColumn(inRef);
++            }
++        }
++        worldShift = { centre->at(0), centre->at(1), centre->at(2) };
++    }
++}
++
+ void MbD::ASMTAssembly::preMbDrunDragStep(std::shared_ptr<System> mbdSys, std::shared_ptr<std::vector<std::shared_ptr<Part>>> /*dragParts*/)
+ {
+     for (auto& part : *parts) {
+@@ -1341,6 +1510,9 @@ void MbD::ASMTAssembly::runPreDrag()
+     }
+     mbdSystem = std::make_shared<System>();
+     mbdSystem->externalSystem->asmtAssembly = this;
++    if (mbdSystem->systemSolver) {
++        mbdSystem->systemSolver->witnessRetry = witnessRetry;
++    }
+     mbdSystem->runPreDrag(mbdSystem);
+ }
+ 
+@@ -1419,6 +1591,22 @@ void MbD::ASMTAssembly::runDragStep(
+     if (!success) restorePosRot();
+ }
+ 
++void MbD::ASMTAssembly::runPosICLimits(std::shared_ptr<std::vector<std::shared_ptr<ASMTPart>>> dragASMTParts)
++{
++    auto dragMbDParts = std::make_shared<std::vector<std::shared_ptr<Part>>>();
++    for (auto& dragASMTPart : *dragASMTParts) {
++        dragMbDParts->push_back(std::static_pointer_cast<Part>(dragASMTPart->mbdObject));
++    }
++    mbdSystem->runPosICLimits(mbdSystem, dragMbDParts);
++}
++
++void MbD::ASMTAssembly::setDragRotationWeight(double weight)
++{
++    if (mbdSystem && mbdSystem->systemSolver) {
++        mbdSystem->systemSolver->dragRotationWeight = weight;
++    }
++}
++
+ void MbD::ASMTAssembly::runPostDrag()
+ {
+     if (debug) {
+diff --git a/OndselSolver/ASMTAssembly.h b/OndselSolver/ASMTAssembly.h
+index e9cbc6ef051a27914512dc112bc03804ead153e7..7624fa95c1003526c0bd6e994ad55f157c8be35b 100644
+--- a/OndselSolver/ASMTAssembly.h
++++ b/OndselSolver/ASMTAssembly.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -7,6 +8,7 @@
+  ***************************************************************************/
+ 
+ #pragma once
++#include <array>
+ #include <fstream>	
+ 
+ #include "ASMTSpatialContainer.h"
+@@ -99,7 +101,27 @@ namespace MbD {
+ 
+ 		void runPreDrag();
+ 		void runDragStep(std::shared_ptr<std::vector<std::shared_ptr<ASMTPart>>> dragParts);
++		// After runPreDrag: bring the solved position inside the joint limits (FreeCAD issue 062). The parts in
++		// dragParts keep their position with the drag weight. Throws when the limits cannot be satisfied.
++		void runPosICLimits(std::shared_ptr<std::vector<std::shared_ptr<ASMTPart>>> dragParts);
++		// Solver conditioning (FreeCAD CPP-1 round 3): the Jacobian of a joint contains the lever arm of its marker
++		// about the body's reference point (the principal mass marker, rpmp). A body whose frame lies far from its
++		// markers (geometry modelled far from the part origin) and an assembly frame far from the grounding
++		// markers (a model far from the global origin) give lever arms of the size of that distance, and absolute
++		// coordinates carry their rounding into every residual, so the rank decisions and the Newton steps depend on
++		// where the model sits. Before a run, the reference point of such a body is put at the centre of its joint
++		// markers (a fixing of the part to the assembly frame is re-attached there: the same constraint set), and a
++		// model far from the origin is translated to it (worldShift). A body is moved only when its reference point
++		// lies farther from the centre of its own joint markers than their box is large (at least one unit), the
++		// model only when it lies farther from the origin than the box of all joint markers is large (round 5).
++		void conditionBodyFrames();
++		// Translation of the problem made by conditionBodyFrames (world = solver + worldShift).
++		std::array<double, 3> worldShift{ 0.0, 0.0, 0.0 };
+ 		void runPostDrag();
++		// See SystemSolver::dragRotationWeight; after runPreDrag.
++		void setDragRotationWeight(double weight);
++		// See SystemSolver::witnessRetry; used by the next runPreDrag.
++		bool witnessRetry = true;
+ 		void restorePosRot();
+ 		void runKINEMATIC();
+ 		void initprincipalMassMarker();
+diff --git a/OndselSolver/ASMTCouplingJoint.cpp b/OndselSolver/ASMTCouplingJoint.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0e87c7be4a5c7beb5d718b3dda698ca774de4d6
+--- /dev/null
++++ b/OndselSolver/ASMTCouplingJoint.cpp
+@@ -0,0 +1,87 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#include <fstream>
++
++#include "ASMTAssembly.h"
++#include "ASMTCouplingJoint.h"
++#include "ASMTMarker.h"
++#include "CouplingJoint.h"
++#include "EndFramec.h"
++#include "SimulationStoppingError.h"
++
++using namespace MbD;
++
++std::shared_ptr<ASMTCouplingJoint> MbD::ASMTCouplingJoint::With()
++{
++    auto asmt = std::make_shared<ASMTCouplingJoint>();
++    asmt->initialize();
++    return asmt;
++}
++
++std::shared_ptr<ItemIJ> MbD::ASMTCouplingJoint::mbdClassNew()
++{
++    return CREATE<CouplingJoint>::With();
++}
++
++void MbD::ASMTCouplingJoint::parseASMT(std::vector<std::string>& lines)
++{
++    ASMTJoint::parseASMT(lines);
++    auto readKey = [&](const char* key, std::string& out) {
++        if (!lines.empty() && lines[0].find(key) != std::string::npos) {
++            lines.erase(lines.begin());
++            out = lines[0];
++            lines.erase(lines.begin());
++            return true;
++        }
++        return false;
++    };
++    std::string v;
++    if (readKey("MarkerK", v)) markerK = readString(v);
++    if (readKey("MarkerL", v)) markerL = readString(v);
++    if (readKey("kindA", v)) kindA = static_cast<int>(readDouble(v));
++    if (readKey("axisA", v)) axisA = static_cast<size_t>(readDouble(v));
++    if (readKey("kindB", v)) kindB = static_cast<int>(readDouble(v));
++    if (readKey("axisB", v)) axisB = static_cast<size_t>(readDouble(v));
++    if (readKey("ratio", v)) ratio = readDouble(v);
++}
++
++void MbD::ASMTCouplingJoint::createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<Units> mbdUnits)
++{
++    if (markerK.empty() || markerL.empty()) throw SimulationStoppingError("Joint coupling without a second joint.");
++    ASMTJoint::createMbD(mbdSys, mbdUnits);
++    auto coupling = std::static_pointer_cast<CouplingJoint>(mbdObject);
++    coupling->kindA = kindA;
++    coupling->kindB = kindB;
++    coupling->axisA = axisA;
++    coupling->axisB = axisB;
++    coupling->ratio = ratio;
++    auto mrkK = std::static_pointer_cast<EndFramec>(root()->markerAt(markerK)->mbdObject);
++    auto mrkL = std::static_pointer_cast<EndFramec>(root()->markerAt(markerL)->mbdObject);
++    coupling->connectsKtoL(mrkK, mrkL);
++}
++
++void MbD::ASMTCouplingJoint::storeOnLevel(std::ofstream& os, size_t level)
++{
++    ASMTJoint::storeOnLevel(os, level);
++    storeOnLevelString(os, level + 1, "MarkerK");
++    storeOnLevelString(os, level + 2, markerK);
++    storeOnLevelString(os, level + 1, "MarkerL");
++    storeOnLevelString(os, level + 2, markerL);
++    storeOnLevelString(os, level + 1, "kindA");
++    storeOnLevelDouble(os, level + 2, kindA);
++    storeOnLevelString(os, level + 1, "axisA");
++    storeOnLevelDouble(os, level + 2, static_cast<double>(axisA));
++    storeOnLevelString(os, level + 1, "kindB");
++    storeOnLevelDouble(os, level + 2, kindB);
++    storeOnLevelString(os, level + 1, "axisB");
++    storeOnLevelDouble(os, level + 2, static_cast<double>(axisB));
++    storeOnLevelString(os, level + 1, "ratio");
++    storeOnLevelDouble(os, level + 2, ratio);
++}
+diff --git a/OndselSolver/ASMTCouplingJoint.h b/OndselSolver/ASMTCouplingJoint.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2335e64222d9673d46fa5607cda4aaac695f64ab
+--- /dev/null
++++ b/OndselSolver/ASMTCouplingJoint.h
+@@ -0,0 +1,32 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#pragma once
++
++#include "ASMTJoint.h"
++
++namespace MbD {
++    // Coupling of the coordinates of two joints (FreeCAD issue 061): markers I, J = the markers of joint A, K, L =
++    // those of joint B; qB = ratio * qA + constant. kind 0 = translation of J along axis 'axis' of I, 1 = rotation
++    // of J about z of I.
++    class ASMTCouplingJoint : public ASMTJoint
++    {
++    public:
++        static std::shared_ptr<ASMTCouplingJoint> With();
++        std::shared_ptr<ItemIJ> mbdClassNew() override;
++        void parseASMT(std::vector<std::string>& lines) override;
++        void createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<Units> mbdUnits) override;
++        void storeOnLevel(std::ofstream& os, size_t level) override;
++
++        std::string markerK, markerL;
++        int kindA = 0, kindB = 0;
++        size_t axisA = 2, axisB = 2;
++        double ratio = 1.0;
++    };
++}
+diff --git a/OndselSolver/ASMTJoint.cpp b/OndselSolver/ASMTJoint.cpp
+index 40edd52d39c7557da249e37b41485c270f352e89..95954690479f2aee2089448e836ddb428fb66a02 100644
+--- a/OndselSolver/ASMTJoint.cpp
++++ b/OndselSolver/ASMTJoint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -37,6 +38,12 @@ void MbD::ASMTJoint::readJointSeries(std::vector<std::string>& lines)
+ 	readTZonIs(lines);
+ }
+ 
++std::vector<double> MbD::ASMTJoint::phaseStateOut()
++{
++	auto mbdJt = std::dynamic_pointer_cast<Joint>(mbdObject);
++	return mbdJt ? mbdJt->phaseStateOut() : std::vector<double>();
++}
++
+ void MbD::ASMTJoint::storeOnLevel(std::ofstream& os, size_t level)
+ {
+ 	auto jointType = classname();
+@@ -57,5 +64,7 @@ void MbD::ASMTJoint::createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<U
+ {
+ 	ASMTConstraintSet::createMbD(mbdSys, mbdUnits);
+ 	auto mbdJt = std::static_pointer_cast<Joint>(mbdObject);
++	mbdJt->priority = priority;
++	mbdJt->phaseStateIn = phaseState;
+ 	mbdSys->addJoint(mbdJt);
+ }
+diff --git a/OndselSolver/ASMTJoint.h b/OndselSolver/ASMTJoint.h
+index eab37ccafddf740de79b59dfde85d8a2b137fc13..360b1255998618c851f47656062ec87b70370c0a 100644
+--- a/OndselSolver/ASMTJoint.h
++++ b/OndselSolver/ASMTJoint.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -22,6 +23,12 @@ namespace MbD {
+         void storeOnLevel(std::ofstream& os, size_t level) override;
+         void storeOnTimeSeries(std::ofstream& os) override;
+         void createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<Units> mbdUnits) override;
++        // See Joint::priority.
++        bool priority = false;
++        // FreeCAD issues 060/061: phase state of a transmission or coupling joint (Constraint::phaseState), given
++        // before the run (empty = taken from the start configuration) and read back after it.
++        std::vector<double> phaseState;
++        std::vector<double> phaseStateOut();
+ 
+         std::shared_ptr<std::vector<std::shared_ptr<ForceTorqueData>>> jointSeries;
+ 
+diff --git a/OndselSolver/ASMTLimit.cpp b/OndselSolver/ASMTLimit.cpp
+index 5952c92dc52d6069b5e98e99897892f93fd217ff..e3d5c0e201c37e568ea69a9956df8d95365cf599 100644
+--- a/OndselSolver/ASMTLimit.cpp
++++ b/OndselSolver/ASMTLimit.cpp
+@@ -1,9 +1,14 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ #include "ASMTLimit.h"
+ #include "ASMTAssembly.h"
+ #include "ASMTJoint.h"
+ #include "SymbolicParser.h"
+ #include "BasicUserFunction.h"
+ #include "Constant.h"
++#include "CREATE.h"
++#include "EndFrameqc.h"
++#include "MarkerFrame.h"
++#include "ASMTMarker.h"
+ 
+ using namespace MbD;
+ 
+@@ -70,6 +75,20 @@ void MbD::ASMTLimit::createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<U
+ {
+ 	ASMTConstraintSet::createMbD(mbdSys, mbdUnits);
+ 	auto limitIJ = std::static_pointer_cast<LimitIJ>(mbdObject);
++	// A limit measures the true relative placement of its two markers. The marker's shared end frame is replaced by
++	// a time-dependent one when a prescribed motion uses the marker (the motion's frame turns with the motion), so
++	// the limit gets end frames of its own on both markers (FreeCAD issue 062, round 2: limits in simulations).
++	auto ownFrame = [&](const std::string& markerName) -> EndFrmsptr {
++		auto shared = std::static_pointer_cast<EndFramec>(root()->markerAt(markerName)->mbdObject);
++		auto* markerFrame = shared->markerFrame;
++		if (!markerFrame) {
++			return shared;
++		}
++		auto frm = CREATE<EndFrameqc>::With();
++		markerFrame->addEndFrame(frm);
++		return frm;
++	};
++	limitIJ->connectsItoJ(ownFrame(markerI), ownFrame(markerJ));
+ 	mbdSys->addLimit(limitIJ);
+ 	//
+ 	auto parser = std::make_shared<SymbolicParser>();
+diff --git a/OndselSolver/ASMTPinSlotJoint.cpp b/OndselSolver/ASMTPinSlotJoint.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dc765422c08aebc70b12195b05e507e4f46ee6e
+--- /dev/null
++++ b/OndselSolver/ASMTPinSlotJoint.cpp
+@@ -0,0 +1,26 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#include "ASMTPinSlotJoint.h"
++#include "PinSlotJoint.h"
++#include "CREATE.h"
++
++using namespace MbD;
++
++std::shared_ptr<ASMTPinSlotJoint> MbD::ASMTPinSlotJoint::With()
++{
++    auto asmt = std::make_shared<ASMTPinSlotJoint>();
++    asmt->initialize();
++    return asmt;
++}
++
++std::shared_ptr<ItemIJ> MbD::ASMTPinSlotJoint::mbdClassNew()
++{
++    return CREATE<PinSlotJoint>::With();
++}
+diff --git a/OndselSolver/ASMTPinSlotJoint.h b/OndselSolver/ASMTPinSlotJoint.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..aacc45f93060262ff82d3613003b753fd3bf7811
+--- /dev/null
++++ b/OndselSolver/ASMTPinSlotJoint.h
+@@ -0,0 +1,22 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#pragma once
++
++#include "ASMTJoint.h"
++
++namespace MbD {
++    // Pin-slot joint (FreeCAD issue 064), see PinSlotJoint: slot line = x axis of marker I, pin axis = z.
++    class ASMTPinSlotJoint : public ASMTJoint
++    {
++    public:
++        static std::shared_ptr<ASMTPinSlotJoint> With();
++        std::shared_ptr<ItemIJ> mbdClassNew() override;
++    };
++}
+diff --git a/OndselSolver/ASMTRotationLimit.cpp b/OndselSolver/ASMTRotationLimit.cpp
+index 836b104f4b2ec23597f2807ddebd4258bdef556c..09b0ce7e1acd35024ea943147124f08b33757231 100644
+--- a/OndselSolver/ASMTRotationLimit.cpp
++++ b/OndselSolver/ASMTRotationLimit.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ #include "ASMTRotationLimit.h"
+ #include "ASMTAssembly.h"
+ #include "SymbolicParser.h"
+@@ -19,6 +20,20 @@ std::shared_ptr<ItemIJ> MbD::ASMTRotationLimit::mbdClassNew()
+ 	return RotationLimitIJ::With();
+ }
+ 
++void MbD::ASMTRotationLimit::createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<Units> mbdUnits)
++{
++	ASMTLimit::createMbD(mbdSys, mbdUnits);
++	auto rotationLimit = std::static_pointer_cast<RotationLimitIJ>(mbdObject);
++	rotationLimit->hasReferenceAngle = hasReferenceAngle;
++	rotationLimit->referenceAngle = referenceAngle / mbdUnits->angle;
++}
++
++void MbD::ASMTRotationLimit::setReferenceAngle(double angle)
++{
++	referenceAngle = angle;
++	hasReferenceAngle = true;
++}
++
+ void MbD::ASMTRotationLimit::storeOnLevel(std::ofstream& os, size_t level)
+ {
+ 	storeOnLevelString(os, level, "RotationLimit");
+diff --git a/OndselSolver/ASMTRotationLimit.h b/OndselSolver/ASMTRotationLimit.h
+index 3f763c0f0baebb0a7a2119154ddd65be140d1c37..e9d4068525d5a13a1c5ec7036930b56f2a4b84f1 100644
+--- a/OndselSolver/ASMTRotationLimit.h
++++ b/OndselSolver/ASMTRotationLimit.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -18,6 +19,14 @@ namespace MbD {
+         static std::shared_ptr<ASMTRotationLimit> With();
+         std::shared_ptr<ItemIJ> mbdClassNew() override;
+         void storeOnLevel(std::ofstream& os, size_t level) override;
++        void createMbD(std::shared_ptr<System> mbdSys, std::shared_ptr<Units> mbdUnits) override;
++        // Branch of the joint angle (FreeCAD issue 062, round 2): the angle between the markers is known only
++        // modulo 2 pi. The limit measures it on the branch nearest this angle (same unit as the limit). FreeCAD
++        // gives the middle of the joint's [min, max] range, so an angle inside the range is read inside it and one
++        // outside is read next to the nearer limit. Without it the branch nearest 0 is used (as before).
++        void setReferenceAngle(double angle);
++        double referenceAngle = 0.0;
++        bool hasReferenceAngle = false;
+ 
+     };
+ }
+diff --git a/OndselSolver/BasicQuasiIntegrator.cpp b/OndselSolver/BasicQuasiIntegrator.cpp
+index eb8a0c61fbaf6980eb28a166555dc2cdfed4e6c0..711b5365bb3efddbd44c4ea0c6e71b778305fc70 100644
+--- a/OndselSolver/BasicQuasiIntegrator.cpp
++++ b/OndselSolver/BasicQuasiIntegrator.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -8,6 +9,12 @@
+  
+ #include "BasicQuasiIntegrator.h"
+ #include "IntegratorInterface.h"
++#include "QuasiIntegrator.h"
++#include "MaximumIterationError.h"
++#include "SingularMatrixError.h"
++#include <cmath>
++#include <exception>
++#include <vector>
+ 
+ using namespace MbD;
+ 
+@@ -18,8 +25,7 @@ void BasicQuasiIntegrator::firstStep()
+ 	iTry = 1;
+ 	orderNew = 1;
+ 	selectFirstStepSize();
+-	incrementTime();
+-	runInitialConditionTypeSolution();
++	runBranchPreservingStep(true);
+ 	//reportTrialStepStats();
+ 	postFirstStep();
+ 	//reportStepStats();
+@@ -36,8 +42,7 @@ void BasicQuasiIntegrator::nextStep()
+ 	iTry = 1;
+ 	selectOrder();
+ 	selectStepSize();
+-	incrementTime();
+-	runInitialConditionTypeSolution();
++	runBranchPreservingStep(false);
+ 	//reportTrialStepStats();
+ 	postStep();
+ 	//reportStepStats();
+@@ -56,6 +61,7 @@ void BasicQuasiIntegrator::selectFirstStepSize()
+ 	else {
+ 		hnew = 0.25 * h;
+ 	}
++	hnew = static_cast<QuasiIntegrator*>(system)->limitStepToBranch(hnew, iTry == 1);
+ 	hnew = system->suggestSmallerOrAcceptFirstStepSize(hnew);
+ }
+ 
+@@ -67,5 +73,67 @@ void BasicQuasiIntegrator::selectStepSize()
+ 	else {
+ 		hnew = 0.25 * h;
+ 	}
++	hnew = static_cast<QuasiIntegrator*>(system)->limitStepToBranch(hnew, iTry == 1);
+ 	hnew = system->suggestSmallerOrAcceptStepSize(hnew);
+ }
++
++void BasicQuasiIntegrator::runBranchPreservingStep(bool first)
++{
++	// FreeCAD CPP-1f: the step is solved from the state of the previous step as before; it is accepted only when
++	// it keeps every joint on its branch (QuasiIntegrator::stepPreservesBranches). Otherwise the step is undone
++	// exactly (system state, unwrapped angles, time, step bookkeeping) and retried shorter (MbD's own retry
++	// length, a quarter of the step); a Newton failure on a long step is retried the same way. A step within the
++	// limits costs one check; when the retries reach the smallest admissible sub-step the run stops with the
++	// reason (a Newton failure keeps its own error).
++	auto quasi = static_cast<QuasiIntegrator*>(system);
++	auto state0 = quasi->captureBranchState();
++	auto tpast0 = *tpast;
++	auto istep0 = istep;
++	auto order0 = order;
++	auto t0 = t;
++	std::exception_ptr newtonFailure;
++	std::string why;
++	while (true) {
++		incrementTime();
++		bool ok = false;
++		try {
++			runInitialConditionTypeSolution();
++			newtonFailure = nullptr;
++			ok = quasi->stepPreservesBranches(state0, h, why);
++		}
++		catch (const MaximumIterationError&) {
++			if (!(h > 0.0)) {
++				throw;
++			}
++			newtonFailure = std::current_exception();
++		}
++		catch (const SingularMatrixError&) {
++			if (!(h > 0.0)) {
++				throw;
++			}
++			newtonFailure = std::current_exception();
++		}
++		if (ok) {
++			return;
++		}
++		*tpast = tpast0;
++		iStep(istep0);
++		setorder(order0);
++		sett(t0);
++		quasi->restoreBranchState(state0);
++		iTry++;
++		if (first) {
++			selectFirstStepSize();
++		}
++		else {
++			selectStepSize();
++		}
++		double hOut = std::abs(quasi->hout);
++		if (hOut > 0.0 && hnew * static_cast<double>(quasi->maxSubStepsPerOutput) < hOut) {
++			if (newtonFailure) {
++				std::rethrow_exception(newtonFailure);
++			}
++			quasi->refuseBranchStep(why);
++		}
++	}
++}
+diff --git a/OndselSolver/BasicQuasiIntegrator.h b/OndselSolver/BasicQuasiIntegrator.h
+index 2d2389140dcef3faee4f7337e840f8067542f2b6..c9170cf8794c54d6c3145ccd32396d843438c12a 100644
+--- a/OndselSolver/BasicQuasiIntegrator.h
++++ b/OndselSolver/BasicQuasiIntegrator.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -23,6 +24,9 @@ namespace MbD {
+         void runInitialConditionTypeSolution() override;
+         void selectFirstStepSize();
+         void selectStepSize();
++        // FreeCAD CPP-1f: solve the step, accept it only when it keeps every joint on its branch, else undo it
++        // and retry shorter (see QuasiIntegrator::stepPreservesBranches).
++        void runBranchPreservingStep(bool first);
+ 	};
+ }
+ 
+diff --git a/OndselSolver/CMakeLists.txt b/OndselSolver/CMakeLists.txt
+index 9fc1e8223b5e8f2f3c8e12be8456c360d45bed6a..6f70b1d62809d1efe6879949dbf96c344f014a84 100644
+--- a/OndselSolver/CMakeLists.txt
++++ b/OndselSolver/CMakeLists.txt
+@@ -1,3 +1,4 @@
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ if ( ONDSELSOLVER_BUILD_SHARED )
+     message( STATUS "[OndselSolver] Building shared library" )
+     add_library(OndselSolver SHARED)
+@@ -76,6 +77,8 @@ set(ONDSELSOLVER_SRC
+         ASMTRotationalMotion.cpp
+         ASMTRotationLimit.cpp
+         ASMTScrewJoint.cpp
++        ASMTCouplingJoint.cpp
++        ASMTPinSlotJoint.cpp
+         ASMTSimulationParameters.cpp
+         ASMTSpatialContainer.cpp
+         ASMTSpatialItem.cpp
+@@ -279,6 +282,9 @@ set(ONDSELSOLVER_SRC
+         ScrewConstraintIqcJc.cpp
+         ScrewConstraintIqcJqc.cpp
+         ScrewJoint.cpp
++        CouplingConstraintIJ.cpp
++        CouplingJoint.cpp
++        PinSlotJoint.cpp
+         SimulationStoppingError.cpp
+         Sine.cpp
+         SingularMatrixError.cpp
+@@ -389,6 +395,8 @@ set(ONDSELSOLVER_HEADERS
+         ASMTRotationalMotion.h
+         ASMTRotationLimit.h
+         ASMTScrewJoint.h
++        ASMTCouplingJoint.h
++        ASMTPinSlotJoint.h
+         ASMTSimulationParameters.h
+         ASMTSpatialContainer.h
+         ASMTSpatialItem.h
+@@ -595,6 +603,9 @@ set(ONDSELSOLVER_HEADERS
+         ScrewConstraintIqcJc.h
+         ScrewConstraintIqcJqc.h
+         ScrewJoint.h
++        CouplingConstraintIJ.h
++        CouplingJoint.h
++        PinSlotJoint.h
+         SimulationStoppingError.h
+         Sine.h
+         SingularMatrixError.h
+diff --git a/OndselSolver/CoaxialGearConstraintIJ.cpp b/OndselSolver/CoaxialGearConstraintIJ.cpp
+index 4f9e0babe38ce9951c0eb618483b714f433eb709..547a498067c3ae2be8d5b4f526bf3c9d25dfe3a2 100644
+--- a/OndselSolver/CoaxialGearConstraintIJ.cpp
++++ b/OndselSolver/CoaxialGearConstraintIJ.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -226,3 +227,18 @@ std::string MbD::CoaxialGearConstraintIJ::constraintSpec()
+ {
+     return "CoaxialGearConstraintIJK";
+ }
++
++std::vector<double> MbD::CoaxialGearConstraintIJ::phaseState()
++{
++    return {aConstant, angleKI->thez, angleKJ->thez};
++}
++
++void MbD::CoaxialGearConstraintIJ::setPhaseState(const std::vector<double>& state)
++{
++    // FreeCAD issue 060: constant and unwrapped angles of the last solve (see Constraint::phaseState).
++    aConstant = state.at(0);
++    if (state.size() > 2) {
++        angleKI->thez = state[1];
++        angleKJ->thez = state[2];
++    }
++}
+diff --git a/OndselSolver/CoaxialGearConstraintIJ.h b/OndselSolver/CoaxialGearConstraintIJ.h
+index 69129e2290e53ee1bf32ffe08738bc46cd7e0aaf..07bf1d8c7fe93eb4da6b6edf3472abb33e2c6612 100644
+--- a/OndselSolver/CoaxialGearConstraintIJ.h
++++ b/OndselSolver/CoaxialGearConstraintIJ.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -42,6 +43,8 @@ namespace MbD {
+         void preVelIC() override;
+         double ratio() const;
+         void simUpdateAll() override;
++        std::vector<double> phaseState() override;
++        void setPhaseState(const std::vector<double>& state) override;
+         void useEquationNumbers() override;
+         std::string constraintSpec() override;
+ 
+diff --git a/OndselSolver/Constraint.cpp b/OndselSolver/Constraint.cpp
+index dffa64843fd4cb92064b801e24f24aac7efb4a74..409bd4018d9dad9000c34dd920a6b862b882ca6b 100644
+--- a/OndselSolver/Constraint.cpp
++++ b/OndselSolver/Constraint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -163,6 +164,15 @@ void Constraint::setqsuddotlam(FColDsptr col)
+ 	lam = col->at(iG);
+ }
+ 
++std::vector<double> Constraint::phaseState()
++{
++	return {};
++}
++
++void Constraint::setPhaseState(const std::vector<double>&)
++{
++}
++
+ void Constraint::addToJointForceI(FColDsptr)
+ {
+ }
+diff --git a/OndselSolver/Constraint.h b/OndselSolver/Constraint.h
+index 9a523874322e73930fcdb0d233584db74f48e60c..559bdc82b9a44c254892b7c0d7909268b6f6598b 100644
+--- a/OndselSolver/Constraint.h
++++ b/OndselSolver/Constraint.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -10,6 +11,7 @@
+ 
+ #include <cstdint>
+ #include <memory>
++#include <vector>
+ 
+ #include "enum.h"
+ #include "Item.h"
+@@ -54,6 +56,12 @@ namespace MbD {
+ 		void setqsulam(FColDsptr col) override;
+ 		virtual ConstraintType type();
+ 		virtual std::string constraintSpec() = 0;
++		// Phase state of a coupling constraint (FreeCAD issues 060/061): its constant followed by the continuous
++		// (unwrapped) values of its angle terms. A separate solve rebuilds the model from placements, which know an
++		// angle only modulo 2 pi; the stored values pick the branch of every angle term and keep the constant, so a
++		// transmission acts in every solve and keeps whole turns. Empty = the constraint has no phase.
++		virtual std::vector<double> phaseState();
++		virtual void setPhaseState(const std::vector<double>& state);
+ 		
+ 		size_t iG = SIZE_MAX;
+ 		double aG = 0.0;		//Constraint function
+diff --git a/OndselSolver/CouplingConstraintIJ.cpp b/OndselSolver/CouplingConstraintIJ.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5808cdb0f20421137b6f70fd42508d4dafd61b7b
+--- /dev/null
++++ b/OndselSolver/CouplingConstraintIJ.cpp
+@@ -0,0 +1,293 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#include "CouplingConstraintIJ.h"
++
++#include <limits>
++#include <utility>
++
++#include "AngleZIeqcJeqc.h"
++#include "DispCompIeqcJeqcIe.h"
++#include "EndFrameqc.h"
++#include "FullColumn.h"
++#include "FullMatrix.h"
++#include "FullRow.h"
++#include "SimulationStoppingError.h"
++#include "CREATE.h"
++
++using namespace MbD;
++
++double MbD::CouplingConstraintIJ::Term::value() const
++{
++    return fn->value();
++}
++
++MbD::CouplingConstraintIJ::CouplingConstraintIJ(EndFrmsptr frmi, EndFrmsptr frmj, EndFrmsptr frmk,
++    EndFrmsptr frml, int kindA, size_t axisA, int kindB, size_t axisB, double ratioAB)
++    : ratio(ratioAB)
++{
++    terms[0].kind = kindA;
++    terms[0].axis = axisA;
++    terms[0].coef = -ratioAB;
++    terms[0].frm = {std::move(frmi), std::move(frmj)};
++    terms[1].kind = kindB;
++    terms[1].axis = axisB;
++    terms[1].coef = 1.0;
++    terms[1].frm = {std::move(frmk), std::move(frml)};
++}
++
++std::shared_ptr<CouplingConstraintIJ> MbD::CouplingConstraintIJ::With(EndFrmsptr frmi, EndFrmsptr frmj,
++    EndFrmsptr frmk, EndFrmsptr frml, int kindA, size_t axisA, int kindB, size_t axisB, double ratio)
++{
++    for (auto* f : {&frmi, &frmj, &frmk, &frml}) {
++        if (!*f || !(*f)->isEndFrameqc()) {
++            throw SimulationStoppingError("A joint coupling needs the end frames of two joints between parts.");
++        }
++    }
++    auto constraint = std::make_shared<CouplingConstraintIJ>(frmi, frmj, frmk, frml, kindA, axisA, kindB, axisB,
++        ratio);
++    constraint->initialize();
++    return constraint;
++}
++
++void MbD::CouplingConstraintIJ::initialize()
++{
++    Constraint::initialize();
++    for (auto& t : terms) {
++        if (t.kind == Rotation) {
++            auto a = AngleZIeqcJeqc::With(t.frm[0], t.frm[1]);
++            t.angle = a;
++            t.fn = a;
++        }
++        else {
++            auto d = CREATE<DispCompIeqcJeqcIe>::With(t.frm[0], t.frm[1], t.axis);
++            t.fn = d;
++        }
++    }
++}
++
++void MbD::CouplingConstraintIJ::updateTerm(Term& t)
++{
++    t.fn->calcPostDynCorrectorIteration();
++    t.hess.clear();
++    if (t.kind == Rotation) {
++        t.pX = {nullptr, nullptr};
++        t.pE = {t.fn->pvaluepEI(), t.fn->pvaluepEJ()};
++        t.hess.push_back({0, false, 0, false, t.fn->ppvaluepEIpEI()});
++        t.hess.push_back({0, false, 1, false, t.fn->ppvaluepEIpEJ()});
++        t.hess.push_back({1, false, 1, false, t.fn->ppvaluepEJpEJ()});
++    }
++    else {
++        // z = (rJ + AJ sJ - rI - AI sI) . AI e_axis: linear in rI and rJ, so the only position blocks are the
++        // mixed ones with EI.
++        t.pX = {t.fn->pvaluepXI(), t.fn->pvaluepXJ()};
++        t.pE = {t.fn->pvaluepEI(), t.fn->pvaluepEJ()};
++        t.hess.push_back({0, true, 0, false, t.fn->ppvaluepXIpEI()});
++        t.hess.push_back({0, false, 0, false, t.fn->ppvaluepEIpEI()});
++        t.hess.push_back({0, false, 1, true, t.fn->ppvaluepEIpXJ()});
++        t.hess.push_back({0, false, 1, false, t.fn->ppvaluepEIpEJ()});
++        t.hess.push_back({1, false, 1, false, t.fn->ppvaluepEJpEJ()});
++    }
++}
++
++void MbD::CouplingConstraintIJ::calcPostDynCorrectorIteration()
++{
++    aG = -aConstant;
++    for (auto& t : terms) {
++        updateTerm(t);
++        aG += t.coef * t.value();
++    }
++}
++
++namespace
++{
++size_t rowIndex(const MbD::CouplingConstraintIJ::Term& t, int frm, bool isX)
++{
++    return isX ? t.iqX[frm] : t.iqE[frm];
++}
++}  // namespace
++
++void MbD::CouplingConstraintIJ::fillAccICIterError(FColDsptr col)
++{
++    double sum = 0.0;
++    for (auto& t : terms) {
++        std::array<FColDsptr, 2> qXdot, qXddot;
++        std::array<FColDsptr, 2> qEdot, qEddot;
++        for (int a = 0; a < 2; a++) {
++            auto f = std::static_pointer_cast<EndFrameqc>(t.frm[a]);
++            qXdot[a] = f->qXdot();
++            qEdot[a] = f->qEdot();
++            qXddot[a] = f->qXddot();
++            qEddot[a] = f->qEddot();
++            if (t.pX[a]) {
++                col->atiplusFullVectortimes(t.iqX[a], t.pX[a], t.coef * lam);
++                sum += t.coef * t.pX[a]->timesFullColumn(qXddot[a]);
++            }
++            if (t.pE[a]) {
++                col->atiplusFullVectortimes(t.iqE[a], t.pE[a], t.coef * lam);
++                sum += t.coef * t.pE[a]->timesFullColumn(qEddot[a]);
++            }
++        }
++        for (auto& b : t.hess) {
++            auto& vr = b.rowX ? qXdot[b.rowFrm] : qEdot[b.rowFrm];
++            auto& vc = b.colX ? qXdot[b.colFrm] : qEdot[b.colFrm];
++            const bool diag = b.rowFrm == b.colFrm && b.rowX == b.colX;
++            sum += (diag ? 1.0 : 2.0) * t.coef * vr->transposeTimesFullColumn(b.m->timesFullColumn(vc));
++        }
++    }
++    col->atiplusNumber(iG, sum);
++}
++
++void MbD::CouplingConstraintIJ::fillPosICError(FColDsptr col)
++{
++    Constraint::fillPosICError(col);
++    for (auto& t : terms) {
++        for (int a = 0; a < 2; a++) {
++            if (t.pX[a]) col->atiplusFullVectortimes(t.iqX[a], t.pX[a], t.coef * lam);
++            if (t.pE[a]) col->atiplusFullVectortimes(t.iqE[a], t.pE[a], t.coef * lam);
++        }
++    }
++}
++
++void MbD::CouplingConstraintIJ::fillPosICJacob(SpMatDsptr mat)
++{
++    for (auto& t : terms) {
++        for (int a = 0; a < 2; a++) {
++            if (t.pX[a]) {
++                auto row = t.pX[a]->times(t.coef);
++                mat->atijplusFullRow(iG, t.iqX[a], row);
++                mat->atijplusFullColumn(t.iqX[a], iG, row->transpose());
++            }
++            if (t.pE[a]) {
++                auto row = t.pE[a]->times(t.coef);
++                mat->atijplusFullRow(iG, t.iqE[a], row);
++                mat->atijplusFullColumn(t.iqE[a], iG, row->transpose());
++            }
++        }
++        for (auto& b : t.hess) {
++            auto m = b.m->times(t.coef * lam);
++            size_t i = rowIndex(t, b.rowFrm, b.rowX);
++            size_t j = rowIndex(t, b.colFrm, b.colX);
++            const bool diag = b.rowFrm == b.colFrm && b.rowX == b.colX;
++            mat->atijplusFullMatrix(i, j, m);
++            if (!diag) {
++                mat->atijplusTransposeFullMatrix(j, i, m);
++            }
++        }
++    }
++}
++
++void MbD::CouplingConstraintIJ::fillPosKineJacob(SpMatDsptr mat)
++{
++    for (auto& t : terms) {
++        for (int a = 0; a < 2; a++) {
++            if (t.pX[a]) mat->atijplusFullRow(iG, t.iqX[a], t.pX[a]->times(t.coef));
++            if (t.pE[a]) mat->atijplusFullRow(iG, t.iqE[a], t.pE[a]->times(t.coef));
++        }
++    }
++}
++
++void MbD::CouplingConstraintIJ::fillVelICJacob(SpMatDsptr mat)
++{
++    for (auto& t : terms) {
++        for (int a = 0; a < 2; a++) {
++            if (t.pX[a]) {
++                auto row = t.pX[a]->times(t.coef);
++                mat->atijplusFullRow(iG, t.iqX[a], row);
++                mat->atijplusFullColumn(t.iqX[a], iG, row->transpose());
++            }
++            if (t.pE[a]) {
++                auto row = t.pE[a]->times(t.coef);
++                mat->atijplusFullRow(iG, t.iqE[a], row);
++                mat->atijplusFullColumn(t.iqE[a], iG, row->transpose());
++            }
++        }
++    }
++}
++
++void MbD::CouplingConstraintIJ::initializeGlobally()
++{
++    for (auto& t : terms) t.fn->initializeGlobally();
++}
++
++void MbD::CouplingConstraintIJ::initializeLocally()
++{
++    for (auto& t : terms) t.fn->initializeLocally();
++}
++
++void MbD::CouplingConstraintIJ::postInput()
++{
++    for (auto& t : terms) t.fn->postInput();
++    if (aConstant == std::numeric_limits<double>::min()) {
++        aConstant = terms[1].value() - ratio * terms[0].value();
++    }
++    Constraint::postInput();
++}
++
++void MbD::CouplingConstraintIJ::postPosICIteration()
++{
++    for (auto& t : terms) t.fn->postPosICIteration();
++    Constraint::postPosICIteration();
++}
++
++void MbD::CouplingConstraintIJ::preAccIC()
++{
++    for (auto& t : terms) t.fn->preAccIC();
++    Constraint::preAccIC();
++}
++
++void MbD::CouplingConstraintIJ::prePosIC()
++{
++    for (auto& t : terms) t.fn->prePosIC();
++    Constraint::prePosIC();
++}
++
++void MbD::CouplingConstraintIJ::preVelIC()
++{
++    for (auto& t : terms) t.fn->preVelIC();
++    Constraint::preVelIC();
++}
++
++void MbD::CouplingConstraintIJ::simUpdateAll()
++{
++    for (auto& t : terms) t.fn->simUpdateAll();
++    Constraint::simUpdateAll();
++}
++
++void MbD::CouplingConstraintIJ::useEquationNumbers()
++{
++    for (auto& t : terms) {
++        for (int a = 0; a < 2; a++) {
++            auto f = std::static_pointer_cast<EndFrameqc>(t.frm[a]);
++            t.iqX[a] = f->iqX();
++            t.iqE[a] = f->iqE();
++        }
++    }
++}
++
++std::string MbD::CouplingConstraintIJ::constraintSpec()
++{
++    return "CouplingConstraintIJKL";
++}
++
++std::vector<double> MbD::CouplingConstraintIJ::phaseState()
++{
++    // The constant, then the unwrapped value of each rotation term (0 for a translation term).
++    return {aConstant, terms[0].angle ? terms[0].angle->thez : 0.0, terms[1].angle ? terms[1].angle->thez : 0.0};
++}
++
++void MbD::CouplingConstraintIJ::setPhaseState(const std::vector<double>& state)
++{
++    aConstant = state.at(0);
++    for (int i = 0; i < 2; i++) {
++        if (terms[i].angle && state.size() > static_cast<size_t>(i + 1)) {
++            terms[i].angle->thez = state[i + 1];
++        }
++    }
++}
+diff --git a/OndselSolver/CouplingConstraintIJ.h b/OndselSolver/CouplingConstraintIJ.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..db59679b2b9c4994dd4c36fc2ab707babae5597b
+--- /dev/null
++++ b/OndselSolver/CouplingConstraintIJ.h
+@@ -0,0 +1,91 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#pragma once
++
++#include <array>
++
++#include "Constraint.h"
++
++namespace MbD {
++    class KinematicIeJe;
++    class AngleZIecJec;
++    class EndFramec;
++    using EndFrmsptr = std::shared_ptr<EndFramec>;
++
++    // Coupling of two joint coordinates (FreeCAD issue 061, Fusion "Motion Link"):
++    //     G = qB - ratio * qA - c = 0,
++    // qA the coordinate of the joint whose end frames are (I, J), qB that of the joint with end frames (K, L). A
++    // coordinate is the displacement of the second frame along an axis of the first (a slider / pin-slot travel)
++    // or the angle of the second frame about the z axis of the first (a revolute / cylindrical rotation), exactly
++    // the quantity the joint itself leaves free. The two joints may connect up to four different parts; the
++    // derivatives are the ones of the kinematic functions of each pair (joint-coordinate driving constraints of
++    // Haug 1989 / Garcia de Jalon & Bayo 1994, applied between two joints instead of a joint and time).
++    class CouplingConstraintIJ : public Constraint
++    {
++    public:
++        enum Kind { Translation = 0, Rotation = 1 };
++
++        struct Term
++        {
++            int kind = Translation;
++            size_t axis = 2;
++            double coef = 1.0;
++            std::array<EndFrmsptr, 2> frm;
++            std::shared_ptr<KinematicIeJe> fn;
++            std::shared_ptr<AngleZIecJec> angle;  // == fn for a rotation term
++            std::array<size_t, 2> iqX {SIZE_MAX, SIZE_MAX}, iqE {SIZE_MAX, SIZE_MAX};
++            std::array<FRowDsptr, 2> pX, pE;  // first derivatives by frame (nullptr = zero)
++            // Nonzero second derivative blocks d2 f / dq_row dq_col; row/col: frame index 0/1 and X (position)
++            // or E (Euler parameters); diag = the same variable block on both sides.
++            struct Block
++            {
++                int rowFrm;
++                bool rowX;
++                int colFrm;
++                bool colX;
++                FMatDsptr m;
++            };
++            std::vector<Block> hess;
++            double value() const;
++        };
++
++        CouplingConstraintIJ(EndFrmsptr frmi, EndFrmsptr frmj, EndFrmsptr frmk, EndFrmsptr frml,
++            int kindA, size_t axisA, int kindB, size_t axisB, double ratio);
++
++        static std::shared_ptr<CouplingConstraintIJ> With(EndFrmsptr frmi, EndFrmsptr frmj, EndFrmsptr frmk,
++            EndFrmsptr frml, int kindA, size_t axisA, int kindB, size_t axisB, double ratio);
++
++        void calcPostDynCorrectorIteration() override;
++        void fillAccICIterError(FColDsptr col) override;
++        void fillPosICError(FColDsptr col) override;
++        void fillPosICJacob(SpMatDsptr mat) override;
++        void fillPosKineJacob(SpMatDsptr mat) override;
++        void fillVelICJacob(SpMatDsptr mat) override;
++        void initialize() override;
++        void initializeGlobally() override;
++        void initializeLocally() override;
++        void postInput() override;
++        void postPosICIteration() override;
++        void preAccIC() override;
++        void prePosIC() override;
++        void preVelIC() override;
++        void simUpdateAll() override;
++        void useEquationNumbers() override;
++        std::string constraintSpec() override;
++        std::vector<double> phaseState() override;
++        void setPhaseState(const std::vector<double>& state) override;
++
++        std::array<Term, 2> terms;  // [0] = joint A (coef -ratio), [1] = joint B (coef 1)
++        double ratio = 1.0;
++
++    private:
++        void updateTerm(Term& t);
++    };
++}
+diff --git a/OndselSolver/CouplingJoint.cpp b/OndselSolver/CouplingJoint.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..085181b456bc4aa4c2a8d197900faabbfda95cd5
+--- /dev/null
++++ b/OndselSolver/CouplingJoint.cpp
+@@ -0,0 +1,52 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#include "CouplingJoint.h"
++#include "CouplingConstraintIJ.h"
++#include "CREATE.h"
++#include "EndFrameqc.h"
++#include "System.h"
++
++using namespace MbD;
++
++MbD::CouplingJoint::CouplingJoint()
++{
++}
++
++MbD::CouplingJoint::CouplingJoint(const std::string& str) : Joint(str)
++{
++}
++
++void MbD::CouplingJoint::connectsItoJ(EndFrmsptr frmIe, EndFrmsptr frmJe)
++{
++	// As for the screw joint: motions of the coupled joints may turn their marker end frames into prescribed ones;
++	// the coupling keeps its own copies.
++	frmI = frmIe->newCopyEndFrameqc();
++	frmJ = frmJe->newCopyEndFrameqc();
++}
++
++void MbD::CouplingJoint::connectsKtoL(EndFrmsptr frmKe, EndFrmsptr frmLe)
++{
++	frmK = frmKe->newCopyEndFrameqc();
++	frmL = frmLe->newCopyEndFrameqc();
++}
++
++void MbD::CouplingJoint::initializeGlobally()
++{
++	if (constraints->empty())
++	{
++		auto coupling = CouplingConstraintIJ::With(frmI, frmJ, frmK, frmL, kindA, axisA, kindB, axisB, ratio);
++		applyPhaseState(coupling);
++		addConstraint(coupling);
++		this->root()->hasChanged = true;
++	}
++	else {
++		Joint::initializeGlobally();
++	}
++}
+diff --git a/OndselSolver/CouplingJoint.h b/OndselSolver/CouplingJoint.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..382b3fdc1faede95606d79d5c6c7070a9fa406d9
+--- /dev/null
++++ b/OndselSolver/CouplingJoint.h
+@@ -0,0 +1,31 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#pragma once
++
++#include "Joint.h"
++
++namespace MbD {
++	// Joint coupling (FreeCAD issue 061): qB = ratio * qA + c between the coordinates of two joints, see
++	// CouplingConstraintIJ. frmI/frmJ are the end frames of joint A, frmK/frmL those of joint B.
++	class CouplingJoint : public Joint
++	{
++	public:
++		CouplingJoint();
++		CouplingJoint(const std::string& str);
++		void initializeGlobally() override;
++		void connectsItoJ(EndFrmsptr frmI, EndFrmsptr frmJ) override;
++		void connectsKtoL(EndFrmsptr frmK, EndFrmsptr frmL);
++
++		EndFrmsptr frmK, frmL;
++		int kindA = 0, kindB = 0;
++		size_t axisA = 2, axisB = 2;
++		double ratio = 1.0;
++	};
++}
+diff --git a/OndselSolver/GearConstraintIJ.cpp b/OndselSolver/GearConstraintIJ.cpp
+index 02e777a7c9fc12b9fc4dcabe42a3e449bed0ef49..8d7d47098779da00ddfa6a92a2607d5cb3a4c1d3 100644
+--- a/OndselSolver/GearConstraintIJ.cpp
++++ b/OndselSolver/GearConstraintIJ.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -102,3 +103,18 @@ void MbD::GearConstraintIJ::simUpdateAll()
+ 	orbitJeIe->simUpdateAll();
+ 	ConstraintIJ::simUpdateAll();
+ }
++
++std::vector<double> MbD::GearConstraintIJ::phaseState()
++{
++	return {aConstant, orbitIeJe->thez, orbitJeIe->thez};
++}
++
++void MbD::GearConstraintIJ::setPhaseState(const std::vector<double>& state)
++{
++	// FreeCAD issue 060: constant and unwrapped orbit angles of the last solve (see Constraint::phaseState).
++	aConstant = state.at(0);
++	if (state.size() > 2) {
++		orbitIeJe->thez = state[1];
++		orbitJeIe->thez = state[2];
++	}
++}
+diff --git a/OndselSolver/GearConstraintIJ.h b/OndselSolver/GearConstraintIJ.h
+index a4e769b324b11a6d973d3c39cffacdbb879c423c..9c179f038b83679bc4da8d8cc7bc3bb81f157f34 100644
+--- a/OndselSolver/GearConstraintIJ.h
++++ b/OndselSolver/GearConstraintIJ.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -32,6 +33,8 @@ namespace MbD {
+ 		void preVelIC() override;
+ 		double ratio();
+ 		void simUpdateAll() override;
++		std::vector<double> phaseState() override;
++		void setPhaseState(const std::vector<double>& state) override;
+ 
+ 		std::shared_ptr<OrbitAngleZIecJec> orbitIeJe, orbitJeIe;
+ 		double radiusI, radiusJ;
+diff --git a/OndselSolver/GearJoint.cpp b/OndselSolver/GearJoint.cpp
+index 67602b0375a02bdc783ac99365228d9a8a30bc66..3d0edab71bc3971e73a5c3b96dac017ddfa13bcf 100644
+--- a/OndselSolver/GearJoint.cpp
++++ b/OndselSolver/GearJoint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -100,14 +101,14 @@ void MbD::GearJoint::initializeGlobally()
+ 			auto gearIJK = CoaxialGearConstraintIJ::With(frmI, frmJ, frmK);
+ 			gearIJK->radiusI = radiusI;
+ 			gearIJK->radiusJ = radiusJ;
+-			gearIJK->setConstant(std::numeric_limits<double>::min());
++			applyPhaseState(gearIJK);
+ 			addConstraint(gearIJK);
+ 		}
+ 		else {
+ 			auto gearIJ = GearConstraintIJ::With(frmI, frmJ);
+ 			gearIJ->radiusI = radiusI;
+ 			gearIJ->radiusJ = radiusJ;
+-			gearIJ->setConstant(std::numeric_limits<double>::min());
++			applyPhaseState(gearIJ);
+ 			addConstraint(gearIJ);
+ 		}
+ 		this->root()->hasChanged = true;
+diff --git a/OndselSolver/Joint.cpp b/OndselSolver/Joint.cpp
+index bd5fe6128c147dc5856d4a96f2ac1b0041dba6fa..af8767ad8ee32c9d657491a6edcbc0a0a644d5e8 100644
+--- a/OndselSolver/Joint.cpp
++++ b/OndselSolver/Joint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -9,6 +10,7 @@
+ #include <algorithm>
+ #include <memory>
+ #include <typeinfo>
++#include <limits>
+ 
+ #include "Joint.h"
+ #include "Constraint.h"
+@@ -103,6 +105,22 @@ void Joint::constraintsReport()
+ 	}
+ }
+ 
++std::vector<double> Joint::phaseStateOut()
++{
++	return phaseConstraint ? phaseConstraint->phaseState() : std::vector<double>();
++}
++
++void Joint::applyPhaseState(std::shared_ptr<Constraint> constraint)
++{
++	phaseConstraint = constraint;
++	if (phaseStateIn.empty()) {
++		constraint->setConstant(std::numeric_limits<double>::min());
++	}
++	else {
++		constraint->setPhaseState(phaseStateIn);
++	}
++}
++
+ std::shared_ptr<StateData> Joint::stateData()
+ {
+ 	//"
+@@ -161,3 +179,27 @@ FColDsptr Joint::jointTorqueI()
+ 	constraintsDo([&](std::shared_ptr<Constraint> con) { con->addToJointTorqueI(jointTorque); });
+ 	return jointTorque;
+ }
++
++void MbD::Joint::fillEssenConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> essenConstraints)
++{
++	if (!priority) {
++		ConstraintSet::fillEssenConstraints(essenConstraints);
++		return;
++	}
++	// every constraint still in the equations (a removed one is a RedundantConstraint and adds nothing)
++	constraintsDo([&](std::shared_ptr<Constraint> con) { con->fillConstraints(con, essenConstraints); });
++}
++
++void MbD::Joint::fillDispConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> dispConstraints)
++{
++	if (!priority) {
++		ConstraintSet::fillDispConstraints(dispConstraints);
++	}
++}
++
++void MbD::Joint::fillPerpenConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> perpenConstraints)
++{
++	if (!priority) {
++		ConstraintSet::fillPerpenConstraints(perpenConstraints);
++	}
++}
+diff --git a/OndselSolver/Joint.h b/OndselSolver/Joint.h
+index 765430cce87dbbf6573d23efa59ef4859d4a4fee..33b8e5eb34e585b2f1c7902abd383fe0c7f86e4e 100644
+--- a/OndselSolver/Joint.h
++++ b/OndselSolver/Joint.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -36,11 +37,26 @@ namespace MbD {
+ 		FColDsptr aTX();
+ 		void constraintsReport() override;
+ 		void fillRedundantConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> redunConstraints) override;
++		// A priority joint (the fixing of a part to the assembly frame: grounding, or the temporary hold of a part
++		// the user placed) puts all its constraints first in the pivoting order of the redundancy analysis, so a
++		// structural redundancy between it and ordinary joints is resolved by removing rows of the ordinary joints,
++		// never the fixing (FreeCAD issues 063/065, round 2): removing a grounding row frees the ground part.
++		void fillEssenConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> essenConstraints) override;
++		void fillDispConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> dispConstraints) override;
++		void fillPerpenConstraints(std::shared_ptr<std::vector<std::shared_ptr<Constraint>>> perpenConstraints) override;
++		bool priority = false;
+ 		FColDsptr jointForceI();
+ 		FColDsptr jointTorqueI();
+ 		void reactivateRedundantConstraints() override;
+ 		void removeRedundantConstraints(std::shared_ptr<std::vector<size_t>> redundantEqnNos) override;
+ 		std::shared_ptr<StateData> stateData() override;
++		// FreeCAD issues 060/061: the phase state of the joint's coupling constraint (Constraint::phaseState). The
++		// state given in phaseStateIn is applied when the constraint is made; empty = the constant is taken from the
++		// start configuration (as before).
++		std::vector<double> phaseStateIn;
++		std::shared_ptr<Constraint> phaseConstraint;
++		std::vector<double> phaseStateOut();
++		void applyPhaseState(std::shared_ptr<Constraint> constraint);
+ 
+ 	};
+ }
+diff --git a/OndselSolver/LimitIJ.cpp b/OndselSolver/LimitIJ.cpp
+index 7b499cc9cc4812f9c9c752d65af521840bba97cd..ce157049f234a4f45d7e627b81e14397edd13f8a 100644
+--- a/OndselSolver/LimitIJ.cpp
++++ b/OndselSolver/LimitIJ.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ #include "LimitIJ.h"
+ #include "Constraint.h"
+ 
+@@ -16,6 +17,19 @@ bool MbD::LimitIJ::satisfied() const
+ 	return true;
+ }
+ 
++double MbD::LimitIJ::violation()
++{
++	postPosICIteration();
++	auto& constraint = constraints->front();
++	if (type == "=<") {
++		return constraint->aG;
++	}
++	else if (type == "=>") {
++		return -constraint->aG;
++	}
++	throw SimulationStoppingError("To be implemented.");
++}
++
+ void MbD::LimitIJ::deactivate()
+ {
+ 	active = false;
+diff --git a/OndselSolver/LimitIJ.h b/OndselSolver/LimitIJ.h
+index 195a242fbd9a49e8e5a36bb733d909463b04906b..fde635eea25202d69cda58b1395debf1d44ed1c1 100644
+--- a/OndselSolver/LimitIJ.h
++++ b/OndselSolver/LimitIJ.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -24,6 +25,9 @@ namespace MbD {
+ 		void useEquationNumbers() override;
+ 
+ 		bool satisfied() const;
++		// How far the joint is beyond the limit at the current state (> 0: past it), in the limit's unit; the
++		// constraint is evaluated first (a kinematic run does not update inactive limits). FreeCAD issue 062.
++		double violation();
+ 		void deactivate();
+ 		void activate();
+ 
+diff --git a/OndselSolver/Part.cpp b/OndselSolver/Part.cpp
+index 380dbdda96f951f8d4bcb1c6130b963856bbc31f..0da35101e0f286c52614ce2e45d04ed20677246b 100644
+--- a/OndselSolver/Part.cpp
++++ b/OndselSolver/Part.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -579,6 +580,11 @@ double Part::suggestSmallerOrAcceptDynStepSize(double hnew)
+ 	return hnew2;
+ }
+ 
++double Part::suggestSmallerOrAcceptDynFirstStepSize(double hnew)
++{
++	return partFrame->suggestSmallerOrAcceptDynFirstStepSize(hnew);
++}
++
+ void Part::postDynStep()
+ {
+ 	partFrame->postDynStep();
+diff --git a/OndselSolver/Part.h b/OndselSolver/Part.h
+index 57a884d7245bfb8d8ecce49d8b1f46c7bec31f83..5f530545dd799dddaeeb7956377070d331d99250 100644
+--- a/OndselSolver/Part.h
++++ b/OndselSolver/Part.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -110,6 +111,7 @@ namespace MbD {
+ 		void setqsuddotlam(FColDsptr col) override;
+ 		std::shared_ptr<StateData> stateData() override;
+ 		double suggestSmallerOrAcceptDynStepSize(double hnew) override;
++		double suggestSmallerOrAcceptDynFirstStepSize(double hnew) override;
+ 		void postDynStep() override;
+ 		void postAccIC() override;
+ 
+diff --git a/OndselSolver/PartFrame.cpp b/OndselSolver/PartFrame.cpp
+index 5219bb8ab7377601b140e09b61c59db121525322..a98ed7848d57e47c896e2b0a2ce3b90cc39e811a 100644
+--- a/OndselSolver/PartFrame.cpp
++++ b/OndselSolver/PartFrame.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -8,6 +9,7 @@
+  
+ #include<algorithm>
+ #include <cstdint>
++#include <cmath>
+ 
+ #include "PartFrame.h"
+ #include "Part.h"
+@@ -497,12 +499,36 @@ double PartFrame::suggestSmallerOrAcceptDynStepSize(double hnew)
+ 		this->logString("MbD: Time step limited by rotation limit per step.");
+ 		hnew2 = hrot;
+ 	}
++	hnew2 = angleContinuityStepSize(hnew2);
+ 	markerFramesDo([&](std::shared_ptr<MarkerFrame> markerFrame) { hnew2 = markerFrame->suggestSmallerOrAcceptDynStepSize(hnew2); });
+ 	hnew2 = aGeu->suggestSmallerOrAcceptDynStepSize(hnew2);
+ 	aGabsDo([&](std::shared_ptr<Constraint> aGab) { hnew2 = aGab->suggestSmallerOrAcceptDynStepSize(hnew2); });
+ 	return hnew2;
+ }
+ 
++double PartFrame::suggestSmallerOrAcceptDynFirstStepSize(double hnew)
++{
++	return angleContinuityStepSize(hnew);
++}
++
++double PartFrame::angleContinuityStepSize(double hnew)
++{
++	// FreeCAD issue 060: every angle the solver measures between two frames (joint angles, the angle terms of
++	// gears, rack and pinion, screws and joint couplings) is continued from its value at the previous step to the
++	// branch nearest to it (AngleZIecJec, OrbitAngleZIecJec). That picks the right branch only while the true
++	// change in one step stays below pi. A relative angle changes by at most the sum of the turns of its two parts,
++	// so each part may turn at most pi/4 per step (pi/2 for a pair, half the unwrap bound, leaving margin for a
++	// change of the angular velocity within the step - the step is chosen from the velocity at its start). Faster
++	// motions are integrated in more steps; the output times are unchanged. Continuation with the predictor step
++	// inside the corrector's basin: Allgower & Georg, Numerical Continuation Methods (1990).
++	constexpr double maxTurnPerStep = 0.25 * 3.14159265358979323846;
++	auto omegaMagnitude = qEdot->omeOpO()->length();
++	if (omegaMagnitude * hnew > maxTurnPerStep) {
++		return maxTurnPerStep / omegaMagnitude;
++	}
++	return hnew;
++}
++
+ void PartFrame::postDynStep()
+ {
+ 	markerFramesDo([](std::shared_ptr<MarkerFrame> markerFrame) { markerFrame->postDynStep(); });
+diff --git a/OndselSolver/PartFrame.h b/OndselSolver/PartFrame.h
+index 8d254610772ec771c12bd60c956902c7e2b8e3cb..f44098bde50234b34c5d6a43618875655c8f84c5 100644
+--- a/OndselSolver/PartFrame.h
++++ b/OndselSolver/PartFrame.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -105,6 +106,8 @@ namespace MbD {
+ 		FMatDsptr aBOp();
+ 		void fillPosKineJacob(SpMatDsptr mat) override;
+ 		double suggestSmallerOrAcceptDynStepSize(double hnew) override;
++		double suggestSmallerOrAcceptDynFirstStepSize(double hnew) override;
++		double angleContinuityStepSize(double hnew);
+ 		void postDynStep() override;
+ 
+ 		Part* part = nullptr; //Use raw pointer when pointing backwards.
+diff --git a/OndselSolver/PinSlotJoint.cpp b/OndselSolver/PinSlotJoint.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bf0697e8377a3caeab2c4944880aa73d78624b9
+--- /dev/null
++++ b/OndselSolver/PinSlotJoint.cpp
+@@ -0,0 +1,39 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#include "PinSlotJoint.h"
++#include "CREATE.h"
++#include "DirectionCosineConstraintIJ.h"
++#include "System.h"
++#include "TranslationConstraintIJ.h"
++
++using namespace MbD;
++
++MbD::PinSlotJoint::PinSlotJoint()
++{
++}
++
++MbD::PinSlotJoint::PinSlotJoint(const std::string& str) : Joint(str)
++{
++}
++
++void MbD::PinSlotJoint::initializeGlobally()
++{
++	if (constraints->empty())
++	{
++		addConstraint(CREATE<TranslationConstraintIqcJqc>::ConstraintWith(frmI, frmJ, 1));
++		addConstraint(CREATE<TranslationConstraintIqcJqc>::ConstraintWith(frmI, frmJ, 2));
++		addConstraint(CREATE<DirectionCosineConstraintIqcJqc>::ConstraintWith(frmI, frmJ, 2, 0));
++		addConstraint(CREATE<DirectionCosineConstraintIqcJqc>::ConstraintWith(frmI, frmJ, 2, 1));
++		this->root()->hasChanged = true;
++	}
++	else {
++		Joint::initializeGlobally();
++	}
++}
+diff --git a/OndselSolver/PinSlotJoint.h b/OndselSolver/PinSlotJoint.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..206e430d90a14d43468755f4280439f17da53174
+--- /dev/null
++++ b/OndselSolver/PinSlotJoint.h
+@@ -0,0 +1,26 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++/***************************************************************************
++ *   Copyright (c) 2023 Ondsel, Inc.                                       *
++ *                                                                         *
++ *   This file is part of OndselSolver.                                    *
++ *                                                                         *
++ *   See LICENSE file for details about copyright.                         *
++ ***************************************************************************/
++
++#pragma once
++
++#include "Joint.h"
++
++namespace MbD {
++	// Pin-slot joint (FreeCAD issue 064): the origin of J stays on the x axis of I (the slot line) and the z axes
++	// stay parallel (the pin axis): 4 constraints, 2 DoF = slide along the slot + turn about the pin. The same
++	// constraint classes as the cylindrical joint (in-line translations + direction cosines), with the line along
++	// x instead of z; the displacement subgroup T(x) R(z) of Herve (MMT 1978).
++	class PinSlotJoint : public Joint
++	{
++	public:
++		PinSlotJoint();
++		PinSlotJoint(const std::string& str);
++		void initializeGlobally() override;
++	};
++}
+diff --git a/OndselSolver/PosICDragNewtonRaphson.cpp b/OndselSolver/PosICDragNewtonRaphson.cpp
+index cdb2d17dfad49c4280592e850461a7a9a233ab9b..02cd56e5b5c9aecea793fd3b8e2dd22102e37e05 100644
+--- a/OndselSolver/PosICDragNewtonRaphson.cpp
++++ b/OndselSolver/PosICDragNewtonRaphson.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -10,6 +11,10 @@
+ #include "SystemSolver.h"
+ #include "Part.h"
+ #include "Constraint.h"
++#include "PosICNewtonRaphson.h"
++#include "Joint.h"
++#include "SimulationStoppingError.h"
++#include "System.h"
+ 
+ using namespace MbD;
+ 
+@@ -35,6 +40,15 @@ void MbD::PosICDragNewtonRaphson::askSystemToUpdate()
+ void MbD::PosICDragNewtonRaphson::postRun()
+ {
+ 	system->partsJointsMotionsLimitsDo([&](std::shared_ptr<Item> item) { item->postPosIC(); });
++	// FreeCAD CPP-1d (class 063): a drag step toward a placement turned more than 90 deg about the axis of a
++	// spin-locked joint (Fixed, Slider, ...) converges to the root of its sign-free rows with the frames turned
++	// 180 deg (PosICNewtonRaphson::jointsOnOppositeSpinBranch) - not the joint. The step fails; the caller retries a
++	// shorter step (ASMTAssembly::runDragStep) or keeps the last placements.
++	auto opposite = PosICNewtonRaphson::jointsOnOppositeSpinBranch(*system->system);
++	if (!opposite.empty()) {
++		system->logString("MbD: The drag step would turn " + opposite.front()->name + " 180 deg about its axis; step refused.");
++		throw SimulationStoppingError("Drag step ends with a joint turned 180 deg about its axis.");
++	}
+ }
+ 
+ void MbD::PosICDragNewtonRaphson::initializeGlobally()
+@@ -55,6 +69,11 @@ void MbD::PosICDragNewtonRaphson::initializeGlobally()
+ 		{
+ 			qsuWeights->at((size_t)iqX + i) = 1.0e6;	//maximum weight
+ 		}
++		auto iqE = part->iqE();
++		for (size_t i = 0; i < 4; i++)
++		{
++			qsuWeights->at((size_t)iqE + i) = system->dragRotationWeight;
++		}
+ 	}
+ 	system->partsJointsMotionsLimitsDo([&](std::shared_ptr<Item> item) {
+ 		item->fillqsu(qsuOld);
+diff --git a/OndselSolver/PosICNewtonRaphson.cpp b/OndselSolver/PosICNewtonRaphson.cpp
+index 41963a1cbf6513743e77af724b4d90148a70f4f8..940755383bb37707de962e51310b7f0dac753980 100644
+--- a/OndselSolver/PosICNewtonRaphson.cpp
++++ b/OndselSolver/PosICNewtonRaphson.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -8,6 +9,13 @@
+ 
+ #include <assert.h>
+ #include <exception>
++#include <algorithm>
++#include <cmath>
++#include <sstream>
++#include <iomanip>
++#include <limits>
++#include <set>
++#include <vector>
+ 
+ #include "PosICNewtonRaphson.h"
+ #include "SingularMatrixError.h"
+@@ -17,28 +25,814 @@
+ #include "CREATE.h"
+ #include "GESpMatParPvPrecise.h"
+ #include "GESpMatFullPvPosIC.h"
++#include "RedundantConstraint.h"
++#include "SimulationStoppingError.h"
++#include "System.h"
++#include "Joint.h"
++#include "FixedJoint.h"
++#include "EndFramec.h"
++#include "MarkerFrame.h"
++#include "PartFrame.h"
++#include "DirectionCosineConstraintIJ.h"
+ 
+ using namespace MbD;
+ 
+ void PosICNewtonRaphson::run()
+ {
++	qsuStart = nullptr;
++	runStages();
++	// FreeCAD CPP-1 round 6 (class 063, "a consistent model is never refused as conflicting"): the stages end on a
++	// root of the REDUCED row set. When a removed row does not hold there, that root may lie on the wrong sense
++	// branch of an axis-parallel joint (resolveAxisSenseBranches) instead of being a conflict.
++	if (system->witnessRetry && !removedConstraintsSatisfied(false)) {
++		resolveAxisSenseBranches();
++	}
++	// FreeCAD CPP-1d (class 063, "never a success with a violated joint"): a result whose rows all hold can still
++	// have a spin-locked joint (Fixed, Slider, ...) turned 180 deg about its axis - a root of its sign-free rows that
++	// is not the joint. It is repaired on the joint's own branch or the solve is refused with the joints named.
++	auto opposite = resolveSpinBranches();
++	requireActiveRowsHold();
++	// A removed row that does not hold is an ordinary conflict, reported by the caller's row check as before.
++	if (!opposite.empty() && removedConstraintsSatisfied(false)) {
++		std::vector<std::string> names;
++		std::stringstream ss;
++		ss << "MbD: No placement found with";
++		for (auto& joint : opposite) {
++			names.push_back(joint->name);
++			ss << " " << joint->name;
++		}
++		ss << " on its own spin branch (the frames stay turned 180 deg about the joint axis).";
++		system->logString(ss.str());
++		throw OppositeSpinBranchError("Position solve ends with a joint turned 180 deg about its axis.", names);
++	}
++}
++
++void PosICNewtonRaphson::requireActiveRowsHold()
++{
++	// FreeCAD CPP-1 round 6: a Newton run ends on its step test, not on the rows. A slowly converging run (a
++	// singular configuration: the rate at a double root is 1/2) can stop with a row still open; before round 6 the
++	// port's test stopped any run after four steps below 1e-2. Every row still in the equations (essential,
++	// displacement, perpendicular) must hold in its own unit at the result (RedundantConstraint::holds, the
++	// tolerances of the removed-row check); otherwise the result is not a solution and the run fails ("no
++	// convergence", -1) instead of returning a silently open joint.
++	auto scale = RedundantConstraint::residualScale(*system->parts());
++	for (auto list : { system->essentialConstraints(), system->displacementConstraints(), system->perpendicularConstraints() }) {
++		for (auto& con : *list) {
++			auto probe = CREATE<RedundantConstraint>::With();
++			probe->constraint = con;
++			probe->owner = con->owner;
++			if (!probe->holds(scale)) {
++				bool isLength = true;
++				double r = probe->naturalResidual(isLength);
++				std::stringstream ss;
++				ss << "MbD: The position solve stopped with constraint " << con->constraintSpec() << " of "
++					<< (con->owner ? con->owner->name : std::string("?")) << " open: " << r;
++				system->logString(ss.str());
++				throw SimulationStoppingError("Position solve did not converge (open constraint).");
++			}
++		}
++	}
++}
++
++void PosICNewtonRaphson::runStages()
++{
++	// Stage 1 is the original algorithm (remove what the elimination reports as redundant, restart), made finite: a
++	// round that removes nothing new would repeat itself for ever (FreeCAD issue 059), so it ends the stage.
++	// A constraint removed as "redundant" must still hold at the result; when it does not, it was not redundant but
++	// conflicting, or the start was a special configuration where the Jacobian loses rank although the constraint
++	// set does not (FreeCAD issue 063: Parallel from exactly 90 deg). Stage 2 repeats the rank analysis at a witness
++	// configuration (Michelucci & Foufou, CAD 38(4) 2006): a small generic displacement of the start, where the rank
++	// of the Jacobian is the structural one. The weighted-distance reference (qsuOld) stays the user's placements.
++	nSingularMatrixError = 0;
++	auto outcome = runRemovalLoop(false);
++	if (outcome == RemovalOutcome::converged && removedConstraintsSatisfied()) {
++		return;
++	}
++	if (!system->witnessRetry) {
++		if (outcome == RemovalOutcome::converged) {
++			return;	// the caller checks the removed constraints (RedundantConstraint::holds)
++		}
++		throw SimulationStoppingError("Redundant constraint removal made no progress.");
++	}
++	system->logString(std::string("MbD: Repeating the redundancy analysis at a perturbed (witness) configuration."));
++	system->partsJointsMotionsDo([](std::shared_ptr<Item> item) { item->reactivateRedundantConstraints(); });
++	system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->setqsu(qsuStart); });
++	nSingularMatrixError = 0;
++	RemovalOutcome witnessOutcome = RemovalOutcome::noProgress;
++	try {
++		witnessOutcome = runRemovalLoop(true);
++	}
++	catch (const std::exception&) {
++		// e.g. no convergence from the witness start: treated like a stage without progress
++		if (outcome != RemovalOutcome::converged) {
++			throw;
++		}
++	}
++	if (witnessOutcome == RemovalOutcome::noProgress) {
++		if (outcome == RemovalOutcome::converged) {
++			// The stage 1 result stands (the same deterministic run again); its unsatisfied removed constraints
++			// are the conflict the caller reports.
++			system->partsJointsMotionsDo([](std::shared_ptr<Item> item) { item->reactivateRedundantConstraints(); });
++			system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->setqsu(qsuStart); });
++			nSingularMatrixError = 0;
++			if (runRemovalLoop(false) == RemovalOutcome::converged) {
++				return;
++			}
++		}
++		throw SimulationStoppingError("Redundant constraint removal made no progress.");
++	}
++	// A conflict that survives the witness analysis is left to the caller: every removed constraint can be checked
++	// with RedundantConstraint::residual().
++}
++
++PosICNewtonRaphson::RemovalOutcome PosICNewtonRaphson::runRemovalLoop(bool witnessStart)
++{
++	// Each round either converges or removes at least one more constraint from the equations, so the number of
++	// rounds is bounded by the number of constraints.
++	size_t roundsLeft = system->allConstraints()->size() + system->allRedundantConstraints()->size() + 2;
+ 	while (true) {
+ 		try {
+ 			//VectorNewtonRaphson::run();   //Inline to help debugging
+ 			preRun();
+ 			initializeLocally();
+ 			initializeGlobally();
++			if (!qsuStart) {
++				qsuStart = std::make_shared<FullColumn<double>>(*qsuOld);
++			}
++			if (witnessStart) {
++				perturbStartToWitness();
++			}
+ 			iterate();
+ 			postRun();
+-			break;
++			return RemovalOutcome::converged;
+ 		}
+ 		catch (const SingularMatrixError& ex) {
++			// FreeCAD CPP-1 round 4: the witness analysis is valid at the witness configuration (the rank there is the
++			// structural one) and along a Newton path that stays in its neighbourhood. A singular matrix met on an
++			// iterate whose residual is LARGER than at the witness start has left it (a conflicting set has no
++			// solution to converge to, and Newton diverges): that matrix names rows of a configuration that is not
++			// the model's, so the witness stage ends without progress and the stage 1 result stands. A singular
++			// matrix on a converging path (residual below the start's) is removed and the round repeated, as before.
++			if (witnessStart && iterNo != 0 && !yNorms->empty() && yNorm > yNorms->front()) {
++				system->logString(std::string("MbD: The witness solve left the witness configuration; its analysis is not used."));
++				return RemovalOutcome::noProgress;
++			}
++			auto nBefore = numberOfActiveConstraints();
+ 			auto redundantEqnNos = ex.getRedundantEqnNos();
+ 			system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->removeRedundantConstraints(redundantEqnNos); });
+ 			system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->constraintsReport(); });
+ 			system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->setqsu(qsuOld); });
++			if (numberOfActiveConstraints() >= nBefore || roundsLeft == 0) {
++				system->logString(std::string("MbD: Redundant constraint removal made no progress."));
++				return RemovalOutcome::noProgress;
++			}
++			roundsLeft--;
++		}
++	}
++}
++
++size_t PosICNewtonRaphson::numberOfActiveConstraints()
++{
++	// Every constraint still in the equations: joints, motions and the parts' own (Euler parameter, absolute)
++	// constraints. A removal round is progress when this number drops; the parts' removed constraints are not in
++	// allRedundantConstraints(), so that list cannot measure it.
++	return system->allConstraints()->size();
++}
++
++namespace {
++	// Deterministic, non-special numbers in [-1, 1] (golden-angle sequence): the witness must not sit on a symmetry
++	// of the model, and the same model must always give the same result.
++	double genericNumber(size_t k)
++	{
++		return std::sin(1.0 + 2.399963229728653 * static_cast<double>(k));
++	}
++}
++
++void PosICNewtonRaphson::perturbStartToWitness()
++{
++	// Witness start (Michelucci & Foufou 2006): every part is displaced by a small generic amount (1e-4 of the
++	// model size, a rotation of a few degrees). A special start - e.g. two axes exactly perpendicular for a
++	// Parallel joint, where the constraint sits at an extremum and its gradient vanishes - is left, and the rank
++	// seen by the elimination is the structural one. The rotation must be large enough for a Newton step from
++	// there to be well conditioned (a 1e-3 rad witness of an extremum gives a 1e3 rad step); a few degrees keep
++	// the solve in the basin of the start. The reference of the weighted distance (qsuOld) is not changed.
++	// Round 3: the model size is its EXTENT (bounding box of the parts' reference points and markers), never the
++	// largest coordinate - a 80 mm door 1 km from the origin was displaced by 100 mm and the witness solve diverged.
++	auto parts = system->parts();
++	double lengthScale = RedundantConstraint::residualScale(*parts).extent;
++	size_t k = 0;
++	for (auto& part : *parts) {
++		auto iX = part->iqX();
++		auto iE = part->iqE();
++		for (size_t i = 0; i < 3; i++) {
++			x->at(iX + i) += 1.0e-4 * lengthScale * genericNumber(k++);
++		}
++		double e[4];
++		double norm = 0.0;
++		for (size_t i = 0; i < 4; i++) {
++			e[i] = x->at(iE + i) + 5.0e-2 * genericNumber(k++);
++			norm += e[i] * e[i];
++		}
++		norm = std::sqrt(norm);
++		for (size_t i = 0; i < 4; i++) {
++			x->at(iE + i) = e[i] / norm;
++		}
++	}
++	passRootToSystem();
++	askSystemToUpdate();
++}
++
++bool PosICNewtonRaphson::removedConstraintsSatisfied(bool report)
++{
++	// Each removed constraint is judged in its own unit (length or angle) against tolerances that depend on the
++	// model extent, not on where the model sits (FreeCAD issue 063, round 2).
++	auto scale = RedundantConstraint::residualScale(*system->parts());
++	// Keep the list alive: a range-for over *f() destroys the temporary shared_ptr before the loop runs.
++	auto redundantList = system->allRedundantConstraints();
++	for (auto& con : *redundantList) {
++		auto redunCon = std::static_pointer_cast<RedundantConstraint>(con);
++		if (!redunCon->holds(scale)) {
++			if (!report) {
++				return false;
++			}
++			bool isLength = true;
++			double r = redunCon->naturalResidual(isLength);
++			std::stringstream ss;
++			ss << "MbD: Removed constraint " << redunCon->constraintSpec() << " of " << (redunCon->owner ? redunCon->owner->name : std::string("?"))
++				<< " does not hold: " << r << (isLength ? " (length, tolerance " : " (angle, tolerance ")
++				<< (isLength ? redunCon->localLengthTolerance(scale) : scale.angleTol) << ")";
++			system->logString(ss.str());
++			return false;
++		}
++	}
++	return true;
++}
++
++namespace {
++	double column3dot(const FMatDsptr& a, size_t ca, const FMatDsptr& b, size_t cb)
++	{
++		return a->at(0)->at(ca) * b->at(0)->at(cb) + a->at(1)->at(ca) * b->at(1)->at(cb) + a->at(2)->at(ca) * b->at(2)->at(cb);
++	}
++
++	Part* partOfFrame(const std::shared_ptr<EndFramec>& frame)
++	{
++		if (!frame || !frame->markerFrame || !frame->markerFrame->partFrame) {
++			return nullptr;
++		}
++		return frame->markerFrame->partFrame->part;
++	}
++
++	// A joint whose rows hold its axes parallel by direction cosines (z_I . x_J = 0, z_I . y_J = 0: Revolute,
++	// Cylindrical, Slider, Parallel, Planar, ...). Those two rows hold for z_I = +z_J AND for z_I = -z_J.
++	bool hasAxisParallelRows(const std::shared_ptr<Joint>& joint)
++	{
++		bool x = false, y = false;
++		for (auto& con : *joint->constraints) {
++			auto c = con;
++			if (auto red = std::dynamic_pointer_cast<RedundantConstraint>(c)) {
++				c = red->constraint;
++			}
++			auto dc = std::dynamic_pointer_cast<DirectionCosineConstraintIJ>(c);
++			if (dc && dc->axisI == 2) {
++				x = x || dc->axisJ == 0;
++				y = y || dc->axisJ == 1;
++			}
++		}
++		return x && y;
++	}
++}
++
++bool PosICNewtonRaphson::resolveAxisSenseBranches()
++{
++	// FreeCAD CPP-1 round 6 (review r4 MAJOR 2, lane CPP-1b; class 063 "a consistent model is never refused").
++	// Root. The direction-cosine rows of an axis-parallel joint (z_I . x_J = 0, z_I . y_J = 0) have two branches,
++	// z_I = +z_J and z_I = -z_J; Newton stays on the branch of its start, and FreeCAD's pre-solve deliberately
++	// starts a new joint on the CLOSER sense ("matched or flipped"). With a redundant second joint (two coaxial
++	// hinges, a nut on a screw plus a guide rod parallel to it) the rank analysis removes rows so that the REDUCED
++	// set is square; the reduced set keeps both sense branches, but the removed rows hold on one of them only.
++	// A start on the other branch (a door hinged first while tilted more than 90 deg, then given its second hinge)
++	// converges to a root of the reduced set where a removed point row misses by twice the pin distance: a
++	// consistent model reported as conflicting. That root is a symmetric critical point of every least-squares
++	// merit of the full row set (the flipped door is a saddle or a minimum depending on the relative weights of point
++	// and direction rows), so no descent method leaves it reliably (round 5 Levenberg-Marquardt prototype: 0-40 of
++	// 60 members).
++	// Remedy: root identification by branch enumeration (Bouma, Fudos, Hoffmann, Cai, Paige, Computer-Aided Design
++	// 27(6) 1995: the sense of an axis is a discrete choice among the roots, not a continuous one). For every
++	// axis-parallel joint that sits on the antiparallel branch at the stage result, its moving side (the part and
++	// everything connected to it without passing the joint, its other part or a held part) gets the half turn about
++	// the pivot frame's x or y axis through the pivot origin: the joint's point stays, z_I changes sense, the joint's
++	// own rows keep holding. Half turns are taken at the stage result and at the user's placements; a candidate is
++	// tried only when it halves the misfit of the FULL row set (sum of residual / tolerance over the rows that do not
++	// hold, each in its own unit) of the state it was taken at; the ordinary analysis then runs from
++	// it (start and weighted-distance reference), and it is accepted only when EVERY row, the removed ones included,
++	// holds - never a silent result. Candidates are tried from the smallest misfit on. When none is accepted, the
++	// stage result is restored exactly (the same deterministic run) for the caller's conflict report.
++	auto scale = RedundantConstraint::residualScale(*system->parts());
++	// Misfit of the FULL row set (active and removed rows): sum of residual / tolerance over the rows that do not
++	// hold, each row in its own unit.
++	std::vector<std::shared_ptr<RedundantConstraint>> rows;
++	{
++		auto active = system->allConstraints();
++		for (auto& con : *active) {
++			auto probe = CREATE<RedundantConstraint>::With();
++			probe->constraint = con;
++			probe->owner = con->owner;
++			rows.push_back(probe);
++		}
++		auto removed = system->allRedundantConstraints();
++		for (auto& con : *removed) {
++			rows.push_back(std::static_pointer_cast<RedundantConstraint>(con));
++		}
++	}
++	auto misfit = [&]() {
++		double sum = 0.0;
++		for (auto& row : rows) {
++			bool isLength = true;
++			double r = row->naturalResidual(isLength);
++			double tol = isLength ? row->localLengthTolerance(scale) : scale.angleTol;
++			if (r > tol) {
++				sum += r / tol;
++			}
++		}
++		return sum;
++	};
++
++	// Held parts: the assembly frame (absolute constraints) and every part fixed to it, transitively.
++	std::vector<std::shared_ptr<Joint>> joints;
++	system->system->jointsMotionsDo([&](std::shared_ptr<Joint> joint) { joints.push_back(joint); });
++	std::set<Part*> held;
++	for (auto& part : *system->parts()) {
++		if (part->partFrame && part->partFrame->aGabs && !part->partFrame->aGabs->empty()) {
++			held.insert(part.get());
++		}
++	}
++	for (bool grew = true; grew;) {
++		grew = false;
++		for (auto& joint : joints) {
++			if (!std::dynamic_pointer_cast<FixedJoint>(joint)) {
++				continue;
++			}
++			auto* pI = partOfFrame(joint->frmI);
++			auto* pJ = partOfFrame(joint->frmJ);
++			if (pI && pJ && held.count(pI) != held.count(pJ)) {
++				held.insert(pI);
++				held.insert(pJ);
++				grew = true;
++			}
++		}
++	}
++
++	auto xBase = std::make_shared<FullColumn<double>>(*x);
++	auto setState = [&](const FColDsptr& qsu) {
++		for (size_t i = 0; i < nqsu; i++) {
++			x->at(i) = qsu->at(i);
++		}
++		passRootToSystem();
++		askSystemToUpdate();
++	};
++	struct Candidate {
++		double misfit;
++		FColDsptr qsu;
++	};
++	std::vector<Candidate> candidates;
++	// Bases: the stage result and the user's placements (the analysis may leave the start's sense branch through
++	// rows it removed and end elsewhere; the start still sits on that branch).
++	auto stageResult = std::make_shared<FullColumn<double>>(nqsu);
++	for (size_t i = 0; i < nqsu; i++) {
++		stageResult->at(i) = xBase->at(i);
++	}
++	for (auto& base : { stageResult, qsuStart }) {
++		setState(base);
++		double misfitBase = misfit();
++		struct Turn {
++			std::set<Part*> carried;
++			double p[3], u[3];
++		};
++		std::vector<Turn> turns;
++		for (auto& joint : joints) {
++			if (!joint->frmI || !joint->frmJ || !hasAxisParallelRows(joint)
++				|| column3dot(joint->frmI->aAOe, 2, joint->frmJ->aAOe, 2) >= 0.0) {
++				continue;
++			}
++			for (int side = 0; side < 2; side++) {
++				auto* mover = partOfFrame(side == 0 ? joint->frmI : joint->frmJ);
++				auto* other = partOfFrame(side == 0 ? joint->frmJ : joint->frmI);
++				auto& pivot = side == 0 ? joint->frmJ : joint->frmI;
++				if (!mover || held.count(mover)) {
++					continue;
++				}
++				std::set<Part*> carried{ mover };
++				for (bool grew = true; grew;) {
++					grew = false;
++					for (auto& link : joints) {
++						if (link == joint) {
++							continue;
++						}
++						auto* a = partOfFrame(link->frmI);
++						auto* b = partOfFrame(link->frmJ);
++						for (int k = 0; k < 2; k++) {
++							auto* from = k == 0 ? a : b;
++							auto* to = k == 0 ? b : a;
++							if (from && to && carried.count(from) && !carried.count(to) && to != other && !held.count(to)) {
++								carried.insert(to);
++								grew = true;
++							}
++						}
++					}
++				}
++				for (size_t axis = 0; axis < 2; axis++) {
++					Turn turn{ carried, { pivot->rOeO->at(0), pivot->rOeO->at(1), pivot->rOeO->at(2) },
++						{ pivot->aAOe->at(0)->at(axis), pivot->aAOe->at(1)->at(axis), pivot->aAOe->at(2)->at(axis) } };
++					double un = std::sqrt(turn.u[0] * turn.u[0] + turn.u[1] * turn.u[1] + turn.u[2] * turn.u[2]);
++					for (auto& c : turn.u) {
++						c /= un;
++					}
++					turns.push_back(turn);
++				}
++			}
++		}
++		for (auto& turn : turns) {
++			auto q = std::make_shared<FullColumn<double>>(*base);
++			for (auto& part : *system->parts()) {
++				if (!turn.carried.count(part.get())) {
++					continue;
++				}
++				// half turn H = 2 u u^T - I about the line (p, u); Euler parameters (e0 e1 e2 | e3 scalar):
++				// h = (u | 0), e' = h (x) e (Hamilton product; A(h (x) e) = H A(e))
++				const double* p = turn.p;
++				const double* u = turn.u;
++				auto iX = part->iqX();
++				auto iE = part->iqE();
++				double r[3], d = 0.0;
++				for (size_t i = 0; i < 3; i++) {
++					r[i] = q->at(iX + i) - p[i];
++					d += u[i] * r[i];
++				}
++				for (size_t i = 0; i < 3; i++) {
++					q->at(iX + i) = p[i] + 2.0 * d * u[i] - r[i];
++				}
++				double v[3] = { q->at(iE), q->at(iE + 1), q->at(iE + 2) }, w = q->at(iE + 3);
++				q->at(iE + 0) = w * u[0] + (u[1] * v[2] - u[2] * v[1]);
++				q->at(iE + 1) = w * u[1] + (u[2] * v[0] - u[0] * v[2]);
++				q->at(iE + 2) = w * u[2] + (u[0] * v[1] - u[1] * v[0]);
++				q->at(iE + 3) = -(u[0] * v[0] + u[1] * v[1] + u[2] * v[2]);
++			}
++			setState(q);
++			double m = misfit();
++			if (m <= 0.5 * misfitBase) {
++				candidates.push_back({ m, q });
++			}
++		}
++	}
++	for (size_t i = 0; i < x->size(); i++) {
++		x->at(i) = xBase->at(i);
++	}
++	passRootToSystem();
++	askSystemToUpdate();
++	if (candidates.empty()) {
++		return false;
++	}
++	std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.misfit < b.misfit; });
++	for (auto& candidate : candidates) {
++		system->partsJointsMotionsDo([](std::shared_ptr<Item> item) { item->reactivateRedundantConstraints(); });
++		system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->setqsu(candidate.qsu); });
++		nSingularMatrixError = 0;
++		try {
++			if (runRemovalLoop(false) == RemovalOutcome::converged && removedConstraintsSatisfied(false)) {
++				system->logString(std::string("MbD: A joint axis was on its opposite sense; solved on the other sense branch."));
++				return true;
++			}
++		}
++		catch (const std::exception&) {
+ 		}
+ 	}
++	// Restore the stage result (the same deterministic run from the user's placements) for the conflict report.
++	system->partsJointsMotionsDo([](std::shared_ptr<Item> item) { item->reactivateRedundantConstraints(); });
++	system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->setqsu(qsuStart); });
++	runStages();
++	return false;
++}
++
++namespace {
++	// FreeCAD CPP-1d: the spin-lock row of a joint (y_I . x_J = 0, constant 0) and whether a row holds in its unit.
++	std::shared_ptr<DirectionCosineConstraintIJ> spinLockRow(const std::shared_ptr<Joint>& joint)
++	{
++		if (!joint || !joint->constraints) {
++			return nullptr;
++		}
++		for (auto& con : *joint->constraints) {
++			std::shared_ptr<Constraint> inner = con;
++			if (auto red = std::dynamic_pointer_cast<RedundantConstraint>(con)) {
++				inner = red->constraint;
++			}
++			auto dc = std::dynamic_pointer_cast<DirectionCosineConstraintIJ>(inner);
++			if (dc && dc->axisI == 1 && dc->axisJ == 0 && dc->aConstant == 0.0 && dc->frmI && dc->frmJ) {
++				return dc;
++			}
++		}
++		return nullptr;
++	}
++
++	bool rowHolds(const std::shared_ptr<Constraint>& con, const RedundantConstraint::ResidualScale& scale)
++	{
++		auto row = std::dynamic_pointer_cast<RedundantConstraint>(con);
++		if (!row) {
++			row = CREATE<RedundantConstraint>::With();
++			row->constraint = con;
++			row->owner = con->owner;
++		}
++		return row->holds(scale);
++	}
++}
++
++std::vector<std::shared_ptr<Joint>> PosICNewtonRaphson::jointsOnOppositeSpinBranch(System& mbdSystem, bool requireRowsHold)
++{
++	// FreeCAD CPP-1d (review CPP-1 r6 FINDING 2; class 063 "never rc 0 with a violated joint").
++	// Root. A joint that locks the spin about its axis (Fixed, Slider = MbD Translational, NoRotation, the prescribed
++	// rotations ZRotation / Orientation / FullMotion) holds it with the direction-cosine row y_I . x_J = 0 (with the
++	// axis rows z_I . x_J = z_I . y_J = 0 where present). With the axes parallel that row is sin(phi) of the spin phi
++	// between the frames, so it holds at phi = 0 AND at phi = 180 deg: the rows of a Fixed joint admit the four
++	// relations I, Rx, Ry, Rz (half turns about the frame axes), those of a Slider the carriage spun about its rail.
++	// Only phi = 0 is the joint (FreeCAD's 'flipped' Fixed/Slider is Rx, 180 deg about JCS x, which keeps x_I = x_J).
++	// Newton stays on the branch of its start: a part the user turned more than 90 deg about the joint axis, or a
++	// drag toward such a placement, converges to phi = 180 deg with every row holding - a silent wrong result.
++	// Branch identification by a sign-definite invariant (a branch of the closure equations is named by the sign of
++	// a quantity the equations leave free; Ting et al., Mech. Mach. Theory 1996): on the joint's branch
++	// cos(phi) = x_I . x_J = +1, on the opposite one -1; the separating value 0 lies half way between the two roots
++	// of the row. A joint is reported when x_I . x_J < 0 and, with requireRowsHold, every row of the joint holds (a
++	// joint with an open row is an ordinary conflict, reported by the row checks).
++	std::vector<std::shared_ptr<Joint>> result;
++	auto scale = RedundantConstraint::residualScale(*mbdSystem.parts);
++	mbdSystem.jointsMotionsDo([&](std::shared_ptr<Joint> joint) {
++		auto spin = spinLockRow(joint);
++		if (!spin || column3dot(spin->frmI->aAOe, 0, spin->frmJ->aAOe, 0) >= 0.0) {
++			return;
++		}
++		if (requireRowsHold) {
++			for (auto& con : *joint->constraints) {
++				if (!rowHolds(con, scale)) {
++					return;
++				}
++			}
++		}
++		result.push_back(joint);
++		});
++	return result;
++}
++
++std::vector<std::shared_ptr<Joint>> PosICNewtonRaphson::resolveSpinBranches()
++{
++	// FreeCAD CPP-1d. Remedy: root identification by branch enumeration (Bouma et al. CAD 1995, as in
++	// resolveAxisSenseBranches). For a joint on the opposite spin branch, its moving side (the part and everything
++	// connected to it without passing the joint, its other part or a held part) gets the half turn about the pivot
++	// frame's z axis through the pivot origin. That maps the relation Rz(180) to I and Ry(180) to Rx(180) (FreeCAD's
++	// flip): the joint's own rows keep holding and its spin is on the joint's branch. Half turns are taken at the
++	// result and at the user's placements (a part turned by 150 deg then comes back by -150 deg, not by +210); the
++	// ordinary analysis runs from each candidate (start and weighted-distance reference) in the order of the misfit of
++	// the full row set, and a candidate is accepted only when EVERY row holds and fewer joints are on the opposite
++	// branch; rounds repeat until none is left. When no candidate is accepted the result of the ordinary analysis is
++	// restored exactly (the same deterministic run) and the joints still on the opposite branch are returned: the
++	// caller refuses the solve and names them. A result without such a joint costs one check.
++	auto bad = jointsOnOppositeSpinBranch(*system->system);
++	if (bad.empty()) {
++		return bad;
++	}
++	{
++		std::stringstream ss;
++		ss << "MbD: Joint";
++		for (auto& joint : bad) {
++			ss << " " << joint->name;
++		}
++		ss << " is turned 180 deg about its axis (opposite spin branch); trying its own branch.";
++		system->logString(ss.str());
++	}
++	auto scale = RedundantConstraint::residualScale(*system->parts());
++	auto userStart = qsuStart;
++	std::vector<std::shared_ptr<Joint>> joints;
++	system->system->jointsMotionsDo([&](std::shared_ptr<Joint> joint) { joints.push_back(joint); });
++	std::set<Part*> grounded;
++	for (auto& part : *system->parts()) {
++		if (part->partFrame && part->partFrame->aGabs && !part->partFrame->aGabs->empty()) {
++			grounded.insert(part.get());
++		}
++	}
++	// Held while joint `skip` is repaired: the assembly frame and every part fixed to it by OTHER Fixed joints.
++	auto heldWithout = [&](const std::shared_ptr<Joint>& skip) {
++		std::set<Part*> held = grounded;
++		for (bool grew = true; grew;) {
++			grew = false;
++			for (auto& joint : joints) {
++				if (joint == skip || !std::dynamic_pointer_cast<FixedJoint>(joint)) {
++					continue;
++				}
++				auto* pI = partOfFrame(joint->frmI);
++				auto* pJ = partOfFrame(joint->frmJ);
++				if (pI && pJ && held.count(pI) != held.count(pJ)) {
++					held.insert(pI);
++					held.insert(pJ);
++					grew = true;
++				}
++			}
++		}
++		return held;
++	};
++	auto setState = [&](const FColDsptr& qsu) {
++		for (size_t i = 0; i < nqsu; i++) {
++			x->at(i) = qsu->at(i);
++		}
++		passRootToSystem();
++		askSystemToUpdate();
++	};
++	auto currentState = [&]() {
++		auto q = std::make_shared<FullColumn<double>>(nqsu);
++		for (size_t i = 0; i < nqsu; i++) {
++			q->at(i) = x->at(i);
++		}
++		return q;
++	};
++	auto fullRowMisfit = [&]() {
++		double sum = 0.0;
++		auto add = [&](const std::shared_ptr<RedundantConstraint>& row) {
++			bool isLength = true;
++			double r = row->naturalResidual(isLength);
++			double tol = isLength ? row->localLengthTolerance(scale) : scale.angleTol;
++			if (r > tol) {
++				sum += r / tol;
++			}
++		};
++		auto active = system->allConstraints();
++		for (auto& con : *active) {
++			auto probe = CREATE<RedundantConstraint>::With();
++			probe->constraint = con;
++			probe->owner = con->owner;
++			add(probe);
++		}
++		auto removed = system->allRedundantConstraints();
++		for (auto& con : *removed) {
++			add(std::static_pointer_cast<RedundantConstraint>(con));
++		}
++		return sum;
++	};
++	auto everyRowHolds = [&]() {
++		for (auto list : { system->essentialConstraints(), system->displacementConstraints(), system->perpendicularConstraints() }) {
++			for (auto& con : *list) {
++				if (!rowHolds(con, scale)) {
++					return false;
++				}
++			}
++		}
++		return removedConstraintsSatisfied(false);
++	};
++	// The ordinary analysis (stages and axis-sense search) from `start`.
++	auto solveFrom = [&](const FColDsptr& start) {
++		qsuStart = start;
++		system->partsJointsMotionsDo([](std::shared_ptr<Item> item) { item->reactivateRedundantConstraints(); });
++		system->partsJointsMotionsDo([&](std::shared_ptr<Item> item) { item->setqsu(start); });
++		nSingularMatrixError = 0;
++		bool ok = false;
++		try {
++			runStages();
++			if (system->witnessRetry && !removedConstraintsSatisfied(false)) {
++				resolveAxisSenseBranches();
++			}
++			ok = true;
++		}
++		catch (const std::exception&) {
++		}
++		qsuStart = userStart;
++		return ok;
++	};
++	auto halfTurn = [&](const FColDsptr& base, const std::set<Part*>& carried, const double* p, const double* u) {
++		// H = 2 u u^T - I about the line (p, u); Euler parameters (e0 e1 e2 | e3 scalar): e' = (u | 0) (x) e.
++		auto q = std::make_shared<FullColumn<double>>(*base);
++		for (auto& part : *system->parts()) {
++			if (!carried.count(part.get())) {
++				continue;
++			}
++			auto iX = part->iqX();
++			auto iE = part->iqE();
++			double r[3], d = 0.0;
++			for (size_t i = 0; i < 3; i++) {
++				r[i] = q->at(iX + i) - p[i];
++				d += u[i] * r[i];
++			}
++			for (size_t i = 0; i < 3; i++) {
++				q->at(iX + i) = p[i] + 2.0 * d * u[i] - r[i];
++			}
++			double v[3] = { q->at(iE), q->at(iE + 1), q->at(iE + 2) }, w = q->at(iE + 3);
++			q->at(iE + 0) = w * u[0] + (u[1] * v[2] - u[2] * v[1]);
++			q->at(iE + 1) = w * u[1] + (u[2] * v[0] - u[0] * v[2]);
++			q->at(iE + 2) = w * u[2] + (u[0] * v[1] - u[1] * v[0]);
++			q->at(iE + 3) = -(u[0] * v[0] + u[1] * v[1] + u[2] * v[2]);
++		}
++		return q;
++	};
++
++	for (size_t round = 0; round < joints.size() && !bad.empty(); round++) {
++		auto result = currentState();
++		std::vector<FColDsptr> bases{ result };
++		if (round == 0 && userStart) {
++			bases.push_back(userStart);
++		}
++		struct Candidate {
++			double misfit;
++			FColDsptr qsu;
++		};
++		std::vector<Candidate> candidates;
++		for (auto& base : bases) {
++			setState(base);
++			for (auto& joint : bad) {
++				auto spin = spinLockRow(joint);
++				if (!spin || column3dot(spin->frmI->aAOe, 0, spin->frmJ->aAOe, 0) >= 0.0) {
++					continue;	// on its own branch at this base
++				}
++				auto held = heldWithout(joint);
++				for (int side = 0; side < 2; side++) {
++					auto* mover = partOfFrame(side == 0 ? spin->frmI : spin->frmJ);
++					auto* other = partOfFrame(side == 0 ? spin->frmJ : spin->frmI);
++					auto pivot = side == 0 ? spin->frmJ : spin->frmI;
++					if (!mover || held.count(mover)) {
++						continue;
++					}
++					std::set<Part*> carried{ mover };
++					for (bool grew = true; grew;) {
++						grew = false;
++						for (auto& link : joints) {
++							if (link == joint) {
++								continue;
++							}
++							auto* a = partOfFrame(link->frmI);
++							auto* b = partOfFrame(link->frmJ);
++							for (int k = 0; k < 2; k++) {
++								auto* from = k == 0 ? a : b;
++								auto* to = k == 0 ? b : a;
++								if (from && to && carried.count(from) && !carried.count(to) && to != other && !held.count(to)) {
++									carried.insert(to);
++									grew = true;
++								}
++							}
++						}
++					}
++					double p[3] = { pivot->rOeO->at(0), pivot->rOeO->at(1), pivot->rOeO->at(2) };
++					double u[3] = { pivot->aAOe->at(0)->at(2), pivot->aAOe->at(1)->at(2), pivot->aAOe->at(2)->at(2) };
++					double un = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
++					for (auto& c : u) {
++						c /= un;
++					}
++					auto q = halfTurn(base, carried, p, u);
++					setState(q);
++					candidates.push_back({ fullRowMisfit(), q });
++					setState(base);
++				}
++			}
++		}
++		setState(result);
++		std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.misfit < b.misfit; });
++		bool accepted = false;
++		for (auto& candidate : candidates) {
++			if (!solveFrom(candidate.qsu) || !everyRowHolds()) {
++				continue;
++			}
++			auto now = jointsOnOppositeSpinBranch(*system->system);
++			if (now.size() < bad.size()) {
++				bad = now;
++				accepted = true;
++				break;
++			}
++		}
++		if (!accepted) {
++			break;
++		}
++	}
++	if (bad.empty()) {
++		system->logString(std::string("MbD: Solved with every spin-locked joint on its own branch."));
++		return bad;
++	}
++	// Restore the result of the ordinary analysis (the same deterministic run from the user's placements).
++	solveFrom(userStart);
++	return jointsOnOppositeSpinBranch(*system->system);
++}
++
++void PosICNewtonRaphson::calcdxNorm()
++{
++	// FreeCAD CPP-1 round 6 (lanes CPP-1c and d_qv): the step norm of the termination test is taken over the
++	// coordinates (part positions and Euler parameters) only. The unknowns of the position IC are the coordinates
++	// AND the multipliers of the least-distance problem (W (q - qref) + G^T lam = 0, g(q) = 0); the result is q.
++	// Where rows are nearly dependent - a long part whose far joint rows and its grounding rows describe almost the
++	// same motion (a 30-300 m boom, a 1 km floor), a singular start in a model 10 km from the origin - the multipliers
++	// are ill-determined: measured, the coordinates converge to 1e-11 while the multipliers jump by +-100 from one
++	// iterate to the next, and the RMS over both never falls below the 1e-2 "far too large" bound, so a solved model
++	// was refused ("iterNo > iterMax", -1). The multipliers do not enter the result; the stationarity and feasibility
++	// of q are judged by the coordinate step (Newton) and by the final row check (run()). The log line is unchanged.
++	double sum = 0.0;
++	for (size_t j = 0; j < nqsu; j++) {
++		sum += dx->at(j) * dx->at(j);
++	}
++	dxNorm = std::sqrt(sum / static_cast<double>(std::max<size_t>(nqsu, 1)));
++	std::stringstream ss;
++	ss << std::setprecision(std::numeric_limits<double>::max_digits10);
++	ss << "MbD: Convergence = " << dxNorm;
++	system->logString(ss.str());
+ }
+ 
+ void PosICNewtonRaphson::preRun()
+@@ -96,7 +890,38 @@ void PosICNewtonRaphson::assignEquationNumbers()
+ 
+ bool PosICNewtonRaphson::isConverged()
+ {
+-	return this->isConvergedToNumericalLimit();
++	// FreeCAD CPP-1 round 6: the numerical-limit test (NewtonRaphson::isConvergedToNumericalLimit) with its step
++	// comparison repaired, for the position IC only. The shared test compares the step with ITSELF (dxNorms at iterNo
++	// twice), so "still converging" is never true and every run stops after its fourth step below 1e-2, converged or
++	// not: a slowly converging run (a singular start, linear rate 1/2) stopped with rows open by 1e-6-1e-3. Here the
++	// step is compared with the PREVIOUS one: iterating goes on while each step at least halves and ends at the
++	// noise floor or after nDivergenceMax steps that do not halve (the rounding plateau). The noise floor relaxes
++	// with the iteration count as in the original MbD, eps * 10^((iterNo / iterMax) * log10(1e-2 / eps)) (the port's
++	// integer iterNo / iterMax kept it at eps). Measured: with the floor fixed at eps the interactive drag test at
++	// 1 km (drag_far) stalled twice; with the relaxing floor it passes 12/12. Kinematic and dynamic solvers keep the
++	// shared test.
++	const double tooLargeTol = 1.0e-2;
++	const double smallEnoughTol = std::numeric_limits<double>::epsilon();
++	const double nDecade = std::log10(tooLargeTol / smallEnoughTol);
++	const size_t nDivergenceMax = 3;
++	double dxNow = dxNorms->at(iterNo);
++	if (iterNo == 0) {
++		return !(dxNow > smallEnoughTol);
++	}
++	double dxOld = dxNorms->at(iterNo - 1);
++	bool farTooLarge = dxNow > tooLargeTol;
++	bool worthIterating = dxNow > smallEnoughTol * std::pow(10.0, (static_cast<double>(iterNo) / static_cast<double>(iterMax)) * nDecade);
++	bool stillConverging;
++	if (dxNow < 0.5 * dxOld) {
++		stillConverging = true;
++	}
++	else {
++		if (!farTooLarge) {
++			nDivergence++;
++		}
++		stillConverging = nDivergence < nDivergenceMax;
++	}
++	return !(farTooLarge || (worthIterating && stillConverging));
+ }
+ 
+ void PosICNewtonRaphson::handleSingularMatrix()
+diff --git a/OndselSolver/PosICNewtonRaphson.h b/OndselSolver/PosICNewtonRaphson.h
+index 9d16dcf35b1bf0f98ec05fe771a778443a52c354..cb6cb8aed1fd07fc74ae1f124c998e4b5f0f2542 100644
+--- a/OndselSolver/PosICNewtonRaphson.h
++++ b/OndselSolver/PosICNewtonRaphson.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -8,9 +9,26 @@
+  
+ #pragma once
+ 
++#include <string>
++#include <vector>
++
+ #include "AnyPosICNewtonRaphson.h"
++#include "SimulationStoppingError.h"
+ 
+ namespace MbD {
++    class Joint;
++    class System;
++
++    // FreeCAD CPP-1d (class 063, "never a success with a violated joint"): the position solve found no placement
++    // where the listed joints sit on their admissible spin branch (see PosICNewtonRaphson::jointsOnOppositeSpinBranch).
++    class OppositeSpinBranchError : public SimulationStoppingError
++    {
++    public:
++        OppositeSpinBranchError(const std::string& msg, std::vector<std::string> names)
++            : std::runtime_error(msg), SimulationStoppingError(msg), jointNames(std::move(names)) {}
++        std::vector<std::string> jointNames;
++    };
++
+     class PosICNewtonRaphson : public AnyPosICNewtonRaphson
+     {
+       //IC with over, fully or under constrained system
+@@ -25,6 +43,28 @@ namespace MbD {
+         bool isConverged() override;
+         void handleSingularMatrix() override;
+         void lookForRedundantConstraints();
++        // Bounded redundancy handling (FreeCAD issues 059/063): one removal pass that stops when a round
++        // removes nothing new, a witness (perturbed start) retry, and the residual check of removed constraints.
++        enum class RemovalOutcome { converged, noProgress };
++        RemovalOutcome runRemovalLoop(bool witnessStart);
++        void perturbStartToWitness();
++        bool removedConstraintsSatisfied(bool report = true);
++        // FreeCAD CPP-1 round 6 (class 063): stages 1 and 2 (witness) of the removal analysis, then - when a removed
++        // row does not hold at their result - a search over the sense branches of axis-parallel joints.
++        void runStages();
++        bool resolveAxisSenseBranches();
++        void requireActiveRowsHold();
++        // FreeCAD CPP-1 round 6: termination of the position IC on the coordinate step (multipliers excluded) with the
++        // corrected numerical-limit test.
++        void calcdxNorm() override;
++        size_t numberOfActiveConstraints();
++        // FreeCAD CPP-1d: joints whose spin-lock row (y_I . x_J = 0: Fixed, Slider, NoRotation, prescribed rotations)
++        // holds together with every other row of the joint while the frames sit on the OPPOSITE spin branch
++        // (x_I . x_J < 0: the joint's frames turned 180 deg about their common axis, a root of the sign-free rows
++        // that is not the joint). Used by the position IC (repair or refusal) and by the drag steps (refusal).
++        static std::vector<std::shared_ptr<Joint>> jointsOnOppositeSpinBranch(System& mbdSystem, bool requireRowsHold = true);
++        std::vector<std::shared_ptr<Joint>> resolveSpinBranches();
++        FColDsptr qsuStart;
+ 
+         std::shared_ptr<std::vector<size_t>> pivotRowLimits;
+     };
+diff --git a/OndselSolver/QuasiIntegrator.cpp b/OndselSolver/QuasiIntegrator.cpp
+index 95d269965e85bee75be7ba5783910ffaeabd4b39..bbf3d37f763aa8c1250c4a0277385d85f39c48c3 100644
+--- a/OndselSolver/QuasiIntegrator.cpp
++++ b/OndselSolver/QuasiIntegrator.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -19,6 +20,30 @@
+ #include "TooManyTriesError.h"
+ #include "SingularMatrixError.h"
+ #include "DiscontinuityError.h"
++#include "LimitIJ.h"
++#include "BasicIntegrator.h"
++#include "System.h"
++#include "Part.h"
++#include "PartFrame.h"
++#include "Joint.h"
++#include "EndFramec.h"
++#include "MarkerFrame.h"
++#include "EulerParameters.h"
++#include "EulerParametersDot.h"
++#include "PosICNewtonRaphson.h"
++#include "RedundantConstraint.h"
++#include "GearConstraintIJ.h"
++#include "CoaxialGearConstraintIJ.h"
++#include "RackPinConstraintIJ.h"
++#include "ScrewConstraintIJ.h"
++#include "AngleZConstraintIJ.h"
++#include "AngleZIecJec.h"
++#include "AngleZIeqcJeqc.h"
++#include "OrbitAngleZIecJec.h"
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <sstream>
+ 
+ using namespace MbD;
+ 
+@@ -87,6 +112,8 @@ void QuasiIntegrator::postFirstStep()
+ 		this->checkForDiscontinuity();
+ 	}
+ 	this->checkForOutputThrough(integrator->t);
++	this->stopAtLimitIfReached(true);
++	tLastStep = integrator->t;
+ }
+ 
+ void QuasiIntegrator::preStep()
+@@ -204,10 +231,411 @@ void QuasiIntegrator::postStep()
+ 		//"Noise make checking at the start unreliable."
+ 		this->checkForDiscontinuity();
+ 	}
+-	this->checkForOutputThrough(integrator->t);
++	this->stopAtLimitIfReached(false);
++	if (!system->stoppedAtLimit) {
++		this->checkForOutputThrough(integrator->t);
++	}
++	tLastStep = integrator->t;
++}
++
++double QuasiIntegrator::limitViolation(std::string& name)
++{
++	// Largest violation over all limits, each measured beyond its own tolerance band.
++	double worst = -std::numeric_limits<double>::max();
++	for (auto& limit : *system->limits()) {
++		double v = limit->violation();
++		if (v > worst) {
++			worst = v;
++			name = limit->name;
++		}
++	}
++	return worst;
++}
++
++void QuasiIntegrator::stopAtLimitIfReached(bool firstStep)
++{
++	// Joint limits are unilateral constraints; a kinematic run drives the motions and cannot let a joint pass a
++	// limit, so reaching one is a state event (Park & Barton, ACM TOMACS 6(2) 1996): the event function g(t) =
++	// largest violation changes sign inside the step, its root is located (Illinois regula falsi, as in DAE event
++	// location) with position/velocity/acceleration kinematics solved at every trial time, the state AT the limit
++	// is output as the last frame and the run ends. Inactive limits never enter the kinematic equations.
++	auto limits = system->limits();
++	if (system->stoppedAtLimit || limits->empty()) {
++		return;
++	}
++	if (!limitsPrepared) {
++		// The limits never enter the kinematic equations; prepare their evaluation once.
++		for (auto& limit : *limits) {
++			limit->prePosIC();
++		}
++		limitsPrepared = true;
++	}
++	double tolMax = 0.0;
++	for (auto& limit : *limits) {
++		tolMax = std::max(tolMax, limit->tol);
++	}
++	std::string name;
++	double t1 = integrator->t;
++	double g1 = limitViolation(name);
++	if (g1 <= tolMax) {
++		return;
++	}
++	double tStop = t1;
++	if (firstStep) {
++		// The start already lies beyond a limit: the assembled start (already output) is the only frame.
++		system->logString("MbD: A joint limit is violated at the start of the simulation.");
++	}
++	else {
++		double t0 = tLastStep;
++		double g0 = 0.0;
++		{
++			std::string n0;
++			interpolateAt(t0);
++			g0 = limitViolation(n0);
++		}
++		if (g0 >= 0.0) {
++			// The previous frame is already at the limit (within its tolerance): stop there, nothing new to output.
++			tStop = t0;
++		}
++		else {
++			double a = t0, fa = g0, b = t1, fb = g1;
++			int side = 0;
++			double t = b;
++			for (int iter = 0; iter < 60; iter++) {
++				t = (a * fb - b * fa) / (fb - fa);
++				interpolateAt(t);
++				std::string nt;
++				double ft = limitViolation(nt);
++				if (std::abs(ft) <= 0.5 * tolMax || std::abs(b - a) <= 4.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(t))) {
++					name = nt;
++					break;
++				}
++				if (ft > 0.0) {
++					b = t; fb = ft;
++					if (side == -1) fa *= 0.5;
++					side = -1;
++				}
++				else {
++					a = t; fa = ft;
++					if (side == 1) fb *= 0.5;
++					side = 1;
++				}
++			}
++			if (limitViolation(name) > tolMax) {
++				// No root found to the tolerance: stay on the inside end of the bracket.
++				t = a;
++				interpolateAt(t);
++			}
++			tStop = t;
++			system->output();
++		}
++	}
++	system->stoppedAtLimit = true;
++	system->limitStopTime = tStop;
++	system->limitStopName = name;
++	std::stringstream ss;
++	ss << "MbD: Joint limit " << name << " reached at time " << tStop << "; the simulation stops.";
++	system->logString(ss.str());
++	integrator->_continue = false;
+ }
+ 
+ void QuasiIntegrator::postRun()
+ {
+ 	system->partsJointsMotionsForcesTorquesDo([](std::shared_ptr<Item> item) { item->postDyn(); });
+ }
++
++// ---------------------------------------------------------------------------------------------------------------
++// FreeCAD CPP-1f (review CPP-1d r1 F1): branch-preserving kinematic steps.
++//
++// Class. A kinematic step solves the position equations at the new time by Newton's method started at the state of
++// the previous step. Several rows are SIGN-FREE or PERIODIC in a joint's relative rotation: the spin lock of Fixed /
++// Slider joints and of the prescribed rotations (ZRotation: y_I . x_J = sin(phi - phi*)), and the unwrapped angles of
++// gears, belts, rack-and-pinion, screws and rotation limits (atan2 taken on the branch nearest the previous iterate).
++// When a joint turns by more than the basin of its row within one step (a drive of 114.6 deg per output step: the
++// rows hold at phi* and at phi* + 180 deg) Newton converges to the other root: every row holds, rc 0, the frame
++// shows the joint turned 180 deg (or a gear pair a turn off) - silent wrong geometry. Stock limits the rotation per
++// step only through SystemSolver::rotationLimit, which the ASMT path (FreeCAD) leaves at 1e9 (off).
++//
++// Fix (continuation with step-length control: Allgower & Georg, Introduction to Numerical Continuation Methods,
++// SIAM 2003, ch. 6; Deuflhard, Newton Methods for Nonlinear Problems, Springer 2004, ch. 5): every step is cut so
++// that the solution path is followed inside the Newton basin of every sign-free / periodic row, and each step is
++// checked a posteriori before it is accepted; a step that fails is undone exactly and retried shorter; when even
++// the smallest admissible sub-step fails, the run stops with the frames computed so far and says why (never rc 0
++// on another branch).
++//
++// Derivation of the limit. Model row f(x) = sin(x), x = error of the start from the root of the joint's branch (the
++// roots at +-pi belong to the opposite branch). Newton maps x -> x - tan(x); |x - tan x| < |x| iff tan|x| < 2|x|,
++// i.e. |x| < x_c, x_c = root of tan x = 2x in (0, pi/2) = 1.16556 rad (66.78 deg): inside it the iterates contract
++// to the joint's own root and never pass +-pi/2, so they never reach the other branch, and every per-iteration
++// angle change stays below pi (unwrapped angles keep their turn count). The start error of a joint over a step is
++// its relative rotation, bounded by the rotations of its two parts (triangle inequality of the rotation angle on
++// SO(3)): each part may rotate at most x_c / 2 per step.
++// - a priori: step length h with |omega| h <= x_c / 2 for every part (omega at the start of the step), the rest of
++//   the output interval cut into equal sub-steps; frames are output only at the output times, and a step within
++//   the limit is solved exactly as before;
++// - a posteriori: (1) no joint newly on the opposite spin branch (the exact sign test x_I . x_J < 0 of CPP-1d),
++//   (2) every joint's relative rotation over the step < x_c, (3) every part's rotation over the step < x_c and
++//   h * max(|omega_start|, |omega_end|) < x_c (a rotation near a full turn would look small as an angle).
++// Sub-steps per output interval are capped (maxSubStepsPerOutput = 1024, a cost bound, about 190 turns of a part
++// per frame); beyond it the run stops with the reason instead of computing frames it cannot certify.
++// ---------------------------------------------------------------------------------------------------------------
++
++namespace {
++	std::array<double, 9> orientationOf(MbD::PartFrame& pf)
++	{
++		std::array<double, 9> a{};
++		auto aA = pf.aAOp();
++		for (size_t i = 0; i < 3; i++) {
++			for (size_t j = 0; j < 3; j++) {
++				a[3 * i + j] = aA->at(i)->at(j);
++			}
++		}
++		return a;
++	}
++
++	// Rotation angle between two orientations: cos = (trace(A0^T A1) - 1) / 2, trace(A0^T A1) = sum A0_ij A1_ij.
++	double rotationAngle(const std::array<double, 9>& a0, const std::array<double, 9>& a1)
++	{
++		double tr = 0.0;
++		for (size_t k = 0; k < 9; k++) {
++			tr += a0[k] * a1[k];
++		}
++		double c = std::max(-1.0, std::min(1.0, 0.5 * (tr - 1.0)));
++		return std::acos(c);
++	}
++
++	MbD::PartFrame* partFrameOf(const MbD::EndFrmsptr& frame)
++	{
++		if (!frame) {
++			return nullptr;
++		}
++		auto* marker = frame->getMarkerFrame();
++		return marker ? marker->getPartFrame() : nullptr;
++	}
++
++	// Relative orientation A_I^T A_J of the two parts of a joint (part frames: the time-dependent end frame of a
++	// prescribed motion would hide the prescribed rotation).
++	bool jointRelative(const std::shared_ptr<MbD::Joint>& joint, std::array<double, 9>& rel)
++	{
++		auto* pI = partFrameOf(joint->frmI);
++		auto* pJ = partFrameOf(joint->frmJ);
++		if (!pI || !pJ) {
++			return false;
++		}
++		auto aI = orientationOf(*pI);
++		auto aJ = orientationOf(*pJ);
++		for (size_t i = 0; i < 3; i++) {
++			for (size_t j = 0; j < 3; j++) {
++				double v = 0.0;
++				for (size_t k = 0; k < 3; k++) {
++					v += aI[3 * k + i] * aJ[3 * k + j];
++				}
++				rel[3 * i + j] = v;
++			}
++		}
++		return true;
++	}
++
++	std::string degText(double rad)
++	{
++		std::stringstream ss;
++		ss.precision(4);
++		ss << rad * 180.0 / M_PI;
++		return ss.str();
++	}
++}
++
++double QuasiIntegrator::branchRotationLimit()
++{
++	// x_c: root of tan x = 2x in (0, pi/2) (see above), solved once by Newton's method from 1.2.
++	static const double xc = [] {
++		double x = 1.2;
++		for (int i = 0; i < 60; i++) {
++			double c = std::cos(x);
++			double dx = (std::tan(x) - 2.0 * x) / (1.0 / (c * c) - 2.0);
++			x -= dx;
++			if (std::abs(dx) < 1.0e-15) {
++				break;
++			}
++		}
++		return x;
++	}();
++	return xc;
++}
++
++void QuasiIntegrator::unwrappedAnglesDo(const std::function<void(double&)>& f)
++{
++	// Every constraint that keeps an angle unwrapped across steps (atan2 on the branch nearest the previous value):
++	// the owners of an AngleZIecJec / OrbitAngleZIecJec, the only classes whose calcPostDynCorrectorIteration keeps
++	// a turn count.
++	auto visit = [&](std::shared_ptr<Constraint> con) {
++		if (auto red = std::dynamic_pointer_cast<RedundantConstraint>(con)) {
++			con = red->constraint;
++		}
++		if (!con) {
++			return;
++		}
++		if (auto gear = std::dynamic_pointer_cast<GearConstraintIJ>(con)) {
++			if (gear->orbitIeJe) f(gear->orbitIeJe->thez);
++			if (gear->orbitJeIe) f(gear->orbitJeIe->thez);
++		}
++		else if (auto coax = std::dynamic_pointer_cast<CoaxialGearConstraintIJ>(con)) {
++			if (coax->angleKI) f(coax->angleKI->thez);
++			if (coax->angleKJ) f(coax->angleKJ->thez);
++		}
++		else if (auto rack = std::dynamic_pointer_cast<RackPinConstraintIJ>(con)) {
++			if (rack->thezIeJe) f(rack->thezIeJe->thez);
++		}
++		else if (auto screw = std::dynamic_pointer_cast<ScrewConstraintIJ>(con)) {
++			if (screw->thezIeJe) f(screw->thezIeJe->thez);
++		}
++		else if (auto angle = std::dynamic_pointer_cast<AngleZConstraintIJ>(con)) {
++			if (angle->thezIeJe) f(angle->thezIeJe->thez);
++		}
++	};
++	system->system->jointsMotionsDo([&](std::shared_ptr<Joint> joint) {
++		for (auto& con : *joint->constraints) {
++			visit(con);
++		}
++	});
++	for (auto& limit : *system->limits()) {
++		for (auto& con : *limit->constraints) {
++			visit(con);
++		}
++	}
++}
++
++double QuasiIntegrator::limitStepToBranch(double hnew, bool tileToOutput)
++{
++	if (!(hnew > 0.0)) {
++		return hnew;
++	}
++	double omegaMax = 0.0;
++	for (auto& part : *system->parts()) {
++		omegaMax = std::max(omegaMax, part->partFrame->qEdot->omeOpO()->length());
++	}
++	if (!(omegaMax > 0.0)) {
++		return hnew;
++	}
++	double hBranch = 0.5 * branchRotationLimit() / omegaMax;
++	if (hnew <= hBranch) {
++		return hnew;
++	}
++	double hOut = std::abs(hout);
++	if (hOut > 0.0 && hBranch * static_cast<double>(maxSubStepsPerOutput) < hOut) {
++		refuseBranchStep("a part turns " + degText(omegaMax * hOut) + " deg per output step; more than "
++			+ std::to_string(maxSubStepsPerOutput) + " sub-steps of " + degText(0.5 * branchRotationLimit())
++			+ " deg would be needed, use a shorter output step");
++	}
++	if (tileToOutput) {
++		return hnew / std::ceil(hnew / hBranch);
++	}
++	return hBranch;
++}
++
++BranchStepState QuasiIntegrator::captureBranchState()
++{
++	BranchStepState s;
++	s.t = integrator->t;
++	for (auto& part : *system->parts()) {
++		auto& pf = part->partFrame;
++		s.qX.push_back(pf->qX->copy());
++		s.qE.push_back(pf->qE->copy());
++		s.qXdot.push_back(pf->qXdot->copy());
++		s.qEdot.push_back(pf->qEdot->copy());
++		s.qXddot.push_back(pf->qXddot->copy());
++		s.qEddot.push_back(pf->qEddot->copy());
++		s.aAOp.push_back(orientationOf(*pf));
++		s.omega.push_back(pf->qEdot->omeOpO()->length());
++	}
++	unwrappedAnglesDo([&](double& a) { s.angles.push_back(a); });
++	system->system->jointsMotionsDo([&](std::shared_ptr<Joint> joint) {
++		std::array<double, 9> rel{};
++		if (!jointRelative(joint, rel)) {
++			rel.fill(std::numeric_limits<double>::quiet_NaN());
++		}
++		s.jointRel.push_back(rel);
++	});
++	for (auto& joint : PosICNewtonRaphson::jointsOnOppositeSpinBranch(*system->system, true)) {
++		s.opposite.push_back(joint->name);
++	}
++	return s;
++}
++
++void QuasiIntegrator::restoreBranchState(const BranchStepState& s)
++{
++	size_t i = 0;
++	for (auto& part : *system->parts()) {
++		auto& pf = part->partFrame;
++		pf->qX->copyFrom(s.qX[i]);
++		pf->qE->copyFrom(s.qE[i]);
++		pf->qE->calcABC();
++		pf->qE->calcpApE();
++		pf->qXdot->copyFrom(s.qXdot[i]);
++		pf->qEdot->copyFrom(s.qEdot[i]);
++		pf->qEdot->calcAdotBdotCdot();
++		pf->qEdot->calcpAdotpE();
++		pf->qXddot = s.qXddot[i]->copy();
++		pf->qEddot = s.qEddot[i]->copy();
++		i++;
++	}
++	size_t k = 0;
++	unwrappedAnglesDo([&](double& a) { a = s.angles[k++]; });
++	system->settime(s.t);
++}
++
++bool QuasiIntegrator::stepPreservesBranches(const BranchStepState& s0, double h, std::string& why)
++{
++	const double xc = branchRotationLimit();
++	// (1) the exact spin-branch sign test (CPP-1d): no joint newly on the opposite branch
++	for (auto& joint : PosICNewtonRaphson::jointsOnOppositeSpinBranch(*system->system, true)) {
++		if (std::find(s0.opposite.begin(), s0.opposite.end(), joint->name) == s0.opposite.end()) {
++			why = "joint " + joint->name + " would end turned 180 deg about its axis";
++			return false;
++		}
++	}
++	// (3) every part: rotation over the step and rotation rate at both ends
++	size_t i = 0;
++	for (auto& part : *system->parts()) {
++		auto& pf = part->partFrame;
++		double rot = rotationAngle(s0.aAOp[i], orientationOf(*pf));
++		double omega1 = pf->qEdot->omeOpO()->length();
++		double rate = std::abs(h) * std::max(s0.omega[i], omega1);
++		if (!(rot < xc) || !(rate < xc)) {
++			why = "part " + part->name + " would turn " + degText(std::max(rot, rate)) + " deg in one step";
++			return false;
++		}
++		i++;
++	}
++	// (2) every joint and motion: relative rotation of its two parts over the step
++	size_t k = 0;
++	bool ok = true;
++	system->system->jointsMotionsDo([&](std::shared_ptr<Joint> joint) {
++		const auto& rel0 = s0.jointRel[k++];
++		std::array<double, 9> rel1{};
++		if (!ok || std::isnan(rel0[0]) || !jointRelative(joint, rel1)) {
++			return;
++		}
++		double rot = rotationAngle(rel0, rel1);
++		if (!(rot < xc)) {
++			why = "joint " + joint->name + " would turn " + degText(rot) + " deg in one step";
++			ok = false;
++		}
++	});
++	return ok;
++}
++
++void QuasiIntegrator::refuseBranchStep(const std::string& why)
++{
++	system->stoppedAtBranch = true;
++	system->branchStopTime = integrator ? integrator->t : 0.0;
++	system->branchStopReason = why;
++	std::stringstream ss;
++	ss << "MbD: The motion cannot be followed continuously after time " << system->branchStopTime << ": " << why
++		<< "; the simulation stops.";
++	system->logString(ss.str());
++	if (integrator) {
++		integrator->_continue = false;
++	}
++	throw BranchStepError(ss.str());
++}
+diff --git a/OndselSolver/QuasiIntegrator.h b/OndselSolver/QuasiIntegrator.h
+index 17a51c4974f9b67e9c4a0316cdf030f6f9a5c420..af5c660cf5453fc5fa31adabb4cba4c384b2c7f5 100644
+--- a/OndselSolver/QuasiIntegrator.h
++++ b/OndselSolver/QuasiIntegrator.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -8,12 +9,39 @@
+  
+ #pragma once
+ 
++#include <array>
++#include <functional>
++#include <string>
+ #include <vector>
+ 
+ #include "IntegratorInterface.h"
++#include "FullColumn.h"
++#include "FullMatrix.h"
++#include "SimulationStoppingError.h"
+ #include "enum.h"
+ 
+ namespace MbD {
++    // FreeCAD CPP-1f: a kinematic step whose motion cannot be followed continuously (the branch of every joint kept)
++    // even when it is cut into the smallest admissible sub-steps. The run stops with the frames computed so far;
++    // SystemSolver::stoppedAtBranch tells the caller (never a success with frames on another branch).
++    class BranchStepError : public SimulationStoppingError
++    {
++    public:
++        explicit BranchStepError(const std::string& msg) : std::runtime_error(msg), SimulationStoppingError(msg) {}
++    };
++
++    // State of the system at the start of a kinematic step, kept so that a step that would leave the branch can be
++    // undone exactly and retried shorter (FreeCAD CPP-1f).
++    struct BranchStepState
++    {
++        double t = 0.0;
++        std::vector<FColDsptr> qX, qE, qXdot, qEdot, qXddot, qEddot;
++        std::vector<std::array<double, 9>> aAOp;      // part orientations at the start of the step
++        std::vector<double> omega;            // |angular velocity| of every part at the start of the step
++        std::vector<double> angles;           // unwrapped angles (gear orbits, rack/screw/limit angles)
++        std::vector<std::array<double, 9>> jointRel;  // relative orientation of the two parts of every joint/motion
++        std::vector<std::string> opposite;    // joints already on the opposite spin branch at the start
++    };
+     class QuasiIntegrator : public IntegratorInterface
+     {
+         //
+@@ -33,6 +61,20 @@ namespace MbD {
+         void interpolateAt(double t) override;
+         void postStep() override;
+         void postRun() override;
++        // Joint limits as state events of a kinematic run (FreeCAD issue 062, round 2).
++        double limitViolation(std::string& name);
++        void stopAtLimitIfReached(bool firstStep);
++        double tLastStep = 0.0;
++        bool limitsPrepared = false;
++        // Branch-preserving kinematic steps (FreeCAD CPP-1f, review CPP-1d r1 F1).
++        static double branchRotationLimit();
++        double limitStepToBranch(double hnew, bool tileToOutput);
++        BranchStepState captureBranchState();
++        void restoreBranchState(const BranchStepState& state);
++        bool stepPreservesBranches(const BranchStepState& state0, double h, std::string& why);
++        void refuseBranchStep(const std::string& why);
++        void unwrappedAnglesDo(const std::function<void(double&)>& f);
++        size_t maxSubStepsPerOutput = 1024;
+ 
+     };
+ }
+diff --git a/OndselSolver/RackPinConstraintIJ.cpp b/OndselSolver/RackPinConstraintIJ.cpp
+index 94eaee535b0589ad7628e7eefe5ec4af8a76a37d..4a4e22a02a2dc4ff86870f898c2a8f8f9f0dea1b 100644
+--- a/OndselSolver/RackPinConstraintIJ.cpp
++++ b/OndselSolver/RackPinConstraintIJ.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -110,3 +111,15 @@ void MbD::RackPinConstraintIJ::simUpdateAll()
+ 	thezIeJe->simUpdateAll();
+ 	ConstraintIJ::simUpdateAll();
+ }
++
++std::vector<double> MbD::RackPinConstraintIJ::phaseState()
++{
++	return {aConstant, thezIeJe->thez};
++}
++
++void MbD::RackPinConstraintIJ::setPhaseState(const std::vector<double>& state)
++{
++	// FreeCAD issue 060: constant and unwrapped pinion angle of the last solve (see Constraint::phaseState).
++	aConstant = state.at(0);
++	if (state.size() > 1) thezIeJe->thez = state[1];
++}
+diff --git a/OndselSolver/RackPinConstraintIJ.h b/OndselSolver/RackPinConstraintIJ.h
+index ab7afef0b4d7a722e7da516ab34dce7a515da002..5d5e8b31be3cb90dd07319d2c783c4227b203fb5 100644
+--- a/OndselSolver/RackPinConstraintIJ.h
++++ b/OndselSolver/RackPinConstraintIJ.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -34,6 +35,8 @@ namespace MbD {
+         void prePosIC() override;
+         void preVelIC() override;
+         void simUpdateAll() override;
++        std::vector<double> phaseState() override;
++        void setPhaseState(const std::vector<double>& state) override;
+ 
+ 		std::shared_ptr<DispCompIecJecIe> xIeJeIe;
+ 		std::shared_ptr<AngleZIecJec> thezIeJe;
+diff --git a/OndselSolver/RackPinJoint.cpp b/OndselSolver/RackPinJoint.cpp
+index a596ce51df452b35bf2808841a505fbb3ad2b446..4d98af3f26778c70e0557719b3eb9282a87941fd 100644
+--- a/OndselSolver/RackPinJoint.cpp
++++ b/OndselSolver/RackPinJoint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -37,7 +38,7 @@ void MbD::RackPinJoint::initializeGlobally()
+ 	if (constraints->empty())
+ 	{
+ 		auto rackPinIJ = RackPinConstraintIJ::With(frmI, frmJ);
+-		rackPinIJ->setConstant(std::numeric_limits<double>::min());
++		applyPhaseState(rackPinIJ);
+ 		rackPinIJ->pitchRadius = pitchRadius;
+ 		addConstraint(rackPinIJ);
+ 		this->root()->hasChanged = true;
+diff --git a/OndselSolver/RedundantConstraint.cpp b/OndselSolver/RedundantConstraint.cpp
+index 3c11eaf1b666dd72ef8a9261c58539317a739d32..97930a5dde6a90b401f51a233c525cc433650d7d 100644
+--- a/OndselSolver/RedundantConstraint.cpp
++++ b/OndselSolver/RedundantConstraint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -6,7 +7,24 @@
+  *   See LICENSE file for details about copyright.                         *
+  ***************************************************************************/
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include "RedundantConstraint.h"
++#include "Part.h"
++#include "PartFrame.h"
++#include "MarkerFrame.h"
++#include "AbsConstraint.h"
++#include "ConstraintIJ.h"
++#include "EndFramec.h"
++#include "AngleZConstraintIJ.h"
++#include "CoaxialGearConstraintIJ.h"
++#include "ConstVelConstraintIJ.h"
++#include "DirectionCosineConstraintIJ.h"
++#include "DistancexyConstraintIJ.h"
++#include "EulerConstraint.h"
++#include "GearConstraintIJ.h"
++#include "ScrewConstraintIJ.h"
+ 
+ using namespace MbD;
+ 
+@@ -117,3 +135,134 @@ std::string MbD::RedundantConstraint::constraintSpec()
+ {
+ 	return "RedundantConstraint" + constraint->constraintSpec();
+ }
++
++double MbD::RedundantConstraint::residual()
++{
++	constraint->postPosICIteration();
++	return constraint->aG;
++}
++
++RedundantConstraint::ResidualScale MbD::RedundantConstraint::residualScale(const std::vector<std::shared_ptr<Part>>& parts)
++{
++	double lo[3] = { 0.0, 0.0, 0.0 };
++	double hi[3] = { 0.0, 0.0, 0.0 };
++	double maxAbs = 0.0;
++	bool first = true;
++	auto add = [&](const FColDsptr& p) {
++		if (!p || p->size() < 3) return;
++		for (size_t i = 0; i < 3; i++) {
++			double v = p->at(i);
++			if (first) { lo[i] = v; hi[i] = v; }
++			lo[i] = std::min(lo[i], v);
++			hi[i] = std::max(hi[i], v);
++			maxAbs = std::max(maxAbs, std::abs(v));
++		}
++		first = false;
++	};
++	for (auto& part : parts) {
++		if (!part || !part->partFrame) continue;
++		add(part->partFrame->qX);
++		part->partFrame->markerFramesDo([&](std::shared_ptr<MarkerFrame> marker) {
++			if (marker) add(marker->rOmO);
++		});
++	}
++	double extent = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1])
++		+ (hi[2] - lo[2]) * (hi[2] - lo[2]));
++	ResidualScale scale;
++	scale.lengthTol = 1.0e-6 * std::max(1.0, extent) + 1.0e-12 * maxAbs;
++	scale.angleTol = 1.0e-6;
++	scale.extent = std::max(1.0, extent);
++	scale.maxAbs = maxAbs;
++	return scale;
++}
++
++double MbD::RedundantConstraint::localLengthTolerance(const ResidualScale& scale)
++{
++	// 1e-6 of the extent of the constraint's own two bodies (their reference points and markers) plus the rounding
++	// noise of the coordinates (FreeCAD CPP-1 round 3). The fixed assembly frame spans every grounding of the
++	// model, so on that side only the constraint's own marker counts.
++	double lo[3] = { 0.0, 0.0, 0.0 };
++	double hi[3] = { 0.0, 0.0, 0.0 };
++	bool first = true;
++	auto add = [&](const FColDsptr& p) {
++		if (!p || p->size() < 3) return;
++		for (size_t i = 0; i < 3; i++) {
++			double v = p->at(i);
++			lo[i] = first ? v : std::min(lo[i], v);
++			hi[i] = first ? v : std::max(hi[i], v);
++		}
++		first = false;
++	};
++	auto addBody = [&](PartFrame* frame) {
++		if (!frame || (frame->aGabs && !frame->aGabs->empty())) return;
++		add(frame->qX);
++		frame->markerFramesDo([&](std::shared_ptr<MarkerFrame> marker) {
++			if (marker) add(marker->rOmO);
++		});
++	};
++	auto addEnd = [&](const std::shared_ptr<EndFramec>& end) {
++		if (!end || !end->markerFrame) return;
++		add(end->markerFrame->rOmO);
++		addBody(end->markerFrame->partFrame);
++	};
++	if (auto* conIJ = dynamic_cast<ConstraintIJ*>(constraint.get())) {
++		addEnd(conIJ->frmI);
++		addEnd(conIJ->frmJ);
++	}
++	else if (auto* frame = dynamic_cast<PartFrame*>(constraint->owner)) {
++		addBody(frame);
++	}
++	if (first) {
++		return scale.lengthTol;
++	}
++	double extent = std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1])
++		+ (hi[2] - lo[2]) * (hi[2] - lo[2]));
++	return 1.0e-6 * std::max(1.0, extent) + 1.0e-12 * scale.maxAbs;
++}
++
++double MbD::RedundantConstraint::naturalResidual(bool& isLength)
++{
++	double r = residual();
++	Constraint* con = constraint.get();
++	isLength = true;
++	auto clampCos = [](double c) { return std::max(-1.0, std::min(1.0, c)); };
++	if (dynamic_cast<DirectionCosineConstraintIJ*>(con) || dynamic_cast<ConstVelConstraintIJ*>(con)) {
++		// value = cos of the angle between two axes; the residual is the difference of the angles
++		isLength = false;
++		double c = con->aConstant;
++		return std::abs(std::acos(clampCos(c + r)) - std::acos(clampCos(c)));
++	}
++	if (dynamic_cast<AngleZConstraintIJ*>(con) || dynamic_cast<GearConstraintIJ*>(con)
++		|| dynamic_cast<CoaxialGearConstraintIJ*>(con)) {
++		isLength = false;	// radians
++		return std::abs(r);
++	}
++	if (dynamic_cast<EulerConstraint*>(con)) {
++		isLength = false;	// |e|^2 - 1: a relative error of the rotation
++		return std::abs(r);
++	}
++	if (auto* abs = dynamic_cast<AbsConstraint*>(con)) {
++		if (abs->axis >= 3) {
++			isLength = false;	// Euler parameter = sin/cos of half the angle
++			return 2.0 * std::abs(r);
++		}
++		return std::abs(r);
++	}
++	if (dynamic_cast<DistancexyConstraintIJ*>(con)) {
++		// x^2 + y^2 - c^2: the distance differs by sqrt(value) - |c|
++		double c = std::abs(con->aConstant);
++		return std::abs(std::sqrt(std::max(0.0, r + c * c)) - c);
++	}
++	if (dynamic_cast<ScrewConstraintIJ*>(con)) {
++		return std::abs(r) / (2.0 * M_PI);	// 2 pi z - pitch thez
++	}
++	// AtPoint, Translation, Distance, RackPin: lengths
++	return std::abs(r);
++}
++
++bool MbD::RedundantConstraint::holds(const ResidualScale& scale)
++{
++	bool isLength = true;
++	double r = naturalResidual(isLength);
++	return r <= (isLength ? localLengthTolerance(scale) : scale.angleTol);
++}
+diff --git a/OndselSolver/RedundantConstraint.h b/OndselSolver/RedundantConstraint.h
+index b7bbb31353483090765866c4dabfe74013e16758..60837922cfaaa71ee17d353880e0abe5c5ddf9a4 100644
+--- a/OndselSolver/RedundantConstraint.h
++++ b/OndselSolver/RedundantConstraint.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -10,7 +11,11 @@
+ 
+ #include "Constraint.h"
+ 
++#include <vector>
++#include <memory>
++
+ namespace MbD {
++	class Part;
+ 	class RedundantConstraint : public Constraint
+ 	{
+ 		//
+@@ -39,7 +44,30 @@ namespace MbD {
+ 		void setqsuddotlam(FColDsptr col) override;
+ 		void discontinuityAtaddTypeTo(double t, std::shared_ptr<std::vector<DiscontinuityType>> disconTypes) override;
+ 		std::string constraintSpec() override;
+-
++		// Value of the removed constraint at the current state of the system (FreeCAD issue 063): a removed
++		// constraint that is truly redundant still holds; one that does not hold was conflicting.
++		double residual();
++		// Tolerances of "the removed constraint holds", one per physical kind of residual (FreeCAD issue 063, round 2).
++		// Length: 1e-6 of the model EXTENT (bounding box of the part origins and markers, at least 1 unit), the
++		// relative accuracy of CAD geometry, plus 1e-12 of the largest coordinate (the rounding noise of a converged
++		// Newton solve far from the origin). Angle: 1e-6 rad = the length tolerance seen over the model extent
++		// (an angle error e over the extent L moves a point by e*L). Independent of where the model sits.
++		// Round 3: a length residual is judged against the size of ITS OWN bodies (the markers of the two parts the
++		// constraint connects; the fixed assembly frame contributes only the constraint's own marker), not of the
++		// whole model: a far, unrelated part must not loosen a local check. lengthTol stays the model-level value
++		// (used where no constraint is at hand, e.g. the check that a held part reached its target).
++		struct ResidualScale {
++			double lengthTol = 1.0e-6;
++			double angleTol = 1.0e-6;
++			double extent = 1.0;	// model extent (bounding box of the parts' reference points and markers)
++			double maxAbs = 0.0;	// largest coordinate (rounding noise of a converged solve far from the origin)
++		};
++		double localLengthTolerance(const ResidualScale& scale);
++		static ResidualScale residualScale(const std::vector<std::shared_ptr<Part>>& parts);
++		// The residual expressed in its natural unit: a length (isLength) or an angle in radians. Direction cosines
++		// are turned into the angle they differ by, squared distances into a distance, Euler parameters into an angle.
++		double naturalResidual(bool& isLength);
++		bool holds(const ResidualScale& scale);
+ 		std::shared_ptr<Constraint> constraint;
+ 	};
+ }
+diff --git a/OndselSolver/RotationLimitIJ.cpp b/OndselSolver/RotationLimitIJ.cpp
+index 36eba0a1208e529aaff8bc2c1e8bd99fff13983a..46744b68197861362a5d6b5537820f5087d0e2fd 100644
+--- a/OndselSolver/RotationLimitIJ.cpp
++++ b/OndselSolver/RotationLimitIJ.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ #include "RotationLimitIJ.h"
+ #include "AngleZConstraintIJ.h"
+ #include "System.h"
+@@ -16,6 +17,10 @@ void MbD::RotationLimitIJ::initializeGlobally()
+ 	if (constraints->empty()) {
+ 		auto angleZConIJ = AngleZConstraintIJ::With(frmI, frmJ);
+ 		angleZConIJ->setConstant(limit);
++		if (hasReferenceAngle) {
++			// The angle takes the branch nearest its previous value; start it at the reference.
++			angleZConIJ->thezIeJe->thez = referenceAngle;
++		}
+ 		addConstraint(angleZConIJ);
+ 		this->root()->hasChanged = true;
+ 	}
+diff --git a/OndselSolver/RotationLimitIJ.h b/OndselSolver/RotationLimitIJ.h
+index 614d7c9f07c11faaf6d9a29392b2bca4dab84046..86d746deea3119dbf5ae4c6ab2db6afa53383769 100644
+--- a/OndselSolver/RotationLimitIJ.h
++++ b/OndselSolver/RotationLimitIJ.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -18,5 +19,9 @@ namespace MbD {
+ 		static std::shared_ptr<RotationLimitIJ> With();
+ 		void initializeGlobally() override;
+ 
++		// See ASMTRotationLimit::setReferenceAngle (radians).
++		double referenceAngle = 0.0;
++		bool hasReferenceAngle = false;
++
+ 	};
+ }
+diff --git a/OndselSolver/ScrewConstraintIJ.cpp b/OndselSolver/ScrewConstraintIJ.cpp
+index d9c82df9390bee3ec545ca1e148ac1f2d792a053..6bf79fa7e6bb7c24fde2751abc8a22358c065336 100644
+--- a/OndselSolver/ScrewConstraintIJ.cpp
++++ b/OndselSolver/ScrewConstraintIJ.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -112,3 +113,16 @@ void MbD::ScrewConstraintIJ::simUpdateAll()
+ 	thezIeJe->simUpdateAll();
+ 	ConstraintIJ::simUpdateAll();
+ }
++
++std::vector<double> MbD::ScrewConstraintIJ::phaseState()
++{
++	return {aConstant, thezIeJe->thez};
++}
++
++void MbD::ScrewConstraintIJ::setPhaseState(const std::vector<double>& state)
++{
++	// FreeCAD issue 060: the constant and the unwrapped screw angle of the last solve; the angle picks the branch
++	// of the start configuration so a solve keeps whole turns.
++	aConstant = state.at(0);
++	if (state.size() > 1) thezIeJe->thez = state[1];
++}
+diff --git a/OndselSolver/ScrewConstraintIJ.h b/OndselSolver/ScrewConstraintIJ.h
+index b6cc905fa07572845ecd2769f4a08b82bd4a4c8e..36bf693511e6eb7e373cb7c7605d964bb9937989 100644
+--- a/OndselSolver/ScrewConstraintIJ.h
++++ b/OndselSolver/ScrewConstraintIJ.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -34,6 +35,8 @@ namespace MbD {
+         void prePosIC() override;
+         void preVelIC() override;
+         void simUpdateAll() override;
++        std::vector<double> phaseState() override;
++        void setPhaseState(const std::vector<double>& state) override;
+ 
+         std::shared_ptr<DispCompIecJecIe> zIeJeIe;
+         std::shared_ptr<AngleZIecJec> thezIeJe;
+diff --git a/OndselSolver/ScrewJoint.cpp b/OndselSolver/ScrewJoint.cpp
+index 18f1136ef46d6b51ddf738b32e661a8418cf014a..ff25711eeaa46345f60cf3646eb93758d8b57ce7 100644
+--- a/OndselSolver/ScrewJoint.cpp
++++ b/OndselSolver/ScrewJoint.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -37,7 +38,7 @@ void MbD::ScrewJoint::initializeGlobally()
+ 	if (constraints->empty())
+ 	{
+ 		auto screwIJ = ScrewConstraintIJ::With(frmI, frmJ);
+-		screwIJ->setConstant(std::numeric_limits<double>::min());
++		applyPhaseState(screwIJ);
+ 		screwIJ->pitch = pitch;
+ 		addConstraint(screwIJ);
+ 		this->root()->hasChanged = true;
+diff --git a/OndselSolver/System.cpp b/OndselSolver/System.cpp
+index 9e402dc9fe264a09785718afd1c087812b2dd52a..bb3b5279526b317d0ef28f32fc57e8894f71ff0a 100644
+--- a/OndselSolver/System.cpp
++++ b/OndselSolver/System.cpp
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -134,6 +135,15 @@ void MbD::System::runDragStep(std::shared_ptr<System> self, std::shared_ptr<std:
+ 	externalSystem->updateFromMbD();
+ }
+ 
++void MbD::System::runPosICLimits(std::shared_ptr<System>, std::shared_ptr<std::vector<std::shared_ptr<Part>>> dragParts)
++{
++	if (limits->empty()) {
++		return;
++	}
++	systemSolver->runPosICDragLimit(dragParts);
++	externalSystem->updateFromMbD();
++}
++
+ std::shared_ptr<std::vector<std::string>> System::discontinuitiesAtIC()
+ {
+ 	return std::make_shared<std::vector<std::string>>();
+diff --git a/OndselSolver/System.h b/OndselSolver/System.h
+index 2f775b7bd8c5332a054ed79e643f5f266e36df4b..fb2843cc506fc129027838c289bd18f6a17c3cf0 100644
+--- a/OndselSolver/System.h
++++ b/OndselSolver/System.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -46,6 +47,9 @@ namespace MbD {
+ 		void clear();
+ 		void runPreDrag(std::shared_ptr<System> self);
+ 		void runDragStep(std::shared_ptr<System> self, std::shared_ptr<std::vector<std::shared_ptr<Part>>> dragParts);
++		// Joint limits on a solved position (FreeCAD issue 062): the active-set pass of the drag solver, weighted
++		// towards dragParts, run after runPreDrag. No-op without limits.
++		void runPosICLimits(std::shared_ptr<System> self, std::shared_ptr<std::vector<std::shared_ptr<Part>>> dragParts);
+ 		void runKINEMATIC(std::shared_ptr<System> self);
+ 		std::shared_ptr<std::vector<std::string>> discontinuitiesAtIC();
+ 		void jointsMotionsDo(const std::function <void(std::shared_ptr<Joint>)>& f);
+diff --git a/OndselSolver/SystemSolver.h b/OndselSolver/SystemSolver.h
+index cb4324f470857d95fd108bfa824f843933d48eee..86343137466acf8582a7f0dc8b3002f21d52e274 100644
+--- a/OndselSolver/SystemSolver.h
++++ b/OndselSolver/SystemSolver.h
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /***************************************************************************
+  *   Copyright (c) 2023 Ondsel, Inc.                                       *
+  *                                                                         *
+@@ -97,6 +98,25 @@ namespace MbD {
+ 		double errorTolPosKine = 1.0e-6;
+ 		double errorTolAccKine = 1.0e-6;
+ 		size_t iterMaxPosKine = 25;
++		// Weight of the Euler parameters of dragged parts in a drag step (FreeCAD issue 065, round 2). The default
++		// is the minimum weight every other coordinate has (the interactive drag: only the dragged position is
++		// preferred). A solve that drags parts to a placement the user typed sets it to the maximum weight, so the
++		// typed rotation is preferred like the typed position and the repeated drag steps converge fast.
++		double dragRotationWeight = 1.0e3;
++		// A kinematic run stops when a joint limit is reached (FreeCAD issue 062, round 2): the time is located
++		// inside the step where the limit is crossed, the state at the limit is output as the last frame.
++		// Stage 2 of the position IC (witness retry, FreeCAD issue 063). A caller that has its own fallback (a
++		// trial solve) switches it off: a conflict is then reported by the stage 1 result alone, at a fraction of
++		// the cost.
++		bool witnessRetry = true;
++		bool stoppedAtLimit = false;
++		double limitStopTime = 0.0;
++		std::string limitStopName;
++		// FreeCAD CPP-1f: the kinematic run stopped because a step could not be followed continuously (every joint
++		// kept on its branch) even in the smallest admissible sub-steps; the frames up to branchStopTime are valid.
++		bool stoppedAtBranch = false;
++		double branchStopTime = 0.0;
++		std::string branchStopReason;
+ 		size_t iterMaxAccKine = 25;
+ 		std::shared_ptr <IntegratorInterface> basicIntegrator;
+ 		std::shared_ptr<std::vector<double>> tstartPasts;

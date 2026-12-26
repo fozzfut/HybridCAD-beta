@@ -1,0 +1,1064 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>PreferencesHybridDesign</class>
+ <widget class="QWidget" name="PreferencesHybridDesign">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>520</width>
+    <height>420</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>HybridDesign</string>
+  </property>
+  <layout class="QVBoxLayout" name="verticalLayout">
+   <item>
+    <widget class="QGroupBox" name="groupWorkbench">
+     <property name="title">
+      <string>Workbench</string>
+     </property>
+     <layout class="QVBoxLayout" name="workbenchLayout">
+      <item>
+       <widget class="Gui::PrefCheckBox" name="FusionKeys">
+        <property name="toolTip">
+         <string>E extrude, Q press pull, H hole, F fillet, M move, J joint and the rest of Fusion's keys while HybridDesign is active. A shortcut another workbench had is parked and given back on the way out.</string>
+        </property>
+        <property name="text">
+         <string>Fusion keyboard shortcuts</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>FusionKeys</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="FusionNavigation">
+        <property name="toolTip">
+         <string>Sets FreeCAD's navigation style to Revit while HybridDesign is active - middle button orbits, as in Fusion. The style you had is backed up and restored when you leave the workbench.</string>
+        </property>
+        <property name="text">
+         <string>Fusion navigation (Revit style)</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>FusionNavigation</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="groupDisplay">
+     <property name="title">
+      <string>3D view</string>
+     </property>
+     <layout class="QVBoxLayout" name="displayLayout">
+      <item>
+       <layout class="QHBoxLayout" name="displayLookLayout">
+        <item>
+         <widget class="QLabel" name="labelDisplayLook">
+          <property name="text">
+           <string>Display look</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QComboBox" name="DisplayLook">
+          <property name="toolTip">
+           <string>Realistic: physically based materials (metal, plastic, paint by the part's colour, material and name), a soft studio light with a key and a fill, tone mapping, a gentle background gradient and thin translucent edges - in orthographic and perspective views alike. Classic: FreeCAD's own picture, exactly. Switches at once; the Realistic Display button does the same. Nothing is written into files.</string>
+          </property>
+          <item>
+           <property name="text">
+            <string>Realistic</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>Classic</string>
+           </property>
+          </item>
+         </widget>
+        </item>
+        <item>
+         <spacer name="displayLookLayoutSpacer">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="tangentEdgesLayout">
+        <item>
+         <widget class="QLabel" name="labelTangentEdges">
+          <property name="text">
+           <string>Tangent edges (Realistic)</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QComboBox" name="TangentEdges">
+          <property name="toolTip">
+           <string>Edges where two faces meet smoothly - a fillet's border, a tangent blend - drawn like the sharp ones, faint, or not at all. Seams of round faces are never drawn as edges. Every edge stays selectable. Wireframe always shows all edges.</string>
+          </property>
+          <item>
+           <property name="text">
+            <string>Visible</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>Faint</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>Hidden</string>
+           </property>
+          </item>
+         </widget>
+        </item>
+        <item>
+         <spacer name="tangentEdgesLayoutSpacer">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="antiAliasingLayout">
+        <item>
+         <widget class="QLabel" name="labelAntiAliasing">
+          <property name="text">
+           <string>Anti-aliasing</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QComboBox" name="AntiAliasingHD">
+          <property name="toolTip">
+           <string>Smooths jagged edges by multisampling (FreeCAD's View preference Anti-aliasing). It costs frame time on large assemblies; the figure in brackets is what it added to an orbit frame of a 422-body assembly on an RTX 3050 laptop. The open 3D views are reopened so the new level applies at once.</string>
+          </property>
+          <item>
+           <property name="text">
+            <string>Off</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>2x</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>4x</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>8x</string>
+           </property>
+          </item>
+         </widget>
+        </item>
+        <item>
+         <spacer name="antiAliasingLayoutSpacer">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="RenderCache">
+        <property name="toolTip">
+         <string>Draws parts from Coin's render cache instead of walking every face on every frame (about 6-7 times faster orbit on large assemblies, measured). Applies at once to every open document, whichever workbench is active. Uses more graphics memory. Nothing is saved in files.</string>
+        </property>
+        <property name="text">
+         <string>Render cache for parts</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>RenderCache</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="renderCacheLimitLayout">
+        <item>
+         <widget class="QLabel" name="labelRenderCacheMax">
+          <property name="text">
+           <string>Cache only parts of up to</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QSpinBox" name="RenderCacheMaxTriangles">
+          <property name="toolTip">
+           <string>A part (or a container with everything under it) drawn with more triangles than this keeps Coin's AUTO mode instead of a display list. Measured on an RTX 3050: a display list of a 2 M-triangle part is drawn 3-4 times slower than the VBO path, its first frame compiles for a second, and every highlight on it recompiles it - and Coin recompiles the list whenever the part is highlighted or selected (0.1-0.25 ms per 1000 triangles) - while what the list saves, the traversal of the root, is the same ~0.07 ms per frame whatever its size. 100 000 is where a recompile still fits in a frame. 0 = no limit.</string>
+          </property>
+          <property name="specialValueText">
+           <string>no limit</string>
+          </property>
+          <property name="suffix">
+           <string> triangles</string>
+          </property>
+          <property name="minimum">
+           <number>0</number>
+          </property>
+          <property name="maximum">
+           <number>100000000</number>
+          </property>
+          <property name="singleStep">
+           <number>50000</number>
+          </property>
+          <property name="value">
+           <number>100000</number>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <spacer name="renderCacheLimitSpacer">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="HoverGate">
+        <property name="toolTip">
+         <string>On a heavy scene the part under the cursor is highlighted once the cursor rests (about 70 ms), not on every motion, and nothing is highlighted while a mouse button is held. FreeCAD's pick walks every triangle of the part under the cursor: on a 2 M-triangle part it costs 30-600 ms per mouse move (measured), which is the jerk felt while approaching it or starting to orbit. Small documents keep their instant highlight: the gate only holds moves when the last pick was expensive or the scene is large.</string>
+        </property>
+        <property name="text">
+         <string>Highlight where the cursor rests, not on every move over heavy parts</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="SectionCaps">
+        <property name="toolTip">
+         <string>The Section command caps the cut with real section faces and hatches them, instead of leaving it hollow as FreeCAD's own clipping does. The faces are built in a background process when the plane stops moving, only for the parts the plane crosses, and only for as long as the budget below allows; parts it does not reach stay hollow.</string>
+        </property>
+        <property name="text">
+         <string>Cap and hatch the cut in Section</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="sectionHatchLayout">
+        <item>
+         <widget class="QLabel" name="labelSectionHatch">
+          <property name="text">
+           <string>Section hatch: spacing on screen and darkness</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QDoubleSpinBox" name="SectionHatchSpacingPx">
+          <property name="toolTip">
+           <string>Pixels between hatch lines on the screen. The hatch is drawn in screen pixels, so it keeps this spacing at every zoom; a part next to another may get 0.8 or 1.25 times it, to tell them apart.</string>
+          </property>
+          <property name="suffix">
+           <string> px</string>
+          </property>
+          <property name="decimals">
+           <number>1</number>
+          </property>
+          <property name="singleStep">
+           <double>0.5</double>
+          </property>
+          <property name="minimum">
+           <double>3.0</double>
+          </property>
+          <property name="maximum">
+           <double>60.0</double>
+          </property>
+          <property name="value">
+           <double>11.3</double>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QDoubleSpinBox" name="SectionHatchDarkness">
+          <property name="toolTip">
+           <string>How dark a hatch line is against its cut face: 0 is black, 1 leaves no line at all. The default 0.15 measures 5.3:1 on the rendered pixels.</string>
+          </property>
+          <property name="decimals">
+           <number>2</number>
+          </property>
+          <property name="minimum">
+           <double>0.0</double>
+          </property>
+          <property name="maximum">
+           <double>0.9</double>
+          </property>
+          <property name="singleStep">
+           <double>0.05</double>
+          </property>
+          <property name="value">
+           <double>0.15</double>
+          </property>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="SectionCapOutline">
+        <property name="toolTip">
+         <string>Draw the contour of every cut face with a heavier line, the way a section drawing does. It is what tells one part's cut from the next at a glance.</string>
+        </property>
+        <property name="text">
+         <string>Outline the cut faces</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="sectionBudgetLayout">
+        <item>
+         <widget class="QLabel" name="labelSectionBudget">
+          <property name="text">
+           <string>Time the section caps may take</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QDoubleSpinBox" name="SectionCapBudget">
+          <property name="toolTip">
+           <string>The cap pass runs in its own process and is stopped when this runs out. On a large assembly one part alone can need more than a minute inside a single boolean, so this is what keeps the view responsive.</string>
+          </property>
+          <property name="suffix">
+           <string> s</string>
+          </property>
+          <property name="decimals">
+           <number>0</number>
+          </property>
+          <property name="minimum">
+           <double>1.0</double>
+          </property>
+          <property name="maximum">
+           <double>600.0</double>
+          </property>
+          <property name="value">
+           <double>20.0</double>
+          </property>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="orbitGestureLayout">
+        <item>
+         <widget class="QLabel" name="labelOrbitGesture">
+          <property name="text">
+           <string>Orbit gesture</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QComboBox" name="OrbitGesture">
+          <property name="toolTip">
+           <string>Which mouse gesture HybridDesign's own orbit takes. Everything it does not take is left to the navigation style you chose.</string>
+          </property>
+          <item>
+           <property name="text">
+            <string>Shift + middle button</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>Middle button</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>Alt + left button</string>
+           </property>
+          </item>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="OrbitLevelHorizon">
+        <property name="toolTip">
+         <string>A view that is already rolled - the NaviCube leaves the horizon up to 35 degrees off and FreeCAD's own orbit never takes that out - is levelled again while you orbit, a little per mouse move so it does not jump. The Level Horizon button (Shift+H) does the same in one press.</string>
+        </property>
+        <property name="text">
+         <string>Level a rolled horizon while orbiting</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="HDOrbit">
+        <property name="toolTip">
+         <string>Shift and the middle mouse button orbit around the point under the cursor (the centre of what is visible when the cursor is over empty background), turning about the vertical axis so the horizon stays level and the view never goes upside down. Everything else - panning on the middle button, the wheel, selection - stays with the navigation style you chose.</string>
+        </property>
+        <property name="text">
+         <string>Orbit around the point under the cursor, horizon level</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="ZoomClamp">
+        <property name="toolTip">
+         <string>The mouse wheel stops at the edge of the model instead of flying far out of the scene, and stops before the view is inside a single feature. The limits come from what the view shows (8 times its bounding-box diagonal out, a ten-thousandth of it in), so they follow the model; zooming at the cursor and View Fit work exactly as before, and View Fit is always reachable.</string>
+        </property>
+        <property name="text">
+         <string>Limit how far the wheel can zoom</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="groupImports">
+     <property name="title">
+      <string>Imported parts</string>
+     </property>
+     <layout class="QGridLayout" name="importsLayout">
+      <item row="0" column="0" colspan="3">
+       <widget class="Gui::PrefCheckBox" name="ImportAsBodies">
+        <property name="toolTip">
+         <string>Every imported part becomes a healed HybridDesign body in its own component, in the same undo step as the import, so every body operation works on it in both directions. Untick it to keep FreeCAD's plain imported shapes.</string>
+        </property>
+        <property name="text">
+         <string>Turn imported STEP, IGES and BREP parts into bodies</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>ImportAsBodies</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="1" column="0" colspan="3">
+       <widget class="QCheckBox" name="ImportUseFreeCADMesh">
+        <property name="toolTip">
+         <string>Imported parts get the display settings of FreeCAD's own Part preferences (Preferences &gt; Part/Part Design &gt; Shape view) instead of the values below.</string>
+        </property>
+        <property name="text">
+         <string>Use FreeCAD's own mesh settings</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="0">
+       <widget class="QLabel" name="labelAngular">
+        <property name="text">
+         <string>Display angular deflection</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="1">
+       <widget class="QSlider" name="ImportAngularDeflectionSlider">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="toolTip">
+         <string>Smaller is smoother and slower to display. FreeCAD's default is 28.5 degrees.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="2" column="2">
+       <widget class="QDoubleSpinBox" name="ImportAngularDeflection">
+        <property name="suffix">
+         <string> °</string>
+        </property>
+        <property name="decimals">
+         <number>1</number>
+        </property>
+        <property name="minimum">
+         <double>1.000000000000000</double>
+        </property>
+        <property name="maximum">
+         <double>180.000000000000000</double>
+        </property>
+        <property name="singleStep">
+         <double>0.500000000000000</double>
+        </property>
+        <property name="value">
+         <double>15.000000000000000</double>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="0">
+       <widget class="QLabel" name="labelDeviation">
+        <property name="text">
+         <string>Display deviation</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="1">
+       <widget class="QSlider" name="ImportDeviationSlider">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="toolTip">
+         <string>Smaller is closer to the true surface and slower to display. The slider is logarithmic.</string>
+        </property>
+       </widget>
+      </item>
+      <item row="3" column="2">
+       <widget class="QDoubleSpinBox" name="ImportDeviation">
+        <property name="decimals">
+         <number>2</number>
+        </property>
+        <property name="minimum">
+         <double>0.010000000000000</double>
+        </property>
+        <property name="maximum">
+         <double>100.000000000000000</double>
+        </property>
+        <property name="singleStep">
+         <double>0.050000000000000</double>
+        </property>
+        <property name="value">
+         <double>0.500000000000000</double>
+        </property>
+       </widget>
+      </item>
+      <item row="4" column="0" colspan="3">
+       <widget class="QLabel" name="ImportHint">
+        <property name="text">
+         <string>Changes only the on-screen mesh of newly imported parts, never their geometry.</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="0" colspan="3">
+       <widget class="QCheckBox" name="ImportDedup">
+        <property name="toolTip">
+         <string>A part that repeats in an imported file (the same design at another place) becomes a link to the body of its first copy: one shape, one display mesh, one place in the file. Nothing is linked unless the geometry is proven the same within 0.000001 mm; Make Independent turns a copy back into its own body. Measured on a 208-part STEP: 2544 -&gt; 1014 objects, file 11.4 -&gt; 4.4 MB, save 9 -&gt; 4 s, reopen 4.9 -&gt; 1.4 s. On by default only on FreeCAD 26.3 with HybridDesign's TKBRep, where the search is native (a few seconds on that file). Elsewhere it runs in Python and makes the import itself slower (converting that file took 28 -&gt; 40 s on FreeCAD 1.1.1), so there it is off until you tick it.</string>
+        </property>
+        <property name="text">
+         <string>Link repeated parts of an import to one body</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="groupOpening">
+     <property name="title">
+      <string>Opening files</string>
+     </property>
+     <layout class="QVBoxLayout" name="openingLayout">
+      <item>
+       <widget class="QCheckBox" name="OpenProgressWindow">
+        <property name="toolTip">
+         <string>When opening an FCStd or importing a STEP/IGES file takes more than a second, a small window over FreeCAD shows what it is doing. It never takes focus.</string>
+        </property>
+        <property name="text">
+         <string>Show a progress window while a file opens or imports</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="groupSketch">
+     <property name="title">
+      <string>Sketches</string>
+     </property>
+     <layout class="QVBoxLayout" name="sketchLayout">
+      <item>
+       <widget class="Gui::PrefCheckBox" name="AutoHideSketch">
+        <property name="toolTip">
+         <string>A sketch that an extrude, a revolve or a loft has consumed is hidden, as Fusion hides it, instead of staying on top of the solid it made.</string>
+        </property>
+        <property name="text">
+         <string>Hide a sketch once it has been used</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>AutoHideSketch</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="AutoLookAtSketch">
+        <property name="toolTip">
+         <string>Turns the view onto the sketch plane on entering a sketch, the way Fusion does. Untick it to keep the camera where you left it.</string>
+        </property>
+        <property name="text">
+         <string>Look at the sketch plane when a sketch opens</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>AutoLookAtSketch</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="SketchConstructionStyle">
+        <property name="toolTip">
+         <string>Construction geometry - curves you build on that are never a contour and are never extruded - is drawn in its own colour, dashed and thinner than a real contour, instead of looking like ordinary geometry.</string>
+        </property>
+        <property name="text">
+         <string>Draw construction geometry as dashed reference lines</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>SketchConstructionStyle</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="RegionHighlight">
+        <property name="toolTip">
+         <string>Moving the cursor over a sketch lights up the closed area under it - the exact profile Extrude, Revolve or Pocket would take - and a picked area keeps its own colour. Untick it to leave the sketch as FreeCAD draws it.</string>
+        </property>
+        <property name="text">
+         <string>Highlight the sketch region under the cursor</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>RegionHighlight</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="ProjectFaceEdges">
+        <property name="toolTip">
+         <string>Create Sketch on a face links that face's edges - outline and holes - into the sketch as sketch curves that follow the face, as Fusion's 'Auto project edges on reference': lines can be constrained to them and the closed areas they make (a hole, the ring round a circle you draw) are profiles to extrude at once. Extruding the whole sketch still takes only what you drew.</string>
+        </property>
+        <property name="text">
+         <string>Bring a face's edges in as sketch curves</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>ProjectFaceEdges</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="groupTree">
+     <property name="title">
+      <string>Tree and layout</string>
+     </property>
+     <layout class="QVBoxLayout" name="treeLayout">
+      <item>
+       <widget class="Gui::PrefCheckBox" name="ReferenceHealthNotice">
+        <property name="toolTip">
+         <string>After an operation, say so in the status bar when a cross-body reference broke or something still needs recomputing, with Show and Repair. Untick it and the repairs stay in the HybridDesign menu (Modify) only.</string>
+        </property>
+        <property name="text">
+         <string>Say when an operation broke a reference, and offer the repair</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>ReferenceHealthNotice</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="DropKeepsWorldPosition">
+        <property name="toolTip">
+         <string>Dropping a body or a component into another container leaves it where it stands in the 3D view, adjusting its placement. Untick it to keep the local placement and let the part jump.</string>
+        </property>
+        <property name="text">
+         <string>A part dragged in the tree keeps its position in space</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>DropKeepsWorldPosition</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="LayoutGrid">
+        <property name="toolTip">
+         <string>Fusion's layout grid on z = 0 of every 3D view while HybridDesign is active, with a red X and a green Y axis and numbers in your unit schema. The same switch as the Layout Grid button.</string>
+        </property>
+        <property name="text">
+         <string>Layout grid on the ground plane</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>LayoutGrid</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="groupPerformance">
+     <property name="title">
+      <string>Performance</string>
+     </property>
+     <layout class="QVBoxLayout" name="performanceLayout">
+      <item>
+       <widget class="Gui::PrefCheckBox" name="MeasureType">
+        <property name="toolTip">
+         <string>HybridDesign adds its own measurement type to FreeCAD's Measure chooser: two picked vertices read out a distance with its X/Y/Z components instead of a position. Every stock measurement type is still there and still chosen as it always was. Untick it to leave FreeCAD's Measure exactly as it ships.</string>
+        </property>
+        <property name="text">
+         <string>Add HD's own measurement type to Measure</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>MeasureType</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="GpuBooleanPreview">
+        <property name="toolTip">
+         <string>While the Extrude panel is open with Cut, the parts are drawn already cut by the graphics card, and the cut follows Distance and the view at once. Nothing is written into the document: OK computes the exact result as always. Untick it to see the red tool shape instead, as before. It stays off by itself on a graphics driver without OpenGL 3.3.</string>
+        </property>
+        <property name="text">
+         <string>Show the cut result while Extrude is open (graphics card)</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>GpuBooleanPreview</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="ProgressiveDisplay">
+        <property name="toolTip">
+         <string>A heavy document is drawn from a coarser mesh first, so the whole assembly is on screen in seconds, and every part that was made coarse is meshed again at its own saved quality by a background process and swapped in as it is ready. The quality stored in the file is never changed. Untick it to mesh everything at full quality while the window waits, as FreeCAD does on its own.</string>
+        </property>
+        <property name="text">
+         <string>Draw heavy documents coarse first, refine in the background</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="DynamicDisplay">
+        <property name="toolTip">
+         <string>Every visible part is tessellated for its size on screen: the chord error stays under the pixel error below, so a small or far part gets few triangles and the part you zoom into gets a smooth surface. Refined when the camera has stood still for 0.3 s; cheap parts at once, heavy ones by the background display-mesh process. A linked part is meshed once, for its largest visible instance. Nothing is written into the model or the file; the Deviation and Angular Deflection of each part stay as they are. Untick it to draw every part at its own fixed quality, as FreeCAD does.</string>
+        </property>
+        <property name="text">
+         <string>Dynamic display: tessellate parts for their size on screen</string>
+        </property>
+        <property name="checked">
+         <bool>false</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="dynamicDisplayLayout">
+        <item>
+         <widget class="QLabel" name="labelDynamicDisplay">
+          <property name="text">
+           <string>Chord error on screen and triangles per part at most</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QDoubleSpinBox" name="DynamicDisplayPixelError">
+          <property name="toolTip">
+           <string>How far, in screen pixels, a triangle may lie from the true surface. 0.5 px is invisible; 1-2 px halves or quarters the triangles of curved parts.</string>
+          </property>
+          <property name="decimals">
+           <number>2</number>
+          </property>
+          <property name="minimum">
+           <double>0.100000000000000</double>
+          </property>
+          <property name="maximum">
+           <double>4.000000000000000</double>
+          </property>
+          <property name="singleStep">
+           <double>0.250000000000000</double>
+          </property>
+          <property name="value">
+           <double>0.500000000000000</double>
+          </property>
+          <property name="suffix">
+           <string> px</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QSpinBox" name="DynamicDisplayMaxTriangles">
+          <property name="toolTip">
+           <string>The most triangles dynamic display gives one part, however close you zoom: the safety net for memory and frame time.</string>
+          </property>
+          <property name="minimum">
+           <number>1000</number>
+          </property>
+          <property name="maximum">
+           <number>100000000</number>
+          </property>
+          <property name="singleStep">
+           <number>50000</number>
+          </property>
+          <property name="value">
+           <number>400000</number>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <spacer name="dynamicDisplaySpacer">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+          <property name="sizeHint" stdset="0">
+           <size>
+            <width>40</width>
+            <height>20</height>
+           </size>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="displayMeshCacheLayout">
+        <item>
+         <widget class="QCheckBox" name="DisplayMeshCache">
+        <property name="toolTip">
+         <string>Keeps the display mesh a background refinement has computed in a cache on disk, keyed by the shape and the quality it was meshed at, so the next open of the same part reads it instead of meshing it again. Delete the cache at any time: it holds nothing that is not recomputable.</string>
+        </property>
+        <property name="text">
+         <string>Keep refined display meshes on disk</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        </widget>
+        </item>
+        <item>
+         <widget class="QSpinBox" name="DisplayMeshCacheMB">
+          <property name="toolTip">
+           <string>How much disk the display-mesh cache may use. The least recently read meshes are thrown away first; nothing in the cache is unrecoverable.</string>
+          </property>
+          <property name="minimum">
+           <number>0</number>
+          </property>
+          <property name="maximum">
+           <number>102400</number>
+          </property>
+          <property name="singleStep">
+           <number>128</number>
+          </property>
+          <property name="suffix">
+           <string> MB</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <spacer name="displayMeshCacheSpacer">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+          <property name="sizeHint" stdset="0">
+           <size>
+            <width>40</width>
+            <height>20</height>
+           </size>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="progressiveLayout">
+        <item>
+         <widget class="QLabel" name="labelProgressive">
+          <property name="text">
+           <string>Coarse below: seconds per part and triangles per part</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QDoubleSpinBox" name="ProgressiveFirstPicture">
+          <property name="toolTip">
+           <string>A part whose display mesh is predicted to take longer than this is drawn coarse first.</string>
+          </property>
+          <property name="decimals">
+           <number>2</number>
+          </property>
+          <property name="minimum">
+           <double>0.020000000000000</double>
+          </property>
+          <property name="maximum">
+           <double>60.000000000000000</double>
+          </property>
+          <property name="singleStep">
+           <double>0.100000000000000</double>
+          </property>
+          <property name="suffix">
+           <string> s</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QSpinBox" name="ProgressiveTriangleBudget">
+          <property name="toolTip">
+           <string>A part whose display mesh is predicted to have more triangles than this is drawn coarse first, however fast it meshes.</string>
+          </property>
+          <property name="minimum">
+           <number>1000</number>
+          </property>
+          <property name="maximum">
+           <number>100000000</number>
+          </property>
+          <property name="singleStep">
+           <number>10000</number>
+          </property>
+         </widget>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="Gui::PrefCheckBox" name="BackgroundPull">
+        <property name="toolTip">
+         <string>A large Press Pull preview is computed by a private FreeCADCmd process, so FreeCAD's window keeps answering while it works. Untick it to do the work in FreeCAD itself - one process, but the window freezes for the length of the computation.</string>
+        </property>
+        <property name="text">
+         <string>Build Press Pull previews in a second process</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>BackgroundPull</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>Mod/HybridDesign</cstring>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <spacer name="verticalSpacer">
+     <property name="orientation">
+      <enum>Qt::Vertical</enum>
+     </property>
+     <property name="sizeHint" stdset="0">
+      <size>
+       <width>20</width>
+       <height>40</height>
+      </size>
+     </property>
+    </spacer>
+   </item>
+  </layout>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>Gui::PrefCheckBox</class>
+   <extends>QCheckBox</extends>
+   <header>Gui/PrefWidgets.h</header>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>

@@ -1,0 +1,43 @@
+HybridDesign, the module of HybridCAD
+Copyright (c) 2026 Ilia Sidorov (fozzfut). All rights reserved.
+
+I publish this code so that you can see how HybridCAD works. It is not open source.
+
+1. You may read the code. On GitHub you may also view and fork this repository, as GitHub's terms of service allow every
+   user, and only there.
+2. Without my written permission you may not use or run the code, copy it to other places, change it, pass it on, publish
+   it, sell it, or take parts of it into other products.
+3. Testers of the beta get their rights from the terms that come with the program, BETA-TERMS.md in the root of this
+   repository. Those terms are not changed by this file.
+4. Nothing here takes away a right that the law gives you.
+
+This licence covers the folder HybridDesign. The changes of FreeCAD, OndselSolver and Open CASCADE Technology in the
+folder patches are open, under the GNU LGPL 2.1.
+
+Parts made by others keep their own licences:
+- the font DejaVu Sans: Resources/fonts/LICENSE_DEJAVU.txt
+- the font of the drawings, made from OpenGost Type B: SIL Open Font License 1.1, hybriddesign/drawdocs/fonts/OFL.txt
+
+Ask me for permission here: https://iliasidorov.com/#contact
+
+THE CODE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. TO THE EXTENT THE LAW ALLOWS, I AM NOT
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE CODE OR ITS USE.
+
+
+HybridDesign, модуль программы HybridCAD
+© 2026 Илья Сидоров (fozzfut). Все права защищены.
+
+Я публикую этот код, чтобы было видно, как устроена HybridCAD. Это не открытый код.
+
+1. Код можно читать. На GitHub этот репозиторий можно ещё просматривать и копировать к себе (fork), как разрешают
+   каждому пользователю правила GitHub, и только там.
+2. Без моего письменного разрешения нельзя использовать и запускать код, копировать его в другие места, изменять,
+   передавать, публиковать, продавать и брать его части в другие продукты.
+3. Права тестеров беты описаны в условиях, которые идут вместе с программой: BETA-TERMS.ru.md в корне этого репозитория.
+   Этот файл их не меняет.
+4. Права, которые даёт вам закон, остаются у вас.
+
+Эта лицензия действует для папки HybridDesign. Изменения FreeCAD, OndselSolver и Open CASCADE Technology в папке patches
+открыты, их лицензия GNU LGPL 2.1.
+
+Попросить разрешение: https://iliasidorov.com/ru/#contact

@@ -1,0 +1,3699 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] Assembly: conflicts are told from redundancy, joints stay
+ where they were, motion links
+
+- A joint that could not be satisfied is a refusal with its name, not a
+  success; conflicting joints are told from redundant ones.
+- A solution does not depend on where the model stands, and a grounded
+  part that is moved carries its mechanism along.
+- Gears, belts, screws and racks keep their phase between solutions; a
+  rack can be reversed; joints can be linked (motion link).
+- A large step of a simulation is divided or refused instead of being
+  solved on the mirrored branch.
+- The Pin Slot joint exists in the solver but is not offered yet.
+- Needs the patch of OndselSolver.
+---
+ src/Mod/Assembly/App/AssemblyLink.cpp         |  104 +
+ src/Mod/Assembly/App/AssemblyLink.h           |    6 +
+ src/Mod/Assembly/App/AssemblyObject.cpp       | 1839 ++++++++++++++++-
+ src/Mod/Assembly/App/AssemblyObject.h         |  126 ++
+ src/Mod/Assembly/App/AssemblyObject.pyi       |   13 +
+ src/Mod/Assembly/App/AssemblyObjectPyImp.cpp  |   24 +
+ src/Mod/Assembly/App/AssemblyUtils.h          |    4 +
+ src/Mod/Assembly/CommandCreateJoint.py        |   91 +-
+ src/Mod/Assembly/Gui/Commands.cpp             |    6 +-
+ src/Mod/Assembly/Gui/Resources/Assembly.qrc   |    3 +
+ .../icons/Assembly_CreateJointMotionLink.svg  |   13 +
+ .../icons/Assembly_CreateJointPinSlot.svg     |    8 +
+ src/Mod/Assembly/Gui/ViewProviderAssembly.cpp |   31 +-
+ src/Mod/Assembly/InitGui.py                   |    4 +
+ src/Mod/Assembly/JointObject.py               |  525 ++++-
+ 15 files changed, 2737 insertions(+), 60 deletions(-)
+ create mode 100644 src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointMotionLink.svg
+ create mode 100644 src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointPinSlot.svg
+
+diff --git a/src/Mod/Assembly/App/AssemblyLink.cpp b/src/Mod/Assembly/App/AssemblyLink.cpp
+index c4b69bde0a2de7de469324910856f6c5d6b10ba8..8d5319d4041e95f11c00469c0b0eb2fd85383afb 100644
+--- a/src/Mod/Assembly/App/AssemblyLink.cpp
++++ b/src/Mod/Assembly/App/AssemblyLink.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2024 Ondsel <development@ondsel.com>                     *
+@@ -22,6 +23,7 @@
+  ***************************************************************************/
+ 
+ #include <cmath>
++#include <unordered_map>
+ #include <vector>
+ 
+ 
+@@ -624,6 +626,9 @@ void AssemblyLink::synchronizeJoints()
+         doc->removeObject(assemblyLinkJoints[i]->getNameInDocument());
+     }
+ 
++    // Source joint -> its copy in this sub-assembly (for the motion links, round 2 of issue 061).
++    std::unordered_map<App::DocumentObject*, App::DocumentObject*> jointCopies;
++
+     // We make sure the joints match.
+     for (size_t i = 0; i < assemblyJoints.size(); ++i) {
+         App::DocumentObject* joint = assemblyJoints[i];
+@@ -660,11 +665,22 @@ void AssemblyLink::synchronizeJoints()
+         copyPropertyIfDifferent<App::PropertyBool>(joint, lJoint, "EnableLengthMax");
+         copyPropertyIfDifferent<App::PropertyBool>(joint, lJoint, "EnableLengthMin");
+ 
++        // Rack and pinion direction (issue 060 round 2): a copy made before the property existed gets it now.
++        if (joint->getPropertyByName("ReverseDirection")) {
++            if (!lJoint->getPropertyByName("ReverseDirection")) {
++                lJoint->addDynamicProperty("App::PropertyBool", "ReverseDirection", "Joint");
++            }
++            copyPropertyIfDifferent<App::PropertyBool>(joint, lJoint, "ReverseDirection");
++        }
++
+         // The reference needs to be handled specifically
+         handleJointReference(joint, lJoint, "Reference1");
+         handleJointReference(joint, lJoint, "Reference2");
++        jointCopies[joint] = lJoint;
+     }
+ 
++    synchronizeCouplings(jGroup, jointCopies);
++
+     assemblyLinkJoints = getJoints();
+ 
+     for (auto* joint : assemblyLinkJoints) {
+@@ -673,6 +689,94 @@ void AssemblyLink::synchronizeJoints()
+ }
+ 
+ 
++namespace
++{
++// A motion link (joint coupling, issue 061) of a Joints group: it couples two joints, it has no part references.
++bool isCouplingObject(App::DocumentObject* obj)
++{
++    return obj && obj->getPropertyByName<App::PropertyLink>("Joint1")
++        && obj->getPropertyByName<App::PropertyLink>("Joint2")
++        && obj->getPropertyByName<App::PropertyFloat>("Ratio");
++}
++
++std::vector<App::DocumentObject*> couplingsOf(JointGroup* group)
++{
++    std::vector<App::DocumentObject*> out;
++    if (group) {
++        for (auto* obj : group->getObjects()) {
++            if (isCouplingObject(obj)) {
++                out.push_back(obj);
++            }
++        }
++    }
++    return out;
++}
++}  // namespace
++
++void AssemblyLink::synchronizeCouplings(
++    JointGroup* jGroup,
++    const std::unordered_map<App::DocumentObject*, App::DocumentObject*>& jointCopies
++)
++{
++    // Issue 061 round 2: the motion links of the linked assembly are copied like its joints, onto the copies of the
++    // joints they couple, so that the parent assembly solves them (AssemblyObject::jointCouplings). Before, a
++    // flexible sub-assembly lost its motion links silently.
++    App::Document* doc = getDocument();
++    AssemblyObject* assembly = getLinkedAssembly();
++    if (!assembly || !jGroup) {
++        return;
++    }
++    std::vector<App::DocumentObject*> source = couplingsOf(assembly->getJointGroup());
++    std::vector<App::DocumentObject*> local = couplingsOf(jGroup);
++    for (size_t i = source.size(); i < local.size(); ++i) {
++        doc->removeObject(local[i]->getNameInDocument());
++    }
++    for (size_t i = 0; i < source.size(); ++i) {
++        App::DocumentObject* coupling = source[i];
++        App::DocumentObject* lCoupling = nullptr;
++        if (i < local.size()) {
++            lCoupling = local[i];
++        }
++        else {
++            auto ret = doc->copyObject({coupling});
++            if (ret.size() != 1) {
++                continue;
++            }
++            lCoupling = ret[0];
++            jGroup->addObject(lCoupling);
++        }
++        copyPropertyIfDifferent<App::PropertyFloat>(coupling, lCoupling, "Ratio");
++        copyPropertyIfDifferent<App::PropertyEnumeration>(coupling, lCoupling, "Coordinate1");
++        copyPropertyIfDifferent<App::PropertyEnumeration>(coupling, lCoupling, "Coordinate2");
++        bool suppressed = false;
++        if (auto* sp = freecad_cast<App::PropertyBool*>(coupling->getPropertyByName("Suppressed"))) {
++            suppressed = sp->getValue();
++        }
++        for (const char* name : {"Joint1", "Joint2"}) {
++            auto* src = freecad_cast<App::PropertyLink*>(coupling->getPropertyByName(name));
++            auto* dst = freecad_cast<App::PropertyLink*>(lCoupling->getPropertyByName(name));
++            if (!src || !dst) {
++                continue;
++            }
++            auto it = jointCopies.find(src->getValue());
++            App::DocumentObject* mapped = it != jointCopies.end() ? it->second : nullptr;
++            if (!mapped) {
++                // the coupled joint is suppressed (not copied): the link is off with it
++                suppressed = true;
++            }
++            if (dst->getValue() != mapped) {
++                dst->setValue(mapped);
++            }
++        }
++        if (auto* dp = freecad_cast<App::PropertyBool*>(lCoupling->getPropertyByName("Suppressed"))) {
++            if (dp->getValue() != suppressed) {
++                dp->setValue(suppressed);
++            }
++        }
++        lCoupling->purgeTouched();
++    }
++}
++
+ void AssemblyLink::handleJointReference(
+     App::DocumentObject* joint,
+     App::DocumentObject* lJoint,
+diff --git a/src/Mod/Assembly/App/AssemblyLink.h b/src/Mod/Assembly/App/AssemblyLink.h
+index 9309b26e5bff040db688b55395ce9df90fe1b591..e0dc307175102afabce28ac9bb07febe9f2a49e7 100644
+--- a/src/Mod/Assembly/App/AssemblyLink.h
++++ b/src/Mod/Assembly/App/AssemblyLink.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2024 Ondsel <development@ondsel.com>                     *
+@@ -75,6 +76,11 @@ public:
+ 
+     void synchronizeComponents();
+     void synchronizeJoints();
++    // Issue 061 round 2: motion links of the linked assembly, re-pointed at the copies of their joints.
++    void synchronizeCouplings(
++        JointGroup* jGroup,
++        const std::unordered_map<App::DocumentObject*, App::DocumentObject*>& jointCopies
++    );
+     void handleJointReference(
+         App::DocumentObject* joint,
+         App::DocumentObject* lJoint,
+diff --git a/src/Mod/Assembly/App/AssemblyObject.cpp b/src/Mod/Assembly/App/AssemblyObject.cpp
+index c40e895b9fffaa12b8a4547b5118dfeeca548e9a..b8f94cbdf9bfc63955a0d403e05e74886f04493d 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.cpp
++++ b/src/Mod/Assembly/App/AssemblyObject.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -22,6 +23,25 @@
+  ***************************************************************************/
+ 
+ #include <boost/core/ignore_unused.hpp>
++#include <BRep_Tool.hxx>
++#include <BRepAdaptor_Curve.hxx>
++#include <BRepAdaptor_Surface.hxx>
++#include <BRepBuilderAPI_MakeFace.hxx>
++#include <BRepClass_FaceClassifier.hxx>
++#include <BRepGProp.hxx>
++#include <BRepTools.hxx>
++#include <BRepTools_WireExplorer.hxx>
++#include <GProp_GProps.hxx>
++#include <Precision.hxx>
++#include <TopExp.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Edge.hxx>
++#include <TopoDS_Face.hxx>
++#include <TopoDS_Vertex.hxx>
++#include <TopoDS_Wire.hxx>
++#include <gp_Pln.hxx>
+ #include <algorithm>
+ #include <cmath>
+ #include <algorithm>
+@@ -29,6 +49,9 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <ranges>
++#include <cstdint>
++#include <limits>
++#include <cstdio>
+ 
+ 
+ #include <App/Application.h>
+@@ -45,13 +68,17 @@
+ #include <Base/Interpreter.h>
+ 
+ #include <Mod/Part/App/TopoShape.h>
++#include <Mod/Part/App/PartFeature.h>
+ #include <Mod/Part/App/AttachExtension.h>
+ 
++#include <numbers>
++
+ #include <OndselSolver/CREATE.h>
+ #include <OndselSolver/ASMTSimulationParameters.h>
+ #include <OndselSolver/ASMTAssembly.h>
+ #include <OndselSolver/ASMTMarker.h>
+ #include <OndselSolver/ASMTPart.h>
++#include <OndselSolver/ASMTPrincipalMassMarker.h>
+ #include <OndselSolver/ASMTJoint.h>
+ #include <OndselSolver/ASMTAngleJoint.h>
+ #include <OndselSolver/ASMTFixedJoint.h>
+@@ -71,15 +98,21 @@
+ #include <OndselSolver/ASMTRackPinionJoint.h>
+ #include <OndselSolver/ASMTRotationLimit.h>
+ #include <OndselSolver/ASMTTranslationLimit.h>
++#include <OndselSolver/ASMTSpatialContainer.h>
++#include <OndselSolver/RedundantConstraint.h>
++#include <OndselSolver/System.h>
++#include <OndselSolver/SystemSolver.h>
+ #include <OndselSolver/ASMTRotationalMotion.h>
+ #include <OndselSolver/ASMTTranslationalMotion.h>
+ #include <OndselSolver/ASMTGeneralMotion.h>
+ #include <OndselSolver/ASMTScrewJoint.h>
++#include <OndselSolver/ASMTCouplingJoint.h>
+ #include <OndselSolver/ASMTSphSphJoint.h>
+ #include <OndselSolver/ASMTTime.h>
+ #include <OndselSolver/ASMTConstantGravity.h>
+ #include <OndselSolver/ExternalSystem.h>
+ #include <OndselSolver/enum.h>
++#include <OndselSolver/PosICNewtonRaphson.h>
+ 
+ #include "AssemblyLink.h"
+ #include "AssemblyObject.h"
+@@ -142,6 +175,14 @@ bool axesAreCoaxial(const Base::Placement& plc1, const Base::Placement& plc2)
+     return delta.Cross(axis1).Length() <= Precision::Confusion();
+ }
+ 
++// Issue 061: a joint coupling (motion link) object of the Joints group.
++bool isCouplingObject(App::DocumentObject* obj)
++{
++    return obj && obj->getPropertyByName<App::PropertyLink>("Joint1")
++        && obj->getPropertyByName<App::PropertyLink>("Joint2")
++        && obj->getPropertyByName<App::PropertyFloat>("Ratio");
++}
++
+ bool gearJointNeedsCarrierMarker(App::DocumentObject* joint)
+ {
+     const auto plc1 = getJointSideGlobalPlacement(joint, "Reference1", "Placement1");
+@@ -210,7 +251,8 @@ bool findRotationCarrierForGearSide(
+     return foundCarrier && !ambiguousCarrier;
+ }
+ 
+-void setGearJointCarrierMarkerIfAvailable(
++// Returns the carrier joint used (nullptr when none): its definition is part of the gear's phase fingerprint.
++App::DocumentObject* setGearJointCarrierMarkerIfAvailable(
+     AssemblyObject* assembly,
+     App::DocumentObject* joint,
+     const std::shared_ptr<ASMTJoint>& mbdJoint
+@@ -218,7 +260,7 @@ void setGearJointCarrierMarkerIfAvailable(
+ {
+     auto gearJoint = std::dynamic_pointer_cast<ASMTGearJoint>(mbdJoint);
+     if (!gearJoint) {
+-        return;
++        return nullptr;
+     }
+ 
+     RotationJointSide side1;
+@@ -228,14 +270,14 @@ void setGearJointCarrierMarkerIfAvailable(
+     const bool hasCarrier2
+         = findRotationCarrierForGearSide(assembly, joint, "Reference2", "Placement2", side2);
+     if (!hasCarrier1 || !hasCarrier2) {
+-        return;
++        return nullptr;
+     }
+ 
+     auto* carrierPart1 = getMovingPartFromRef(side1.joint, side1.carrierRefName);
+     auto* carrierPart2 = getMovingPartFromRef(side2.joint, side2.carrierRefName);
+     if (!carrierPart1 || !carrierPart2
+         || assembly->getMbDPart(carrierPart1) != assembly->getMbDPart(carrierPart2)) {
+-        return;
++        return nullptr;
+     }
+ 
+     const std::string carrierMarkerName = joint->getFullName() + "-Carrier";
+@@ -247,7 +289,9 @@ void setGearJointCarrierMarkerIfAvailable(
+     );
+     if (!fullMarkerNameK.empty()) {
+         gearJoint->setMarkerK(fullMarkerNameK);
++        return side1.joint;
+     }
++    return nullptr;
+ }
+ 
+ }  // namespace
+@@ -310,20 +354,232 @@ void AssemblyObject::onChanged(const App::Property* prop)
+     App::Part::onChanged(prop);
+ }
+ 
++namespace
++{
++// Name prefix of the temporary fixing joints that hold the parts the user moved (issue 065).
++constexpr const char* anchorJointPrefix = "SolveAnchor:";
++// Round 6: steps of the drag pass (solveDragPass) and its result code "still moving at the step limit".
++constexpr int dragStepMax = 60;
++constexpr int dragUndecided = -7;
++// CPP-1f: an edit whose followers would have to turn beyond the Newton basin of their rows in every sub-step.
++constexpr int editOffBranch = -8;
++
++// x_c: root of tan x = 2x in (0, pi/2), the Newton basin of the model row sin x (OndselSolver QuasiIntegrator).
++double branchRotationLimit()
++{
++    static const double xc = [] {
++        double x = 1.2;
++        for (int i = 0; i < 60; i++) {
++            double c = std::cos(x);
++            double dx = (std::tan(x) - 2.0 * x) / (1.0 / (c * c) - 2.0);
++            x -= dx;
++            if (std::abs(dx) < 1.0e-15) {
++                break;
++            }
++        }
++        return x;
++    }();
++    return xc;
++}
++}  // namespace
++
+ int AssemblyObject::solve(bool enableRedo)
+ {
+     // updateSolveStatus() solves on demand; suppress that while a solve is running.
+     Base::StateLocker lock(solveInProgress);
++    pendingPhaseStates.clear();
+ 
+     ensureIdentityPlacements();
+ 
+     syncGroundedJoints();
+ 
+-    mbdAssembly = makeMbdAssembly();
+-    objectPartMap.clear();
+     rebuildRigidClusters();
+     syncActiveRigidGroupPlacements();
++
++    // Issue 065: a part the user placed since the last solve (Property editor, a Move tool, an expression, a macro)
++    // is where the user wants it. First solve with those parts held; the joints then carry every part attached to
++    // them, as a drag does. Only when that is impossible (the move leaves the free DoF of the part, or the joints
++    // conflict) the parts are solved from the user's placements as before.
++    // Every placement a pass writes is journaled with its value before this solve, so that a failed solve leaves
++    // the document exactly as the user left it, including nested parts a trial pass moved.
++    placementJournal.clear();
++    journalActive = true;
++    struct JournalOff
++    {
++        AssemblyObject* self;
++        ~JournalOff()
++        {
++            self->journalActive = false;
++            self->placementJournal.clear();
++        }
++    } journalOff {this};
++    // The reference of "moved since the last solve" is changed by carryWithMovedGroundedParts; a solve that fails
++    // keeps the old one (and the journal restores the placements).
++    struct ReferenceKeeper
++    {
++        AssemblyObject* self;
++        std::unordered_map<std::string, Base::Placement> saved;
++        bool keep {false};
++        ~ReferenceKeeper()
++        {
++            if (!keep) {
++                self->lastSolvedPlacements = std::move(saved);
++            }
++        }
++    } referenceKeeper {this, lastSolvedPlacements};
++    solveStartReference = referenceKeeper.saved;
++    carriedPlacements.clear();
++    carryWithMovedGroundedParts();
++    std::vector<App::DocumentObject*> moved = getPartsMovedSinceLastSolve();
++    // Round 4 (MAJOR 1 of the r3 review): the carry is part of the state every pass of this solve starts from. A
++    // fallback pass goes back to the user's placements WITH the carried parts carried (the journal keeps its
++    // entries: their values from before this solve); only a failed solve goes back to the journal's values, which
++    // undoes the carry too (the old reference is kept by referenceKeeper).
++    auto restoreUserPlacements = [&]() {
++        for (auto& [obj, plc] : placementJournal) {
++            auto carried = carriedPlacements.find(obj);
++            const Base::Placement& start = carried != carriedPlacements.end() ? carried->second : plc;
++            auto* prop = obj->getPlacementProperty();
++            if (prop && !prop->getValue().isSame(start)) {
++                prop->setValue(start);
++                obj->purgeTouched();
++            }
++        }
++    };
++    auto restoreBeforeSolve = [&]() {
++        for (auto& [obj, plc] : placementJournal) {
++            auto* prop = obj->getPlacementProperty();
++            if (prop && !prop->getValue().isSame(plc)) {
++                prop->setValue(plc);
++                obj->purgeTouched();
++            }
++        }
++        placementJournal.clear();
++    };
++
++    bool saveUndo = enableRedo;
++    bool anchored = false;
++    bool editUndecided = false;
++    if (!moved.empty()) {
++        // 1. The moved parts start at their last solved placement and are carried to the user's placement by
++        //    temporary fixing joints; everything jointed to them follows, transmissions keep their phase (060).
++        int rcTrial = solveAnchoredFromLastSolve(makeAnchorSpecs(moved, true), saveUndo);
++        if (rcTrial == -6 || rcTrial == editOffBranch) {
++            restoreBeforeSolve();
++            return rcTrial;
++        }
++        if (rcTrial == -1) {
++            // 2. Not reached from the last solved state: the same from the user's placements (the joints take
++            //    their constants from there). A conflict (-3) is not retried: the anchors are the same constraints.
++            restoreUserPlacements();
++            rcTrial = solvePass(makeAnchorSpecs(moved, false), {}, saveUndo, true, false);
++        }
++        if (rcTrial != 0) {
++            // 3. The move leaves the free DoF of the moved part(s): they go to the nearest placement the joints
++            //    allow (repeated drag steps to the user's placement), the joints carry the rest.
++            restoreUserPlacements();
++            rcTrial = solveDragPass(moved);
++            editUndecided = rcTrial == dragUndecided;
++            if (rcTrial == 0) {
++                // The drag model has no anchors and its steps enforced the limits: it is the final model (its
++                // status is the plain one); no further pass is needed.
++                redrawJointPlacements(getJoints());
++                updateSolveStatus();
++                recordSolvedPlacements();
++                referenceKeeper.keep = true;
++                return lastMalformedJoints.empty() ? 0 : -5;
++            }
++        }
++        if (rcTrial == 0) {
++            anchored = true;
++            saveUndo = false;  // the undo copy of the user's placements is taken
++        }
++        else {
++            restoreUserPlacements();
++            FC_LOG("Assembly: the moved part(s) cannot be brought to their placement; solving from the current "
++                   "placements.");
++        }
++    }
++
++    // The final pass has no anchors: it enforces the joint limits (062; after an edit the moved parts keep their
++    // position with the drag weight, so a moved cluster stops at its limit as a whole) and its model is the one
++    // the solver status (DoF, conflicting / redundant joints) is read from, never one with temporary anchors.
++    // Round 6 (065 follow-up): the anchored passes failed and the drag pass used all its steps while still moving
++    // toward the edit (undecided: a four-bar edited out of its flat toggle configuration moves out of the
++    // singularity slowly). The final pass then starts from the user's placements without anchors; a result that
++    // pulls a moved part back (the loop closes with the crank back at 0) is not the edit, and returning it as success
++    // would drop the user's edit silently. Such a solve fails (-1) and the journal restores the user's placements.
++    // A drag that STALLED (it reached the nearest placement the joints allow, e.g. a door tilted off its hinge axis)
++    // is decided: the free solve snaps the part back onto its joints as before.
++    std::vector<std::pair<App::DocumentObject*, Base::Placement>> editTargets;
++    if (!anchored && editUndecided) {
++        for (auto* part : moved) {
++            if (auto* prop = part ? part->getPlacementProperty() : nullptr) {
++                editTargets.emplace_back(part, prop->getValue());
++            }
++        }
++    }
++    int rc = solvePass({}, anchored ? moved : std::vector<App::DocumentObject*> {}, saveUndo);
++    if (rc == -6) {
++        restoreBeforeSolve();
++        return -6;
++    }
++    if (rc == 0) {
++        for (auto& [part, target] : editTargets) {
++            auto* prop = part->getPlacementProperty();
++            if (!prop) {
++                continue;
++            }
++            const Base::Placement now = prop->getValue();
++            // Tolerances of the solver's row check (CPP-1 round 2): 1e-6 length unit; the turn is judged by the
++            // same 1e-6 unit over 100 units of lever (1e-8 rad): an edit is kept up to rounding or it is lost.
++            double dPos = (now.getPosition() - target.getPosition()).Length();
++            Base::Vector3d axis;
++            double angle = 0.0;
++            (target.getRotation().inverse() * now.getRotation()).getRawValue(axis, angle);
++            angle = std::abs(std::remainder(angle, 2.0 * std::numbers::pi));
++            if (dPos > 1.0e-6 || angle > 1.0e-8) {
++                FC_LOG("Assembly: the edit of " << part->getFullName()
++                                                << " cannot be applied (the solve moves it back by " << dPos
++                                                << " / " << angle << " rad); solve failed.");
++                rc = -1;
++                break;
++            }
++        }
++    }
++    if (rc != 0) {
++        restoreBeforeSolve();  // a failed solve moves nothing (the carry included)
++    }
++
++    updateSolveStatus();
++
++    if (rc == 0) {
++        recordSolvedPlacements();
++        referenceKeeper.keep = true;
++        if (!lastMalformedJoints.empty()) {
++            rc = -5;
++        }
++    }
++    return rc;
++}
++
++int AssemblyObject::solvePass(
++    const std::vector<AnchorSpec>& anchors,
++    const std::vector<App::DocumentObject*>& limitDragParts,
++    bool saveUndo,
++    bool trial,
++    bool withLimits
++)
++{
++    Base::StateLocker quiet(quietPass, trial);
++    lastOppositeBranchJoints.clear();
++    mbdAssembly = makeMbdAssembly();
++    // A trial pass has a fallback: no witness retry (063) - a conflict ends it at once.
++    mbdAssembly->witnessRetry = !trial;
++    objectPartMap.clear();
+     motions.clear();
++    simulationLimits.clear();
++    collectMalformedJoints();
+ 
+     auto groundedObjs = fixGroundedParts();
+     if (groundedObjs.empty()) {
+@@ -333,45 +589,762 @@ int AssemblyObject::solve(bool enableRedo)
+ 
+     std::vector<App::DocumentObject*> joints = getJoints();
+ 
++    std::vector<const AnchorSpec*> anchored;
++    if (!anchors.empty()) {
++        auto connected = partsConnectedTo(groundedObjs, joints);
++        for (const auto& spec : anchors) {
++            App::DocumentObject* part = spec.part;
++            if (!part || groundedObjs.contains(part) || !connected.contains(part)) {
++                continue;
++            }
++            Base::Placement plc = spec.target;
++            std::string name = std::string(anchorJointPrefix) + part->getFullName();
++            fixGroundedPart(part, plc, name);
++            groundedObjs.insert(part);
++            anchored.push_back(&spec);
++        }
++    }
++
+     removeUnconnectedJoints(joints, groundedObjs);
+ 
+     jointParts(joints);
+ 
+-    if (enableRedo) {
++    // The markers are local to their part, so moving the start of a part leaves the joints as they are. The
++    // transmissions (rack and pinion, gear, screw, belt) and the angle branches take their constants from this
++    // start, the last consistent state, and the anchor carries the part to its target.
++    for (const auto* spec : anchored) {
++        auto it = objectPartMap.find(spec->part);
++        if (!spec->hasStart || it == objectPartMap.end() || !it->second.part
++            || !it->second.offsetPlc.isIdentity()) {
++            continue;
++        }
++        const Base::Placement& start = spec->start;
++        Base::Vector3d pos = start.getPosition();
++        it->second.part->setPosition3D(pos.x, pos.y, pos.z);
++        Base::Matrix4D mat;
++        start.getRotation().getValue(mat);
++        Base::Vector3d r0 = mat.getRow(0);
++        Base::Vector3d r1 = mat.getRow(1);
++        Base::Vector3d r2 = mat.getRow(2);
++        it->second.part->setRotationMatrix(r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, r2.x, r2.y, r2.z);
++    }
++
++    if (saveUndo) {
+         savePlacementsForUndo();
+     }
+ 
++    // Round 3: the solver works about reference points near the model (independent of where it sits).
++    conditionSolverModel();
++    FC_LOG("Assembly: solver frame shift " << solverShift().x << " " << solverShift().y << " " << solverShift().z);
++
+     try {
+         mbdAssembly->runPreDrag();
++        if (withLimits && !mbdAssembly->limits->empty()) {
++            auto dragParts = std::make_shared<std::vector<std::shared_ptr<ASMTPart>>>();
++            std::unordered_set<ASMTPart*> seen;
++            for (auto* obj : limitDragParts) {
++                auto it = objectPartMap.find(obj);
++                if (it != objectPartMap.end() && it->second.part
++                    && seen.insert(it->second.part.get()).second) {
++                    dragParts->push_back(it->second.part);
++                }
++            }
++            mbdAssembly->runPosICLimits(dragParts);
++        }
+         lastSolverStatus = 0;
+     }
+-    catch (const std::exception& e) {
++    catch (const MbD::OppositeSpinBranchError& e) {
++        // CPP-1d (class 063): the solver found no placement with these spin-locked joints (Fixed, Slider) on their
++        // own branch - every row holds only with their frames turned 180 deg about the joint axis. That is not the
++        // joint: the solve is refused and the joints are listed as conflicting (a trial pass fails like an anchor
++        // that missed its target).
++        lastOppositeBranchJoints = e.jointNames;
++        if (trial) {
++            FC_LOG("Solve trial failed: " << e.what());
++            lastSolverStatus = -1;
++            return -1;
++        }
+         FC_ERR("Solve failed: " << e.what());
++        lastSolverStatus = -3;
++        return -3;
++    }
++    catch (const std::exception& e) {
++        // A trial pass (moved parts held or dragged, issue 065) may fail; the pass that follows reports.
++        if (trial) {
++            FC_LOG("Solve trial failed: " << e.what());
++        }
++        else {
++            FC_ERR("Solve failed: " << e.what());
++        }
+         lastSolverStatus = -1;
+-        updateSolveStatus();
+         return -1;
+     }
+     catch (...) {
+-        FC_ERR("Solve failed: unhandled exception");
++        if (trial) {
++            FC_LOG("Solve trial failed: unhandled exception");
++        }
++        else {
++            FC_ERR("Solve failed: unhandled exception");
++        }
+         lastSolverStatus = -1;
+-        updateSolveStatus();
+         return -1;
+     }
+ 
++    // A fixing joint constrains direction cosines only: from a start far from its target (a large rotation) the
++    // solve can end on a spurious root, the part turned by 180 deg about a marker axis with every constraint
++    // satisfied. An anchored part must be exactly at its target, else the pass has failed. Round 3: the same for
++    // every grounded part - a solve that moved one did not satisfy its grounding (it is never written back).
++    {
++        const auto scale = MbD::RedundantConstraint::residualScale(*mbdAssembly->mbdSystem->parts);
++        auto offTarget = [&](App::DocumentObject* part, const Base::Placement& target) {
++            auto it = objectPartMap.find(part);
++            if (it == objectPartMap.end() || !it->second.part) {
++                return false;
++            }
++            // Compared at the body's reference point (the centre of its markers after conditionBodyFrames), not at
++            // its frame: a frame far from the geometry magnifies the rounding of the rotation.
++            Base::Placement got = getMbdPlacement(it->second.part);
++            Base::Placement want = target * it->second.offsetPlc.inverse();
++            const auto& cm = it->second.part->principalMassMarker->position3D;
++            Base::Vector3d ref(cm->at(0), cm->at(1), cm->at(2));
++            Base::Vector3d axis;
++            double angle = 0.0;
++            (got.getRotation() * want.getRotation().inverse()).getValue(axis, angle);
++            Base::Vector3d gotRef, wantRef;
++            got.multVec(ref, gotRef);
++            want.multVec(ref, wantRef);
++            return (gotRef - wantRef).Length() > scale.lengthTol
++                || std::abs(angle) > scale.angleTol;
++        };
++        for (const auto* spec : anchored) {
++            if (offTarget(spec->part, spec->target)) {
++                FC_LOG("Solve trial: anchored part " << spec->part->getFullName() << " not at its target");
++                lastSolverStatus = -1;
++                return -1;
++            }
++        }
++        for (auto* part : groundedObjs) {
++            if (!part || std::ranges::any_of(anchored, [&](const AnchorSpec* s) { return s->part == part; })) {
++                continue;
++            }
++            if (offTarget(part, getPlacementFromProp(part, "Placement"))) {
++                if (trial) {
++                    FC_LOG("Solve trial: grounded part " << part->getFullName() << " moved");
++                }
++                else {
++                    FC_ERR("Solve failed: grounded part " << part->getFullLabel() << " is not held");
++                }
++                lastSolverStatus = -1;
++                return -1;
++            }
++        }
++    }
++
++    // Issue 063: a constraint the solver removed as redundant must hold at the result; when it does not, the
++    // joints conflict and the result is not a solution of the assembly. Nothing is moved; the status names the
++    // conflicting joints.
++    if (hasUnsatisfiedConstraints()) {
++        lastSolverStatus = -3;
++        return -3;
++    }
++
++    // Issues 060/061: the next pass of this solve (a continuation sub-step builds a new model) continues from the
++    // phases of this one.
++    capturePhaseStates();
++
+     setNewPlacements();
+     updateRigidPlacementCache();
+ 
+     redrawJointPlacements(joints);
+ 
+-    updateSolveStatus();
++    return 0;
++}
+ 
++int AssemblyObject::solveDragPass(const std::vector<App::DocumentObject*>& moved)
++{
++    // Issue 065, last choice (constraint hierarchies: the user's placement is a strong preference, not a
++    // requirement): start from the last solved, consistent placements and drag the moved parts to the user's
++    // placements. Repeated drag steps toward the same target are a proximal iteration; each step shrinks the
++    // remaining offset of the moved part by the ratio of the weights. Round 2: the rotation of the moved parts gets
++    // the same (maximum) weight as their position, so the ratio is 1e-3 for all six DoF and a few steps converge
++    // (with the default rotation weight the rotational offset only halved per step: up to 60 steps).
++    // A moved member of a rigid cluster is dragged through the cluster's representative (the cache sync moved the
++    // whole cluster with it): the whole cluster restarts from its last solved placements.
++    std::vector<std::pair<App::DocumentObject*, Base::Placement>> targets;
++    std::vector<App::DocumentObject*> toReset;
++    std::unordered_set<App::DocumentObject*> seenObj;
++    for (auto* obj : moved) {
++        if (!obj) {
++            continue;
++        }
++        App::DocumentObject* dragObj = obj;
++        std::vector<App::DocumentObject*> group {obj};
++        if (auto* rep = getRigidRepresentative(obj)) {
++            dragObj = rep;
++            group = {rep};
++            if (const auto* members = getRigidMembers(rep)) {
++                group.insert(group.end(), members->begin(), members->end());
++            }
++        }
++        if (!seenObj.insert(dragObj).second) {
++            continue;
++        }
++        auto* prop = dragObj->getPlacementProperty();
++        if (!prop) {
++            return -1;
++        }
++        targets.emplace_back(dragObj, prop->getValue());
++        for (auto* member : group) {
++            if (member) {
++                toReset.push_back(member);
++            }
++        }
++    }
++    for (auto* obj : toReset) {
++        Base::Placement last;
++        if (!obj->getPlacementProperty() || !lastSolvedPlacement(obj, last)) {
++            return -1;
++        }
++    }
++    for (auto* obj : toReset) {
++        auto* prop = obj->getPlacementProperty();
++        Base::Placement last;
++        lastSolvedPlacement(obj, last);
++        if (prop->getValue().isSame(last)) {
++            continue;
++        }
++        if (journalActive) {
++            placementJournal.try_emplace(obj, prop->getValue());
++        }
++        prop->setValue(last);
++        obj->purgeTouched();
++    }
++
++    // Not a trial: when the drag succeeds this model is the final one of the solve (its warnings are the solve's).
++    int rc = solvePass({}, {}, false, false);
++    if (rc != 0) {
++        return rc;
++    }
++
++    auto dragParts = std::make_shared<std::vector<std::shared_ptr<ASMTPart>>>();
++    std::vector<std::pair<std::shared_ptr<ASMTPart>, Base::Placement>> dragTargets;
++    std::unordered_set<ASMTPart*> seen;
++    for (auto& [obj, plc] : targets) {
++        auto it = objectPartMap.find(obj);
++        if (it == objectPartMap.end() || !it->second.part || !seen.insert(it->second.part.get()).second) {
++            continue;
++        }
++        Base::Placement partPlc = plc;
++        if (!it->second.offsetPlc.isIdentity()) {
++            partPlc = partPlc * it->second.offsetPlc.inverse();
++        }
++        dragParts->push_back(it->second.part);
++        dragTargets.emplace_back(it->second.part, partPlc);
++    }
++    if (dragParts->empty()) {
++        return -1;
++    }
++
++    const double scale = solverLengthScale();
++    const double tol = 1.0e-10 * scale;
++    std::vector<Base::Placement> lastResult(dragTargets.size());
++    int steps = 0;
++    double change = 0.0;
++    try {
++        mbdAssembly->setDragRotationWeight(1.0e6);
++        for (int iter = 0; iter < dragStepMax; iter++) {
++            for (auto& [mbdPart, plc] : dragTargets) {
++                Base::Vector3d pos = plc.getPosition() - solverShift();
++                mbdPart->updateMbDFromPosition3D(
++                    std::make_shared<FullColumn<double>>(ListD {pos.x, pos.y, pos.z})
++                );
++                Base::Matrix4D mat;
++                plc.getRotation().getValue(mat);
++                Base::Vector3d r0 = mat.getRow(0);
++                Base::Vector3d r1 = mat.getRow(1);
++                Base::Vector3d r2 = mat.getRow(2);
++                mbdPart->updateMbDFromRotationMatrix(r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, r2.x, r2.y, r2.z);
++            }
++            mbdAssembly->runDragStep(dragParts);
++            steps++;
++            change = 0.0;
++            for (size_t i = 0; i < dragTargets.size(); i++) {
++                Base::Placement now = getMbdPlacement(dragTargets[i].first);
++                if (iter > 0) {
++                    Base::Vector3d axis;
++                    double angle = 0.0;
++                    (now.getRotation() * lastResult[i].getRotation().inverse()).getValue(axis, angle);
++                    change = std::max({change, (now.getPosition() - lastResult[i].getPosition()).Length(),
++                                       std::abs(angle) * scale});
++                }
++                lastResult[i] = now;
++            }
++            if (iter > 0 && change < tol) {
++                break;
++            }
++        }
++    }
++    catch (...) {
++        return -1;
++    }
++    FC_LOG("Assembly: drag to the edited placement: " << steps << " steps, last change " << change);
++
++    if (hasUnsatisfiedConstraints()) {
++        // Round 6: a drag that used all its steps while still moving toward the target has neither reached the
++        // edit nor shown that the edit leaves the joints (a stall does); the caller must not replace the edit by a
++        // free solve that pulls the part back.
++        return (steps >= dragStepMax && !(change < tol)) ? dragUndecided : -3;
++    }
++    setNewPlacements();
++    updateRigidPlacementCache();
+     return 0;
+ }
+ 
++bool AssemblyObject::lastSolvedPlacement(App::DocumentObject* obj, Base::Placement& plc) const
++{
++    if (!obj || !obj->isAttachedToDocument()) {
++        return false;
++    }
++    auto it = lastSolvedPlacements.find(obj->getNameInDocument());
++    if (it == lastSolvedPlacements.end()) {
++        return false;
++    }
++    plc = it->second;
++    return true;
++}
++
++std::vector<AssemblyObject::AnchorSpec> AssemblyObject::makeAnchorSpecs(
++    const std::vector<App::DocumentObject*>& moved,
++    bool withStart
++)
++{
++    // One anchor per solver body: a moved member of a rigid cluster is held through the representative (the cache
++    // sync moved the whole cluster with it).
++    std::vector<AnchorSpec> specs;
++    std::unordered_set<App::DocumentObject*> done;
++    for (auto* obj : moved) {
++        App::DocumentObject* part = obj;
++        if (auto* rep = getRigidRepresentative(obj)) {
++            part = rep;
++        }
++        if (!part || !done.insert(part).second) {
++            continue;
++        }
++        AnchorSpec spec;
++        spec.part = part;
++        spec.target = getPlacementFromProp(part, "Placement");
++        spec.hasStart = withStart && lastSolvedPlacement(part, spec.start) && !spec.start.isSame(spec.target);
++        specs.push_back(spec);
++    }
++    return specs;
++}
++
++int AssemblyObject::solveAnchoredFromLastSolve(const std::vector<AnchorSpec>& specs, bool saveUndo)
++{
++    // Continuation from the last solved state to the user's placements (065/060). A fixing joint pulls its part
++    // to the target only from within about 90 deg (its spurious roots are 180 deg turns about a marker axis), so
++    // an edit that turns a part by more is split into k equal screw motions (Chasles: the rigid displacement from
++    // the last solved placement to the user's one is a rotation about an axis line plus a slide along it; each
++    // sub-step follows that screw, so a turn about a joint axis stays on the joint) of at most 45 deg (half the
++    // basin). Every sub-step starts from the consistent result of the previous one.
++    // CPP-1f: the same holds for the FOLLOWERS. A translation of a slider block turns the crank of a slider-crank
++    // by far more than the block moves, and a sign-free row (the spin lock, an unwrapped angle) has its spurious
++    // root at a half turn: the result is a valid assembly on the mirror branch (rc 0, the crank on the other side).
++    // Every sub-step is therefore certified after it is solved: no joint may change its relative rotation by more
++    // than x_c (66.8 deg, the Newton basin of the model row sin x, tan x_c = 2 x_c; OndselSolver QuasiIntegrator).
++    // A sub-step that fails it is undone and repeated with half the length; when even 1/1024 of the path is too
++    // long the edit is refused (editOffBranch), never applied on another branch.
++    double maxAngle = 0.0;
++    bool anyStart = false;
++    for (const auto& spec : specs) {
++        if (!spec.hasStart) {
++            continue;
++        }
++        anyStart = true;
++        Base::Vector3d axis;
++        double angle = 0.0;
++        (spec.start.inverse() * spec.target).getRotation().getValue(axis, angle);
++        maxAngle = std::max(maxAngle, std::abs(angle));
++    }
++    if (!anyStart) {
++        return -1;
++    }
++    const double stepMax = std::numbers::pi / 4.0;
++    const int steps = std::max(1, static_cast<int>(std::ceil(maxAngle / stepMax - 1.0e-9)));
++
++    // The part pairs of the joints (the rotation of a joint is the relative rotation of its two parts) and the
++    // placements of their parts, so that a rejected sub-step can be undone.
++    std::vector<std::pair<App::DocumentObject*, App::DocumentObject*>> jointPairs;
++    std::vector<App::DocumentObject*> certParts;
++    for (auto* joint : getJoints()) {
++        auto* p1 = getMovingPartFromRef(joint, "Reference1");
++        auto* p2 = getMovingPartFromRef(joint, "Reference2");
++        if (!p1 || !p2 || p1 == p2 || !p1->getPlacementProperty() || !p2->getPlacementProperty()) {
++            continue;
++        }
++        jointPairs.emplace_back(p1, p2);
++        for (auto* p : {p1, p2}) {
++            if (std::ranges::find(certParts, p) == certParts.end()) {
++                certParts.push_back(p);
++            }
++        }
++    }
++    auto snapshot = [&]() {
++        std::unordered_map<App::DocumentObject*, Base::Placement> snap;
++        for (auto* p : certParts) {
++            snap.emplace(p, p->getPlacementProperty()->getValue());
++        }
++        return snap;
++    };
++    const double xc = branchRotationLimit();
++    // Largest change of the relative rotation of a joint between two states (the states are placements of parts).
++    auto worstJointTurn = [&](const std::unordered_map<App::DocumentObject*, Base::Placement>& a,
++                              const std::unordered_map<App::DocumentObject*, Base::Placement>& b,
++                              std::string& which) {
++        double worst = 0.0;
++        for (const auto& [p1, p2] : jointPairs) {
++            Base::Rotation rel0 = a.at(p1).getRotation().inverse() * a.at(p2).getRotation();
++            Base::Rotation rel1 = b.at(p1).getRotation().inverse() * b.at(p2).getRotation();
++            Base::Vector3d axis;
++            double angle = 0.0;
++            (rel0.inverse() * rel1).getRawValue(axis, angle);
++            angle = std::abs(std::remainder(angle, 2.0 * std::numbers::pi));
++            if (!(angle <= worst)) {
++                worst = angle;
++                which = p1->getFullName() + " / " + p2->getFullName();
++            }
++        }
++        return worst;
++    };
++
++    constexpr int maxHalvings = 10;
++    double s = 0.0;
++    double h = 1.0 / steps;
++    int halvings = 0;
++    bool first = true;
++    while (s < 1.0 - 1.0e-12) {
++        const double s1 = (s + h > 1.0 - 1.0e-12) ? 1.0 : s + h;
++        auto docBefore = snapshot();
++        auto stateBefore = docBefore;
++        if (first) {
++            for (const auto& spec : specs) {
++                if (spec.hasStart && stateBefore.contains(spec.part)) {
++                    stateBefore[spec.part] = spec.start;
++                }
++            }
++        }
++        std::vector<AnchorSpec> step = specs;
++        for (auto& spec : step) {
++            if (spec.hasStart && s1 < 1.0) {
++                spec.target = Base::Placement::sclerp(spec.start, spec.target, s1);
++            }
++            spec.hasStart = spec.hasStart && first;  // later sub-steps start from the previous result
++        }
++        int rc = solvePass(step, {}, saveUndo && first, true, false);
++        if (rc != 0) {
++            return rc;
++        }
++        auto stateAfter = snapshot();
++        std::string which;
++        double worst = worstJointTurn(stateBefore, stateAfter, which);
++        if (worst < xc) {
++            s = s1;
++            first = false;
++            continue;
++        }
++        // undo the sub-step (the placements it wrote) and repeat it shorter
++        for (const auto& [p, plc] : docBefore) {
++            auto* prop = p->getPlacementProperty();
++            if (!prop->getValue().isSame(plc)) {
++                prop->setValue(plc);
++                p->purgeTouched();
++            }
++        }
++        if (++halvings > maxHalvings) {
++            FC_ERR("Assembly: the edit cannot be followed continuously (the joint "
++                   << which << " would turn " << worst * 180.0 / std::numbers::pi
++                   << " deg in one step even in 1/1024 of the path); the edit is refused, not applied on "
++                      "another branch of the mechanism.");
++            return editOffBranch;
++        }
++        h *= 0.5;
++    }
++    return 0;
++}
++
++std::vector<App::DocumentObject*> AssemblyObject::getPartsMovedSinceLastSolve()
++{
++    std::vector<App::DocumentObject*> moved;
++    auto* doc = getDocument();
++    if (!doc) {
++        return moved;
++    }
++    for (const auto& [name, plc] : lastSolvedPlacements) {
++        App::DocumentObject* obj = doc->getObject(name.c_str());
++        if (!obj || !obj->isAttachedToDocument()) {
++            continue;
++        }
++        auto* prop = obj->getPlacementProperty();
++        if (prop && !prop->getValue().isSame(plc, Precision::Confusion())) {
++            moved.push_back(obj);
++        }
++    }
++    if (moved.empty()) {
++        return moved;
++    }
++    // Only parts the solver moves count: the reference map also holds the placements read from a file (every
++    // object of the assembly), and a grounded part is held where it is anyway.
++    auto grounded = getGroundedParts();
++    auto connected = partsConnectedTo(grounded, getJoints());
++    std::vector<App::DocumentObject*> parts;
++    for (auto* obj : moved) {
++        auto* rep = getRigidRepresentative(obj);
++        if (grounded.contains(obj) || (rep && grounded.contains(rep))) {
++            continue;
++        }
++        if (connected.contains(obj) || (rep && connected.contains(rep))) {
++            parts.push_back(obj);
++        }
++    }
++    return parts;
++}
++
++void AssemblyObject::carryWithMovedGroundedParts()
++{
++    // Round 3 (MAJOR 2 of the r2 review, a member of the 065 class): a grounded part is held where the user put it,
++    // and the parts jointed to it must keep their joint states (a carriage on a slider of a moved base moves with the
++    // base; its slider coordinate does not jump). The move of each grounded part since the last solve is a rigid
++    // motion D = now * last^-1; every free part reached from that grounded part through joints (not through another
++    // grounded part) starts the solve at D * its last solved placement, which keeps every joint of the carried
++    // mechanism exactly as it was. A part reached from grounded parts with DIFFERENT moves has no such placement;
++    // it starts where it is and the solve decides (as before). A part the user placed as well keeps the user's
++    // placement (it is solved as an edit from the carried state).
++    auto grounded = getGroundedParts();
++    if (grounded.empty() || lastSolvedPlacements.empty()) {
++        return;
++    }
++    std::unordered_map<App::DocumentObject*, Base::Placement> moves;
++    bool anyMoved = false;
++    for (auto* g : grounded) {
++        auto* prop = g ? g->getPlacementProperty() : nullptr;
++        Base::Placement last;
++        if (!prop || !lastSolvedPlacement(g, last)) {
++            moves[g] = Base::Placement();
++            continue;
++        }
++        const Base::Placement& now = prop->getValue();
++        if (now.isSame(last, Precision::Confusion())) {
++            moves[g] = Base::Placement();
++            continue;
++        }
++        moves[g] = now * last.inverse();
++        lastSolvedPlacements[g->getNameInDocument()] = now;
++        anyMoved = true;
++    }
++    if (!anyMoved) {
++        return;
++    }
++
++    // Joint graph between the solver's moving parts.
++    std::unordered_map<App::DocumentObject*, std::vector<App::DocumentObject*>> adjacent;
++    for (auto* joint : getJoints()) {
++        auto* p1 = getMovingPartFromRef(joint, "Reference1");
++        auto* p2 = getMovingPartFromRef(joint, "Reference2");
++        if (!p1 || !p2 || p1 == p2) {
++            continue;
++        }
++        adjacent[p1].push_back(p2);
++        adjacent[p2].push_back(p1);
++    }
++    std::unordered_map<App::DocumentObject*, std::vector<App::DocumentObject*>> reachedFrom;
++    for (auto& [g, move] : moves) {
++        std::unordered_set<App::DocumentObject*> seen {g};
++        std::vector<App::DocumentObject*> queue {g};
++        for (size_t i = 0; i < queue.size(); i++) {
++            auto it = adjacent.find(queue[i]);
++            if (it == adjacent.end()) {
++                continue;
++            }
++            for (auto* next : it->second) {
++                if (grounded.contains(next) || !seen.insert(next).second) {
++                    continue;
++                }
++                reachedFrom[next].push_back(g);
++                queue.push_back(next);
++            }
++        }
++    }
++    for (auto& [part, grounds] : reachedFrom) {
++        const Base::Placement& move = moves[grounds.front()];
++        bool oneMove = std::ranges::all_of(grounds, [&](App::DocumentObject* g) {
++            return moves[g].isSame(move, Precision::Confusion());
++        });
++        Base::Placement last;
++        auto* prop = part->getPlacementProperty();
++        if (!oneMove || move.isIdentity() || !prop || !lastSolvedPlacement(part, last)) {
++            continue;
++        }
++        Base::Placement carried = move * last;
++        if (prop->getValue().isSame(last, Precision::Confusion())) {
++            if (journalActive) {
++                placementJournal.try_emplace(part, prop->getValue());
++            }
++            prop->setValue(carried);
++            part->purgeTouched();
++            carriedPlacements[part] = carried;
++        }
++        lastSolvedPlacements[part->getNameInDocument()] = carried;
++    }
++}
++
++void AssemblyObject::onDocumentRestored()
++{
++    App::Part::onDocumentRestored();
++    recordRestoredPlacements();
++}
++
++void AssemblyObject::recordRestoredPlacements()
++{
++    // Issue 065, round 2: "moved since the last solve" must survive closing and opening the file. A file stores
++    // the placements of the last solve (every recompute solves; a drag ends solved), so after opening, those
++    // placements are the reference an edit is measured against. Every object of the assembly is recorded; the
++    // solve keeps only the parts it moves (getPartsMovedSinceLastSolve). An edit that was saved without a solve
++    // counts as solved - the solve then works from it as before the fix (no worse than the delivered behaviour).
++    lastSolvedPlacements.clear();
++    for (auto* obj : getAllChildren()) {
++        if (!obj || !obj->isAttachedToDocument()) {
++            continue;
++        }
++        if (auto* prop = obj->getPlacementProperty()) {
++            lastSolvedPlacements[obj->getNameInDocument()] = prop->getValue();
++        }
++    }
++}
++
++void AssemblyObject::recordSolvedPlacements()
++{
++    commitPhaseStates();
++    lastSolvedPlacements.clear();
++    for (auto& [obj, data] : objectPartMap) {
++        if (!obj || !obj->isAttachedToDocument()) {
++            continue;
++        }
++        if (auto* prop = obj->getPlacementProperty()) {
++            lastSolvedPlacements[obj->getNameInDocument()] = prop->getValue();
++        }
++    }
++}
++
++double AssemblyObject::solverLengthScale()
++{
++    // Round 3: the size of the model (extent of the parts' reference points and markers, at least 1), never the
++    // largest coordinate: a model 1 km from the origin is not 1 km large.
++    if (!mbdAssembly || !mbdAssembly->mbdSystem) {
++        return 1.0;
++    }
++    return MbD::RedundantConstraint::residualScale(*mbdAssembly->mbdSystem->parts).extent;
++}
++
++bool AssemblyObject::hasUnsatisfiedConstraints()
++{
++    if (!mbdAssembly || !mbdAssembly->mbdSystem) {
++        return false;
++    }
++    // Each removed constraint in its own unit, tolerances from the model extent (063, round 2).
++    const auto scale = MbD::RedundantConstraint::residualScale(*mbdAssembly->mbdSystem->parts);
++    // Keep the list alive: a range-for over *f() destroys the temporary shared_ptr before the loop runs.
++    auto redundantList = mbdAssembly->mbdSystem->allRedundantConstraints();
++    for (auto& con : *redundantList) {
++        auto redundant = std::dynamic_pointer_cast<MbD::RedundantConstraint>(con);
++        if (redundant && !redundant->holds(scale)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++std::unordered_set<App::DocumentObject*> AssemblyObject::partsConnectedTo(
++    const std::unordered_set<App::DocumentObject*>& roots,
++    const std::vector<App::DocumentObject*>& joints
++)
++{
++    std::vector<ObjRef> connectedParts;
++    for (auto* root : roots) {
++        connectedParts.push_back({root, nullptr});
++    }
++    for (auto* root : roots) {
++        traverseAndMarkConnectedParts(root, connectedParts, joints);
++    }
++    std::unordered_set<App::DocumentObject*> result;
++    for (auto& ref : connectedParts) {
++        result.insert(ref.obj);
++    }
++    return result;
++}
++
++void AssemblyObject::collectMalformedJoints()
++{
++    // Issue 063: a joint the solve cannot include is reported, never dropped silently: a joint in error, a joint
++    // whose references no longer resolve to two different parts, a joint the solver model cannot be built for
++    // (jointParts) and limits the joint type does not support (noteUnsupportedLimits).
++    lastMalformedJoints.clear();
++    lastHasMalformedConstraints = false;
++    JointGroup* jointGroup = getJointGroup();
++    if (!jointGroup) {
++        return;
++    }
++    Base::PyGILStateLocker lock;
++    for (auto* joint : jointGroup->getObjects()) {
++        if (!joint || !joint->getPropertyByName("Reference1") || !joint->getPropertyByName("JointType")) {
++            continue;
++        }
++        auto* suppressed = dynamic_cast<App::PropertyBool*>(joint->getPropertyByName("Suppressed"));
++        if (suppressed && suppressed->getValue()) {
++            continue;
++        }
++        auto* part1 = getMovingPartFromRef(joint, "Reference1");
++        auto* part2 = getMovingPartFromRef(joint, "Reference2");
++        // Both sides on the same part: absorbed like a joint inside a rigid cluster, not malformed.
++        if (joint->isError() || !part1 || !part2) {
++            lastMalformedJoints.emplace_back(joint->getNameInDocument());
++        }
++    }
++    lastHasMalformedConstraints = !lastMalformedJoints.empty();
++}
++
++void AssemblyObject::noteUnsupportedLimits(App::DocumentObject* joint, JointType jointType)
++{
++    // Issue 062: every joint carries the limit properties, but the solver has length limits only along the axis
++    // of a Slider or Cylindrical joint and angle limits only about the axis of a Revolute or Cylindrical joint.
++    // An enabled limit on any other type would be ignored without a word; it is reported instead.
++    auto enabled = [&](const char* name) {
++        auto* prop = dynamic_cast<App::PropertyBool*>(joint->getPropertyByName(name));
++        return prop && prop->getValue();
++    };
++    bool lengthOk = jointType == JointType::Slider || jointType == JointType::Cylindrical;
++    bool angleOk = jointType == JointType::Revolute || jointType == JointType::Cylindrical;
++    bool unsupported = (!lengthOk && (enabled("EnableLengthMin") || enabled("EnableLengthMax")))
++        || (!angleOk && (enabled("EnableAngleMin") || enabled("EnableAngleMax")));
++    if (!unsupported) {
++        return;
++    }
++    if (!quietPass) Base::Console().warning(
++        "Assembly: joint '{}' has limits its joint type does not support; they are not applied.\n",
++        joint->getFullLabel()
++    );
++    std::string name = joint->getNameInDocument();
++    if (std::find(lastMalformedJoints.begin(), lastMalformedJoints.end(), name) == lastMalformedJoints.end()) {
++        lastMalformedJoints.push_back(name);
++    }
++    lastHasMalformedConstraints = true;
++}
++
+ void AssemblyObject::updateSolveStatus()
+ {
+     lastRedundantJoints.clear();
+     lastHasRedundancies = false;
++    lastConflictingJoints.clear();
++    lastHasConflict = false;
+ 
+     int numberOfSolverBodies = numberOfComponents();
+     if (!objectPartMap.empty()) {
+@@ -411,13 +1384,24 @@ void AssemblyObject::updateSolveStatus()
+     };
+ 
+ 
++    auto addUnique = [](std::vector<std::string>& list, const std::string& name) {
++        if (std::find(list.begin(), list.end(), name) == list.end()) {
++            list.push_back(name);
++        }
++    };
++
++    // Issue 063: a removed ("redundant") constraint that does not hold at the result is a conflict; the degrees of
++    // freedom are counted from the constraints the solver kept (they have full rank once the redundant ones are
++    // removed), not from every constraint.
++    const auto scale = MbD::RedundantConstraint::residualScale(*mbdAssembly->mbdSystem->parts);
++
+     // Iterate through all joints and motions in the MBD system
+     mbdAssembly->mbdSystem->jointsMotionsDo([&](std::shared_ptr<MbD::Joint> jm) {
+         if (!jm) {
+             return;
+         }
+-        // Base::Console().warning("jm->name {}\n", jm->name);
+         bool isJointRedundant = false;
++        bool isJointConflicting = false;
+ 
+         jm->constraintsDo([&](std::shared_ptr<MbD::Constraint> con) {
+             if (!con) {
+@@ -427,22 +1411,43 @@ void AssemblyObject::updateSolveStatus()
+             std::string spec = con->constraintSpec();
+             // A constraint is redundant if its spec starts with "Redundant"
+             if (spec.rfind("Redundant", 0) == 0) {
+-                isJointRedundant = true;
++                auto redundant = std::dynamic_pointer_cast<MbD::RedundantConstraint>(con);
++                bool isLength = true;
++                double residual = redundant ? redundant->naturalResidual(isLength) : 0.0;
++                FC_LOG("Assembly: removed constraint "
++                       << jm->name << " " << spec << " residual " << residual
++                       << (isLength ? " length tolerance " : " angle tolerance ")
++                       << (redundant ? (isLength ? redundant->localLengthTolerance(scale) : scale.angleTol)
++                                     : scale.lengthTol));
++                if (redundant && !redundant->holds(scale)) {
++                    isJointConflicting = true;
++                }
++                else {
++                    isJointRedundant = true;
++                }
++                return;
+             }
+-            // Base::Console().warning("    - {}\n", spec);
+             --lastDoF;
+         });
+ 
+         const std::string fullName = cleanJointName(jm->name);
+         App::DocumentObject* docObj = getDocument()->getObject(fullName.c_str());
+ 
+-        // We only care about objects that are actual joints in the FreeCAD document.
+-        // This effectively filters out the grounding joints, which are named after parts.
++        // Grounding and anchoring joints are named after their part (filtered out below); a conflict there
++        // involves the joints of that part.
+         if (!docObj || !docObj->getPropertyByName("Reference1")) {
++            if (isJointConflicting && docObj) {
++                for (auto* joint : getJointsOfPart(docObj)) {
++                    addUnique(lastConflictingJoints, joint->getNameInDocument());
++                }
++            }
+             return;
+         }
+ 
+-        if (isJointRedundant) {
++        if (isJointConflicting) {
++            addUnique(lastConflictingJoints, docObj->getNameInDocument());
++        }
++        else if (isJointRedundant) {
+             // Check if this joint is already in the list to avoid duplicates
+             std::string objName = docObj->getNameInDocument();
+             if (std::find(lastRedundantJoints.begin(), lastRedundantJoints.end(), objName)
+@@ -452,10 +1457,28 @@ void AssemblyObject::updateSolveStatus()
+         }
+     });
+ 
++    // CPP-1d: joints left on their opposite spin branch are conflicting; a grounding or anchoring joint (named after
++    // its part) names the joints of that part, as above.
++    for (const auto& rawName : lastOppositeBranchJoints) {
++        App::DocumentObject* docObj = getDocument()->getObject(cleanJointName(rawName).c_str());
++        if (!docObj) {
++            continue;
++        }
++        if (docObj->getPropertyByName("Reference1")) {
++            addUnique(lastConflictingJoints, docObj->getNameInDocument());
++        }
++        else {
++            for (auto* joint : getJointsOfPart(docObj)) {
++                addUnique(lastConflictingJoints, joint->getNameInDocument());
++            }
++        }
++    }
++
+     // Update the summary boolean flag
+     if (!lastRedundantJoints.empty()) {
+         lastHasRedundancies = true;
+     }
++    lastHasConflict = !lastConflictingJoints.empty() || lastSolverStatus == -3;
+ 
+     signalSolverUpdate();
+ }
+@@ -464,6 +1487,7 @@ int AssemblyObject::generateSimulation(App::DocumentObject* sim)
+ {
+     mbdAssembly = makeMbdAssembly();
+     objectPartMap.clear();
++    simulationLimits.clear();
+ 
+     motions = getMotionsFromSimulation(sim);
+ 
+@@ -481,9 +1505,17 @@ int AssemblyObject::generateSimulation(App::DocumentObject* sim)
+ 
+     create_mbdSimulationParameters(sim);
+ 
++    conditionSolverModel();
++
+     try {
+         mbdAssembly->runKINEMATIC();
+     }
++    catch (const std::exception& e) {
++        Base::Console().error("Generation of simulation failed\n");
++        FC_LOG("Generation of simulation failed: " << e.what());
++        motions.clear();
++        return -1;
++    }
+     catch (...) {
+         Base::Console().error("Generation of simulation failed\n");
+         motions.clear();
+@@ -492,9 +1524,61 @@ int AssemblyObject::generateSimulation(App::DocumentObject* sim)
+ 
+     motions.clear();
+ 
++    stopSimulationAtLimits();
++
++    // CPP-1f: a motion that turns a joint too far per step to be followed continuously (the kinematic solver keeps
++    // every joint on its branch by sub-steps, and stops when even the smallest sub-step cannot) is a failure with
++    // the frames up to that time, never a success with frames on another branch.
++    if (mbdAssembly && mbdAssembly->mbdSystem && mbdAssembly->mbdSystem->systemSolver
++        && mbdAssembly->mbdSystem->systemSolver->stoppedAtBranch) {
++        auto& solver = *mbdAssembly->mbdSystem->systemSolver;
++        std::ostringstream msg;
++        msg << "Assembly: the simulation stops at t = " << solver.branchStopTime
++            << ": the motion cannot be followed continuously (" << solver.branchStopReason << ").\n";
++        Base::Console().error("{}", msg.str());
++        return -1;
++    }
++
+     return 0;
+ }
+ 
++int AssemblyObject::stopSimulationAtLimits()
++{
++    // Issue 062: a motion that drives a joint to its limit must not pass it silently. Round 2: the kinematic
++    // solver treats the limit as a state event - it locates the time the limit is reached inside the step, outputs
++    // the state at the limit as the last frame and stops. Here the Report view says which joint stopped it when.
++    // Returns the number of frames.
++    if (!mbdAssembly || !mbdAssembly->mbdSystem || !mbdAssembly->mbdSystem->systemSolver) {
++        return 0;
++    }
++    auto& solver = *mbdAssembly->mbdSystem->systemSolver;
++    if (solver.stoppedAtLimit) {
++        const std::string& solverName = solver.limitStopName;
++        const SimulationLimit* hit = nullptr;
++        for (auto& lim : simulationLimits) {
++            if (solverName.size() >= lim.limitName.size()
++                && solverName.compare(solverName.size() - lim.limitName.size(), lim.limitName.size(), lim.limitName)
++                    == 0) {
++                hit = &lim;
++                break;
++            }
++        }
++        std::ostringstream msg;
++        msg << "Assembly: the simulation stops at t = " << solver.limitStopTime << ": joint '"
++            << (hit ? hit->jointLabel : solverName) << "' reaches its "
++            << (hit ? (hit->isMax ? "maximum" : "minimum") : "") << " limit";
++        if (hit) {
++            msg << " (" << hit->value << (hit->angular ? " deg" : " mm") << ")";
++        }
++        msg << ".\n";
++        Base::Console().warning("{}", msg.str());
++    }
++    if (mbdAssembly->numberOfFrames() > 0) {
++        mbdAssembly->updateForFrame(0);
++    }
++    return static_cast<int>(mbdAssembly->numberOfFrames());
++}
++
+ std::vector<App::DocumentObject*> AssemblyObject::getMotionsFromSimulation(App::DocumentObject* sim)
+ {
+     if (!sim) {
+@@ -624,6 +1708,8 @@ void AssemblyObject::prepareMbdForIslandDrag(std::vector<App::DocumentObject*> d
+ 
+     jointParts(joints);
+ 
++    conditionSolverModel();
++
+     try {
+         mbdAssembly->runPreDrag();
+     }
+@@ -672,7 +1758,7 @@ void AssemblyObject::doDragStep()
+                 it != objectPartMap.end() && !it->second.offsetPlc.isIdentity()) {
+                 plc = plc * it->second.offsetPlc.inverse();
+             }
+-            Base::Vector3d pos = plc.getPosition();
++            Base::Vector3d pos = plc.getPosition() - solverShift();
+             mbdPart->updateMbDFromPosition3D(
+                 std::make_shared<FullColumn<double>>(ListD {pos.x, pos.y, pos.z})
+             );
+@@ -709,6 +1795,22 @@ void AssemblyObject::doDragStep()
+     }
+ }
+ 
++void AssemblyObject::conditionSolverModel()
++{
++    // Round 5: the conditioning reads only the solver model (the joint markers of each body).
++    mbdAssembly->conditionBodyFrames();
++}
++
++Base::Vector3d AssemblyObject::solverShift() const
++{
++    // Round 3: a model far from the origin is solved translated to it (ASMTAssembly::conditionBodyFrames).
++    if (!mbdAssembly) {
++        return Base::Vector3d();
++    }
++    const auto& s = mbdAssembly->worldShift;
++    return Base::Vector3d(s[0], s[1], s[2]);
++}
++
+ Base::Placement AssemblyObject::getMbdPlacement(std::shared_ptr<ASMTPart> mbdPart)
+ {
+     if (!mbdPart) {
+@@ -717,7 +1819,7 @@ Base::Placement AssemblyObject::getMbdPlacement(std::shared_ptr<ASMTPart> mbdPar
+ 
+     double x, y, z;
+     mbdPart->getPosition3D(x, y, z);
+-    Base::Vector3d pos = Base::Vector3d(x, y, z);
++    Base::Vector3d pos = Base::Vector3d(x, y, z) + solverShift();
+ 
+     double q0, q1, q2, q3;
+     mbdPart->getQuarternions(q3, q0, q1, q2);
+@@ -767,6 +1869,8 @@ void AssemblyObject::postDrag()
+ 
+     mbdAssembly->runPostDrag();  // Do this after last drag
+     purgeTouched();
++    // The drag leaves a solved state: it is the reference of the next edit (issue 065).
++    recordSolvedPlacements();
+ }
+ 
+ void AssemblyObject::savePlacementsForUndo()
+@@ -788,9 +1892,21 @@ void AssemblyObject::savePlacementsForUndo()
+             continue;
+         }
+         savePair.second = propPlc->getValue();
++        // Round 4 (MINOR 2 of the r3 review): the undo copy is the state before this solve. A placement this solve
++        // already wrote (the grounded-part carry, an earlier trial pass) is taken from the journal.
++        if (journalActive) {
++            auto journaled = placementJournal.find(obj);
++            if (journaled != placementJournal.end()) {
++                savePair.second = journaled->second;
++            }
++        }
+ 
+         previousPositions.push_back(savePair);
+     }
++    // Round 5 (MINOR 3 of the r4 review): with the placements, the reference they were edited against. Inside
++    // solve() that is the reference before the carry; outside it, the current one.
++    undoReference = journalActive ? solveStartReference : lastSolvedPlacements;
++    hasUndoReference = true;
+ }
+ 
+ void AssemblyObject::undoSolve()
+@@ -814,6 +1930,12 @@ void AssemblyObject::undoSolve()
+         propPlacement->setValue(pair.second);
+     }
+     previousPositions.clear();
++    // The undone solve did not happen: the next solve sees the same edits against the same reference.
++    if (hasUndoReference) {
++        lastSolvedPlacements = std::move(undoReference);
++        undoReference.clear();
++        hasUndoReference = false;
++    }
+ 
+     // update joint placements:
+     getJoints();
+@@ -822,6 +1944,8 @@ void AssemblyObject::undoSolve()
+ void AssemblyObject::clearUndo()
+ {
+     previousPositions.clear();
++    undoReference.clear();
++    hasUndoReference = false;
+ }
+ 
+ void AssemblyObject::exportAsASMT(std::string fileName)
+@@ -1060,11 +2184,14 @@ bool isFinitePlacement(const Base::Placement& plc)
+ 
+ void AssemblyObject::setNewPlacements()
+ {
++    // Round 3: a grounded part is held where the user put it; the solver's value for it can only differ by the
++    // rounding of the solve, which must not creep into the document (solvePass refuses a solve that moved it).
++    const auto grounded = getGroundedParts();
+     for (auto& pair : objectPartMap) {
+         App::DocumentObject* obj = pair.first;
+         std::shared_ptr<ASMTPart> mbdPart = pair.second.part;
+ 
+-        if (!obj || !mbdPart) {
++        if (!obj || !mbdPart || grounded.contains(obj)) {
+             continue;
+         }
+ 
+@@ -1088,6 +2215,9 @@ void AssemblyObject::setNewPlacements()
+             continue;
+         }
+         if (!propPlacement->getValue().isSame(newPlacement)) {
++            if (journalActive) {
++                placementJournal.try_emplace(obj, propPlacement->getValue());
++            }
+             propPlacement->setValue(newPlacement);
+             obj->purgeTouched();
+         }
+@@ -1296,6 +2426,10 @@ std::vector<App::DocumentObject*> AssemblyObject::getJoints(bool delBadJoints, b
+             continue;
+         }
+ 
++        if (isCouplingObject(joint)) {
++            continue;  // a joint coupling (issue 061) couples joints, it has no part references
++        }
++
+         auto* part1 = getMovingPartFromRef(joint, "Reference1");
+         auto* part2 = getMovingPartFromRef(joint, "Reference2");
+         if (!part1 || !part2 || part1->getFullName() == part2->getFullName()) {
+@@ -1544,6 +2678,8 @@ void AssemblyObject::fixGroundedPart(App::DocumentObject* obj, Base::Placement&
+     mbdJoint->setName(name);
+     mbdJoint->setMarkerI(markerName1);
+     mbdJoint->setMarkerJ(markerName2);
++    // The fixing to the assembly frame is never the constraint a redundancy analysis removes (063/065 round 2).
++    mbdJoint->priority = true;
+ 
+     mbdAssembly->addJoint(mbdJoint);
+ }
+@@ -1778,16 +2914,41 @@ bool AssemblyObject::isPartConnected(App::DocumentObject* obj)
+ 
+ void AssemblyObject::jointParts(std::vector<App::DocumentObject*> joints)
+ {
++    phaseJoints.clear();
++    jointMarkers.clear();
+     for (auto* joint : joints) {
+         if (!joint) {
+             continue;
+         }
+ 
+         std::vector<std::shared_ptr<MbD::ASMTJoint>> mbdJoints = makeMbdJoint(joint);
++        auto sameSolverBody = [&]() {
++            auto it1 = objectPartMap.find(getMovingPartFromRef(joint, "Reference1"));
++            auto it2 = objectPartMap.find(getMovingPartFromRef(joint, "Reference2"));
++            return it1 != objectPartMap.end() && it2 != objectPartMap.end() && it1->second.part
++                && it1->second.part == it2->second.part;
++        };
++        // A joint between two members of one rigid cluster is absorbed by the cluster (isMbDJointValid warns); it
++        // is not malformed.
++        if (mbdJoints.empty() && !bundleFixed && !sameSolverBody()) {
++            // Issue 063: e.g. a Rack and Pinion or Screw joint whose rack/screw side has no Slider to take the
++            // sliding axis from. It used to be left out of the solve without a word.
++            if (!quietPass) Base::Console().warning(
++                "Assembly: joint '{}' cannot be given to the solver and is not applied.\n",
++                joint->getFullLabel()
++            );
++            std::string name = joint->getNameInDocument();
++            if (std::find(lastMalformedJoints.begin(), lastMalformedJoints.end(), name)
++                == lastMalformedJoints.end()) {
++                lastMalformedJoints.push_back(name);
++            }
++            lastHasMalformedConstraints = true;
++        }
+         for (auto& mbdJoint : mbdJoints) {
+             mbdAssembly->addJoint(mbdJoint);
+         }
+     }
++    jointCouplings(joints);
+ }
+ 
+ void Assembly::AssemblyObject::create_mbdSimulationParameters(App::DocumentObject* sim)
+@@ -1858,15 +3019,10 @@ std::shared_ptr<ASMTJoint> AssemblyObject::makeMbdJointOfType(App::DocumentObjec
+         }
+ 
+         case JointType::Screw: {
+-            int slidingIndex = slidingPartIndex(joint);
+-            if (slidingIndex == 0) {  // invalid this joint needs a slider
+-                return nullptr;
+-            }
+-
+-            if (slidingIndex != 1) {
+-                swapJCS(joint);  // make sure that sliding is first.
+-            }
+-
++            // Issue 060: the screw relation 2 pi z - pitch theta = c between the two markers is the same with the
++            // markers swapped (z and theta both change sign), so neither side needs a slider and the joint is no
++            // longer dropped when no Slider with the same Euler pitch/roll is found, and the references of the
++            // joint are no longer swapped in the document during a solve.
+             auto mbdJoint = CREATE<ASMTScrewJoint>::With();
+             mbdJoint->pitch = getJointDistance(joint);
+             return mbdJoint;
+@@ -1886,6 +3042,24 @@ std::shared_ptr<ASMTJoint> AssemblyObject::makeMbdJointOfType(App::DocumentObjec
+             return mbdJoint;
+         }
+ 
++        case JointType::PinSlot:
++            // Not activated in this build (the slot recognition is not finished). The type stays in
++            // the enumeration so that the indices stored in files do not move. It is refused here, never solved
++            // with a guessed slot line: the joint is reported as not applied (jointParts).
++            if (!quietPass) Base::Console().warning(
++                "Assembly: joint '{}': the Pin Slot joint is not available in this build; it is not applied.\n",
++                joint->getFullLabel()
++            );
++            return nullptr;
++
++        case JointType::Planar: {
++            // Issue 064: the planar mapping of a plane-plane Distance joint as a joint type of its own (for any
++            // pair of references: the JCS z axes are the plane normals), Distance = offset along the normal.
++            auto mbdJoint = CREATE<ASMTPlanarJoint>::With();
++            mbdJoint->offset = getJointDistance(joint);
++            return mbdJoint;
++        }
++
+         default:
+             return nullptr;
+     }
+@@ -2062,14 +3236,40 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+     if (!mbdJoint || !isMbDJointValid(joint)) {
+         return {};
+     }
++    std::string phaseRole;
+     if ((jointType == JointType::Gears || jointType == JointType::Belt)
+         && gearJointNeedsCarrierMarker(joint)) {
+-        setGearJointCarrierMarkerIfAvailable(this, joint, mbdJoint);
++        // Coaxial gears measure their angles from the carrier: the carrier joint's definition is part of the
++        // phase (a changed or removed carrier re-captures the constant instead of reusing a stale one).
++        if (auto* carrier = setGearJointCarrierMarkerIfAvailable(this, joint, mbdJoint)) {
++            phaseRole = "carrier{" + std::string(carrier->getNameInDocument()) + ":" + phaseFingerprint(carrier)
++                + "}";
++        }
++        else {
++            phaseRole = "nocarrier";
++        }
+     }
+ 
+     std::string fullMarkerNameI, fullMarkerNameJ;
++    int lineSide = 0;
+     if (jointType == JointType::RackPinion) {
+-        getRackPinionMarkers(joint, fullMarkerNameI, fullMarkerNameJ);
++        // Issues 060/064: the rack / slot side is found from the geometry of the two references (a line and an
++        // axis), not from a Slider with the same Euler pitch/roll; the marker of that side carries the line as x
++        // and the axis of the other side as z. A pair that is not a line and an axis is reported, not dropped.
++        std::string why;
++        lineSide = lineSideOfJoint(joint, &why);
++        if (lineSide != 0) {
++            fullMarkerNameI = makeLineAxisMarker(joint, lineSide, &why, &phaseRole);
++            fullMarkerNameJ = lineSide == 1 ? handleOneSideOfJoint(joint, "Reference2", "Placement2")
++                                            : handleOneSideOfJoint(joint, "Reference1", "Placement1");
++        }
++        if ((fullMarkerNameI.empty() || fullMarkerNameJ.empty()) && !quietPass) {
++            Base::Console().warning(
++                "Assembly: joint '{}': {}\n",
++                joint->getFullLabel(),
++                why.empty() ? std::string("its references are not a line and an axis.") : why
++            );
++        }
+     }
+     else {
+         fullMarkerNameI = handleOneSideOfJoint(joint, "Reference1", "Placement1");
+@@ -2078,13 +3278,27 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+     if (fullMarkerNameI == "" || fullMarkerNameJ == "") {
+         return {};
+     }
++    jointMarkers[joint] = {fullMarkerNameI, fullMarkerNameJ, jointType, false};
++    if (jointType == JointType::RackPinion || jointType == JointType::Screw || jointType == JointType::Gears
++        || jointType == JointType::Belt) {
++        // The fingerprint names the side that is the rack: the phase constant is measured on it.
++        notePhaseJoint(joint, mbdJoint, (lineSide == 2 ? "rack2" : "") + phaseRole);
++    }
+ 
+     mbdJoint->setName(joint->getFullName());
+     mbdJoint->setMarkerI(fullMarkerNameI);
+     mbdJoint->setMarkerJ(fullMarkerNameJ);
+ 
+-    // Add limits if needed. We do not add if this is a simulation or their might clash.
+-    if (motions.empty()) {
++    noteUnsupportedLimits(joint, jointType);
++
++    // Add limits if needed. Issue 062, round 2: also in a simulation. The kinematic solver never puts a limit
++    // into its equations (no clash with the motions); it treats reaching one as a state event and stops there.
++    auto noteSimulationLimit = [&](const std::string& limitName, bool angular, bool isMax, double value) {
++        if (!motions.empty()) {
++            simulationLimits.push_back({limitName, joint->getFullLabel(), angular, isMax, value});
++        }
++    };
++    {
+         if (jointType == JointType::Slider || jointType == JointType::Cylindrical) {
+             auto* pLenMin = dynamic_cast<App::PropertyFloat*>(joint->getPropertyByName("LengthMin"));
+             auto* pLenMax = dynamic_cast<App::PropertyFloat*>(joint->getPropertyByName("LengthMax"));
+@@ -2123,6 +3337,7 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+                     limit->setlimit(std::to_string(minLength));
+                     limit->settol("1.0e-9");
+                     mbdAssembly->addLimit(limit);
++                    noteSimulationLimit(limit->name, false, false, minLength);
+                 }
+ 
+                 if (maxEnabled) {
+@@ -2134,6 +3349,7 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+                     limit2->setlimit(std::to_string(maxLength));
+                     limit2->settol("1.0e-9");
+                     mbdAssembly->addLimit(limit2);
++                    noteSimulationLimit(limit2->name, false, true, maxLength);
+                 }
+             }
+         }
+@@ -2165,8 +3381,20 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+                     maxEnabled = pMaxEnabled->getValue();
+                 }
+ 
++                // Issue 062, round 2: the joint angle is known modulo 360 deg; both limits read it on the branch
++                // nearest the middle of [min, max] (an angle inside the range is read inside, one outside next to
++                // the nearer limit). Only when both limits are enabled; one limit keeps the branch nearest 0.
++                double referenceDeg = 0.0;
++                bool hasReference = minEnabled && maxEnabled;
++                if (hasReference) {
++                    referenceDeg = 0.5 * (minAngle + maxAngle);
++                }
++
+                 if (minEnabled) {
+                     auto limit = ASMTRotationLimit::With();
++                    if (hasReference) {
++                        limit->setReferenceAngle(Base::toRadians(referenceDeg));
++                    }
+                     limit->setName(joint->getFullName() + "-LimitRotMin");
+                     limit->setMarkerI(fullMarkerNameI);
+                     limit->setMarkerJ(fullMarkerNameJ);
+@@ -2174,10 +3402,14 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+                     limit->setlimit(std::to_string(minAngle) + "*pi/180.0");
+                     limit->settol("1.0e-9");
+                     mbdAssembly->addLimit(limit);
++                    noteSimulationLimit(limit->name, true, false, minAngle);
+                 }
+ 
+                 if (maxEnabled) {
+                     auto limit2 = ASMTRotationLimit::With();
++                    if (hasReference) {
++                        limit2->setReferenceAngle(Base::toRadians(referenceDeg));
++                    }
+                     limit2->setName(joint->getFullName() + "-LimitRotMax");
+                     limit2->setMarkerI(fullMarkerNameI);
+                     limit2->setMarkerJ(fullMarkerNameJ);
+@@ -2185,6 +3417,7 @@ std::vector<std::shared_ptr<MbD::ASMTJoint>> AssemblyObject::makeMbdJoint(App::D
+                     limit2->setlimit(std::to_string(maxAngle) + "*pi/180.0");
+                     limit2->settol("1.0e-9");
+                     mbdAssembly->addLimit(limit2);
++                    noteSimulationLimit(limit2->name, true, true, maxAngle);
+                 }
+             }
+         }
+@@ -2410,8 +3643,12 @@ void AssemblyObject::getRackPinionMarkers(
+         yawAdjustment = -yawAdjustment;
+     }
+ 
+-    // Create a yaw rotation around the Z axis
+-    Base::Rotation yawRotation(currentZAxis, yawAdjustment);
++    // Create a yaw rotation around the Z axis of rot. It is applied on the right of rot, i.e. in the frame of rot,
++    // so its axis is the local Z (0, 0, 1). Issue 059: the axis used to be currentZAxis, the same axis expressed
++    // in the rack frame; that equals the local Z only when the pinion axis is the rack's Z. For any other pinion
++    // axis the rack marker's Z left the pinion axis (perpendicular to it for a pinion along Y), the rack-pinion
++    // angle became degenerate, the Jacobian singular and the redundancy removal looped for ever.
++    Base::Rotation yawRotation(Base::Vector3d(0, 0, 1), yawAdjustment);
+ 
+     // Combine the initial rotation with the yaw adjustment
+     Base::Rotation adjustedRotation = rot * yawRotation;
+@@ -2483,6 +3720,534 @@ int AssemblyObject::slidingPartIndex(App::DocumentObject* joint)
+     return slidingFound;
+ }
+ 
++namespace
++{
++// Issues 060/064: what the reference of one side of a line-and-axis joint (rack and pinion, pin-slot) is.
++enum class RefShape
++{
++    Line,   // straight edge: the JCS z is the line
++    Axis,   // circle, cylinder, cone, surface of revolution: the JCS z is the axis
++    Plane,  // planar face: the JCS z is the normal
++    Other
++};
++
++RefShape refShapeOf(App::DocumentObject* joint, const char* refName)
++{
++    const std::string type = getElementTypeFromProp(joint, refName);
++    const std::string elt = getElementFromProp(joint, refName);
++    auto* obj = getLinkedObjFromRef(joint, refName);
++    if (!obj || elt.empty()) {
++        return RefShape::Other;
++    }
++    try {
++        if (type == "Edge") {
++            if (isEdgeType(obj, elt, GeomAbs_Line)) {
++                return RefShape::Line;
++            }
++            if (isEdgeType(obj, elt, GeomAbs_Circle)) {
++                return RefShape::Axis;
++            }
++        }
++        else if (type == "Face") {
++            if (isFaceType(obj, elt, GeomAbs_Cylinder) || isFaceType(obj, elt, GeomAbs_Cone)
++                || isFaceType(obj, elt, GeomAbs_SurfaceOfRevolution)) {
++                return RefShape::Axis;
++            }
++            if (isFaceType(obj, elt, GeomAbs_Plane)) {
++                return RefShape::Plane;
++            }
++        }
++    }
++    catch (...) {
++    }
++    return RefShape::Other;
++}
++
++// Direction of the line in world coordinates, perpendicular to the axis. A straight edge: its JCS z (the edge)
++// projected on the plane normal to the axis. A planar face: the line of that face normal to the axis (normal x axis)
++// when the face is not normal to the axis (a rack face beside the pinion), else the face's JCS x (a slot bottom
++// picked in the plane of the motion). Anything else: JCS z, then JCS x. Zero vector when nothing gives a direction
++// at least 60 deg away from the axis.
++Base::Vector3d lineDirection(const Base::Placement& lineJcs, Base::Vector3d axis, RefShape shape = RefShape::Other)
++{
++    axis.Normalize();
++    if (shape == RefShape::Plane) {
++        Base::Vector3d n = lineJcs.getRotation().multVec(Base::Vector3d::UnitZ);
++        if (std::abs(n * axis) < 0.5) {
++            Base::Vector3d d = n.Cross(axis);
++            d.Normalize();
++            return d;
++        }
++    }
++    const bool faceInPlane = shape == RefShape::Plane;
++    for (const auto& local : {Base::Vector3d::UnitZ, Base::Vector3d::UnitX}) {
++        if (faceInPlane && local == Base::Vector3d::UnitZ) {
++            continue;  // the normal of a face in the plane of motion is the axis itself
++        }
++        Base::Vector3d v = lineJcs.getRotation().multVec(local);
++        Base::Vector3d d = v - axis * (v * axis);
++        if (d.Length() >= 0.5) {
++            d.Normalize();
++            return d;
++        }
++    }
++    return Base::Vector3d();
++}
++
++// PinSlot: the slot recognition of CPP-2 rounds 2-5 (slot frame from the walls / outline of a face) is NOT part of
++// this build. It is not finished.
++
++void appendNumber(std::string& out, double v)
++{
++    char buf[32];
++    std::snprintf(buf, sizeof(buf), "%.9g;", std::abs(v) < 1e-12 ? 0.0 : v);
++    out += buf;
++}
++
++void appendPlacement(std::string& out, const Base::Placement& plc)
++{
++    const Base::Vector3d p = plc.getPosition();
++    double q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 1.0;
++    plc.getRotation().getValue(q0, q1, q2, q3);
++    if (q3 < 0.0) {  // q and -q are the same rotation
++        q0 = -q0, q1 = -q1, q2 = -q2, q3 = -q3;
++    }
++    for (double v : {p.x, p.y, p.z, q0, q1, q2, q3}) {
++        appendNumber(out, v);
++    }
++}
++
++void appendReference(std::string& out, App::DocumentObject* joint, const char* refName)
++{
++    auto* ref = joint->getPropertyByName<App::PropertyXLinkSub>(refName);
++    if (!ref || !ref->getValue()) {
++        out += "-;";
++        return;
++    }
++    // Object names only: the document name changes when the file is saved under another name or opened again.
++    out += ref->getValue()->getNameInDocument();
++    for (const auto& sub : ref->getSubValues()) {
++        out += ":" + sub;
++    }
++    out += ";";
++}
++
++// FNV-1a, 64 bit (Fowler, Noll, Vo; public domain), split in two exactly representable doubles.
++std::pair<double, double> fingerprintHash(const std::string& text)
++{
++    std::uint64_t h = 14695981039346656037ull;
++    for (unsigned char c : text) {
++        h ^= c;
++        h *= 1099511628211ull;
++    }
++    return {static_cast<double>(h >> 32), static_cast<double>(h & 0xffffffffull)};
++}
++
++constexpr double phaseStateVersion = 1.0;
++
++}  // namespace
++
++int AssemblyObject::lineSideOfJoint(App::DocumentObject* joint, std::string* why)
++{
++    // Issues 060/064. The side that carries the line (the rack, the slot) is read from the geometry of the two
++    // references: an axis (circle, cylinder, ...) against a line or plane. Only when the references do not tell,
++    // a slide along a side's JCS z allowed by another joint of that side's part decides (the stock rule, with the
++    // axes compared in world coordinates instead of Euler pitch/roll); else Reference1 is the line side.
++    const RefShape s1 = refShapeOf(joint, "Reference1");
++    const RefShape s2 = refShapeOf(joint, "Reference2");
++    auto isLineLike = [](RefShape s) {
++        return s == RefShape::Line || s == RefShape::Plane;
++    };
++    int side = 0;
++    if (s1 == RefShape::Axis && s2 != RefShape::Axis) {
++        side = 2;
++    }
++    else if (s2 == RefShape::Axis && s1 != RefShape::Axis) {
++        side = 1;
++    }
++    else if (isLineLike(s1) && !isLineLike(s2)) {
++        side = 1;
++    }
++    else if (isLineLike(s2) && !isLineLike(s1)) {
++        side = 2;
++    }
++    else {
++        auto slidesAlong = [&](const char* refName, const char* plcName) {
++            App::DocumentObject* part = getMovingPartFromRef(joint, refName);
++            Base::Vector3d z = getJointSideGlobalPlacement(joint, refName, plcName).getRotation().multVec(
++                Base::Vector3d::UnitZ
++            );
++            for (auto* jt : getJoints()) {
++                JointType t = getJointType(jt);
++                if (jt == joint || (t != JointType::Slider && t != JointType::Cylindrical)) {
++                    continue;
++                }
++                for (const auto& [r, p] : {std::pair {"Reference1", "Placement1"}, {"Reference2", "Placement2"}}) {
++                    if (getMovingPartFromRef(jt, r) != part) {
++                        continue;
++                    }
++                    Base::Vector3d a = getJointSideGlobalPlacement(jt, r, p).getRotation().multVec(
++                        Base::Vector3d::UnitZ
++                    );
++                    if (std::abs(std::abs(a * z) - 1.0) < 1.0e-9) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        };
++        const bool slide1 = slidesAlong("Reference1", "Placement1");
++        const bool slide2 = slidesAlong("Reference2", "Placement2");
++        side = (slide2 && !slide1) ? 2 : 1;
++        FC_LOG("Assembly: joint " << joint->getFullLabel() << ": line side " << side
++                                  << " (references do not tell which side is the line)");
++    }
++    const char* lineRef = side == 1 ? "Reference1" : "Reference2";
++    const char* linePlc = side == 1 ? "Placement1" : "Placement2";
++    const char* axisRef = side == 1 ? "Reference2" : "Reference1";
++    const char* axisPlc = side == 1 ? "Placement2" : "Placement1";
++    Base::Vector3d axis = getJointSideGlobalPlacement(joint, axisRef, axisPlc).getRotation().multVec(
++        Base::Vector3d::UnitZ
++    );
++    if (lineDirection(getJointSideGlobalPlacement(joint, lineRef, linePlc), axis, side == 1 ? s1 : s2).Length()
++        < 0.5) {
++        if (why) {
++            *why = "the line of its " + std::string(lineRef)
++                + " is parallel to the axis of the other reference; nothing can roll or slide.";
++        }
++        return 0;
++    }
++    return side;
++}
++
++std::string AssemblyObject::makeLineAxisMarker(
++    App::DocumentObject* joint,
++    int lineSide,
++    std::string* why,
++    std::string* role
++)
++{
++    // Issues 060/064. Marker of the rack / slot, fixed in the rack / slot part. Stock put the origin at the
++    // pinion's current position, so the rack-and-pinion constant depended on the configuration of every solve;
++    // a fixed origin makes it a property of the joint (it can be kept between solves, see notePhaseJoint).
++    // Rack and pinion: origin = the rack's JCS origin, z = the pinion axis, x = the rack line oriented so that the
++    // pinion rolls without slip (round 2: the orientation came from the pick type / edge orientation before).
++    // Pin slot: the centre line of the slot from the slot geometry (round 2: the picked element's own line / local
++    // x before, which put the pin on a wall, across the slot or along a wrong axis).
++    const char* lineRef = lineSide == 1 ? "Reference1" : "Reference2";
++    const char* linePlc = lineSide == 1 ? "Placement1" : "Placement2";
++    const char* axisRef = lineSide == 1 ? "Reference2" : "Reference1";
++    const char* axisPlc = lineSide == 1 ? "Placement2" : "Placement1";
++    App::DocumentObject* part = getMovingPartFromRef(joint, lineRef);
++    App::DocumentObject* obj = getObjFromJointRef(joint, lineRef);
++    auto* ref = joint->getPropertyByName<App::PropertyXLinkSub>(lineRef);
++    if (!part || !obj || !ref) {
++        if (why) {
++            *why = "its " + std::string(lineRef) + " is bad.";
++        }
++        return "";
++    }
++    const Base::Placement lineJcs = getJointSideGlobalPlacement(joint, lineRef, linePlc);
++    const Base::Placement axisJcs = getJointSideGlobalPlacement(joint, axisRef, axisPlc);
++    Base::Vector3d axis = axisJcs.getRotation().multVec(Base::Vector3d::UnitZ);
++    axis.Normalize();
++    const JointType type = getJointType(joint);
++    Base::Vector3d origin = lineJcs.getPosition();
++    Base::Vector3d z = axis;
++    Base::Vector3d x;
++    x = lineDirection(lineJcs, axis, refShapeOf(joint, lineRef));
++    if (x.Length() < 0.5) {
++        if (why) {
++            *why = "the line of its " + std::string(lineRef) + " is parallel to the axis of the other reference.";
++        }
++        return "";
++    }
++    if (type == JointType::RackPinion) {
++        // No slip at the pitch point. The constraint is x_IJ + r * thez_IJ = c (x_IJ: travel of the pinion centre C
++        // along the rack's x, thez_IJ: turn of the pinion about z relative to the rack). With d = C - (rack line),
++        // normal to x and z, the contact point is P = C - d. Its velocity v_C + w z x (P - C) = v_C - w z x d is
++        // zero (no slip), so v_C = w z x d = -w (d x z). The constraint needs v_C . x = -r w, hence
++        // (d x z) . x = r > 0: x = unit(d x z), whatever element of the rack was picked and however it runs.
++        Base::Vector3d d = axisJcs.getPosition() - origin;
++        d = d - x * (d * x) - z * (d * z);
++        std::string sideRole;
++        if (d.Length() > Precision::Confusion()) {
++            if ((d.Cross(z)) * x < 0.0) {
++                x = -x;
++                sideRole = "n";
++            }
++            else {
++                sideRole = "p";
++            }
++        }
++        else {
++            // the pinion axis lies on the rack line: no side, keep the pick's direction (logged)
++            FC_WARN("Assembly: rack and pinion '" << joint->getFullLabel()
++                                                  << "': the pinion axis is on the rack line; the rolling "
++                                                     "direction cannot be told from the geometry");
++            sideRole = "0";
++        }
++        auto* rev = joint->getPropertyByName<App::PropertyBool>("ReverseDirection");
++        if (rev && rev->getValue()) {
++            x = -x;
++            sideRole += "r";
++        }
++        if (role) {
++            *role = sideRole;
++        }
++    }
++    Base::Rotation rot = Base::Rotation::makeRotationByAxes(x, z.Cross(x), z, "ZXY");
++    Base::Placement plc(origin, rot);
++    plc = getGlobalPlacement(part, ref).inverse() * plc;
++
++    MbDPartData data = getMbDData(part);
++    if (!data.offsetPlc.isIdentity()) {
++        plc = data.offsetPlc * plc;
++    }
++    std::string markerName = joint->getFullName();
++    auto mbdMarker = makeMbdMarker(markerName, plc);
++    data.part->addMarker(mbdMarker);
++    return "/OndselAssembly/" + data.part->name + "/" + markerName;
++}
++
++std::string AssemblyObject::phaseFingerprint(App::DocumentObject* joint)
++{
++    // Everything the phase constant and the angle terms are measured from: the joint type, its dimensions, the
++    // references and their JCS. Any change of the joint definition gives a new fingerprint, and the constant is
++    // then taken again from the configuration (as stock does for every solve).
++    std::string out;
++    if (isCouplingObject(joint)) {
++        out = "coupling;";
++        appendNumber(out, joint->getPropertyByName<App::PropertyFloat>("Ratio")->getValue());
++        for (const char* name : {"Coordinate1", "Coordinate2"}) {
++            auto* e = joint->getPropertyByName<App::PropertyEnumeration>(name);
++            out += e && e->getValueAsString() ? e->getValueAsString() : "-";
++            out += ";";
++        }
++        for (const char* name : {"Joint1", "Joint2"}) {
++            auto* l = joint->getPropertyByName<App::PropertyLink>(name);
++            App::DocumentObject* j = l ? l->getValue() : nullptr;
++            out += j ? phaseFingerprint(j) : std::string("-");
++            out += "/";
++        }
++        return out;
++    }
++    appendNumber(out, static_cast<double>(getJointType(joint)));
++    appendNumber(out, getJointDistance(joint));
++    appendNumber(out, getJointDistance2(joint));
++    appendPlacement(out, getPlacementFromProp(joint, "Placement1"));
++    appendPlacement(out, getPlacementFromProp(joint, "Placement2"));
++    appendReference(out, joint, "Reference1");
++    appendReference(out, joint, "Reference2");
++    return out;
++}
++
++std::vector<double> AssemblyObject::storedPhaseState(App::DocumentObject* joint, const std::string& fingerprint)
++{
++    auto [hi, lo] = fingerprintHash(fingerprint);
++    auto valid = [&](const std::vector<double>& v) {
++        return v.size() >= 4 && v[0] == phaseStateVersion && v[1] == hi && v[2] == lo;
++    };
++    auto it = pendingPhaseStates.find(joint->getNameInDocument());
++    if (it != pendingPhaseStates.end() && valid(it->second)) {
++        return {it->second.begin() + 3, it->second.end()};
++    }
++    if (auto* prop = joint->getPropertyByName<App::PropertyFloatList>("TransmissionPhase")) {
++        const std::vector<double>& v = prop->getValues();
++        if (valid(v)) {
++            return {v.begin() + 3, v.end()};
++        }
++    }
++    return {};
++}
++
++void AssemblyObject::notePhaseJoint(
++    App::DocumentObject* joint,
++    const std::shared_ptr<MbD::ASMTJoint>& mbdJoint,
++    const std::string& role
++)
++{
++    // Issues 060/061: a transmission or coupling keeps its phase between separate solves. The constant and the
++    // continuous angles of the last successful solve are handed to the solver (the angles pick the branch of the
++    // placements, which know an angle only modulo 2 pi); without a stored state the constant is taken from the
++    // start configuration, as before.
++    PhaseJoint pj;
++    pj.joint = joint;
++    pj.mbdJoint = mbdJoint;
++    pj.fingerprint = phaseFingerprint(joint) + "|" + role;
++    mbdJoint->phaseState = storedPhaseState(joint, pj.fingerprint);
++    phaseJoints[joint->getNameInDocument()] = pj;
++}
++
++void AssemblyObject::capturePhaseStates()
++{
++    for (auto& [name, pj] : phaseJoints) {
++        std::vector<double> state = pj.mbdJoint ? pj.mbdJoint->phaseStateOut() : std::vector<double>();
++        if (state.empty()) {
++            continue;
++        }
++        auto [hi, lo] = fingerprintHash(pj.fingerprint);
++        std::vector<double> v {phaseStateVersion, hi, lo};
++        v.insert(v.end(), state.begin(), state.end());
++        pendingPhaseStates[name] = v;
++    }
++}
++
++void AssemblyObject::commitPhaseStates()
++{
++    // The model that produced the placements being recorded as solved is the current one.
++    capturePhaseStates();
++    for (auto& [name, v] : pendingPhaseStates) {
++        auto it = phaseJoints.find(name);
++        if (it == phaseJoints.end() || !it->second.joint || !it->second.joint->isAttachedToDocument()) {
++            continue;
++        }
++        auto* prop = it->second.joint->getPropertyByName<App::PropertyFloatList>("TransmissionPhase");
++        if (!prop) {
++            continue;
++        }
++        const std::vector<double>& old = prop->getValues();
++        bool same = old.size() == v.size();
++        for (size_t i = 0; same && i < v.size(); i++) {
++            same = std::abs(old[i] - v[i]) <= 1.0e-12 * std::max(1.0, std::abs(v[i]));
++        }
++        if (!same) {
++            prop->setValues(v);
++        }
++    }
++    pendingPhaseStates.clear();
++}
++
++void AssemblyObject::jointCouplings(const std::vector<App::DocumentObject*>& joints)
++{
++    // Issue 061: a joint coupling (motion link) relates the coordinates of two joints, qB = Ratio * qA + c. It is
++    // not a joint between two parts: it is given to the solver after the joints it couples, with their markers.
++    JointGroup* jointGroup = getJointGroup();
++    if (!jointGroup) {
++        return;
++    }
++    std::unordered_set<App::DocumentObject*> active(joints.begin(), joints.end());
++    Base::PyGILStateLocker lock;
++    // Round 2: the couplings of flexible sub-assemblies are solved here too, as their joints are (getJoints with
++    // sub-assembly joints; AssemblyLink::synchronizeJoints copies the couplings onto the sub-assembly's joints).
++    std::vector<App::DocumentObject*> candidates = jointGroup->getObjects();
++    for (auto* sub : getSubAssemblies()) {
++        if (!sub || sub->isRigid()) {
++            continue;
++        }
++        if (auto* subGroup = Assembly::getJointGroup(sub)) {
++            const auto& objs = subGroup->getObjects();
++            candidates.insert(candidates.end(), objs.begin(), objs.end());
++        }
++    }
++    for (auto* obj : candidates) {
++        if (!isCouplingObject(obj)) {
++            continue;
++        }
++        auto* suppressed = obj->getPropertyByName<App::PropertyBool>("Suppressed");
++        if ((suppressed && suppressed->getValue()) || obj->isError()) {
++            continue;
++        }
++        auto malformed = [&](const std::string& why) {
++            if (!quietPass) {
++                Base::Console().warning(
++                    "Assembly: joint coupling '{}' is not applied: {}\n",
++                    obj->getFullLabel(),
++                    why
++                );
++            }
++            std::string name = obj->getNameInDocument();
++            if (std::find(lastMalformedJoints.begin(), lastMalformedJoints.end(), name)
++                == lastMalformedJoints.end()) {
++                lastMalformedJoints.push_back(name);
++            }
++            lastHasMalformedConstraints = true;
++        };
++        App::DocumentObject* j[2] = {
++            obj->getPropertyByName<App::PropertyLink>("Joint1")->getValue(),
++            obj->getPropertyByName<App::PropertyLink>("Joint2")->getValue()
++        };
++        if (!j[0] || !j[1] || j[0] == j[1]) {
++            malformed("it needs two different joints.");
++            continue;
++        }
++        bool skip = false;
++        for (auto* jt : j) {
++            auto* s = jt->getPropertyByName<App::PropertyBool>("Suppressed");
++            if (s && s->getValue()) {
++                skip = true;  // a suppressed joint takes its couplings with it
++            }
++        }
++        if (skip) {
++            continue;
++        }
++        if (!active.contains(j[0]) || !active.contains(j[1])) {
++            continue;  // not solved in this model (not connected to a grounded part)
++        }
++        int kind[2] = {0, 0};
++        size_t axis[2] = {2, 2};
++        std::string markers[2][2];
++        std::string bad;
++        for (int k = 0; k < 2; k++) {
++            auto it = jointMarkers.find(j[k]);
++            if (it == jointMarkers.end()) {
++                bad = "joint '" + j[k]->getFullLabel() + "' is not given to the solver.";
++                break;
++            }
++            auto* mode = obj->getPropertyByName<App::PropertyEnumeration>(k == 0 ? "Coordinate1" : "Coordinate2");
++            std::string m = mode && mode->getValueAsString() ? mode->getValueAsString() : "Automatic";
++            const JointType t = it->second.type;
++            const bool canTranslate = t == JointType::Slider || t == JointType::Cylindrical;
++            const bool canRotate = t == JointType::Revolute || t == JointType::Cylindrical;
++            bool rotation = false;
++            if (m == "Rotation") {
++                rotation = true;
++            }
++            else if (m == "Translation") {
++                rotation = false;
++            }
++            else {
++                rotation = !canTranslate || t == JointType::Cylindrical;
++            }
++            if ((rotation && !canRotate) || (!rotation && !canTranslate)) {
++                bad = "joint '" + j[k]->getFullLabel() + "' has no free "
++                    + (rotation ? "rotation" : "translation") + " to couple.";
++                break;
++            }
++            kind[k] = rotation ? 1 : 0;
++            axis[k] = (!rotation && it->second.lineMarkerX) ? 0 : 2;
++            markers[k][0] = it->second.markerI;
++            markers[k][1] = it->second.markerJ;
++        }
++        if (!bad.empty()) {
++            malformed(bad);
++            continue;
++        }
++        // Ratio is given in mm and degrees; the solver measures angles in radians.
++        double ratio = obj->getPropertyByName<App::PropertyFloat>("Ratio")->getValue();
++        const double degToRad = std::numbers::pi / 180.0;
++        if (kind[1] == 1) {
++            ratio *= degToRad;
++        }
++        if (kind[0] == 1) {
++            ratio /= degToRad;
++        }
++        auto mbdJoint = CREATE<ASMTCouplingJoint>::With();
++        mbdJoint->setName(obj->getFullName());
++        mbdJoint->setMarkerI(markers[0][0]);
++        mbdJoint->setMarkerJ(markers[0][1]);
++        mbdJoint->markerK = markers[1][0];
++        mbdJoint->markerL = markers[1][1];
++        mbdJoint->kindA = kind[0];
++        mbdJoint->kindB = kind[1];
++        mbdJoint->axisA = axis[0];
++        mbdJoint->axisB = axis[1];
++        mbdJoint->ratio = ratio;
++        notePhaseJoint(obj, mbdJoint);
++        mbdAssembly->addJoint(mbdJoint);
++    }
++}
++
+ bool AssemblyObject::isMbDJointValid(App::DocumentObject* joint)
+ {
+     // When dragging a part, we are bundling fixed parts together.
+@@ -2496,7 +4261,7 @@ bool AssemblyObject::isMbDJointValid(App::DocumentObject* joint)
+ 
+     // If this joint is self-referential it must be ignored.
+     if (getMbDPart(part1) == getMbDPart(part2)) {
+-        Base::Console().warning(
++        if (!quietPass) Base::Console().warning(
+             "Assembly: Ignoring joint ({}) because its parts are connected by a fixed "
+             "joint bundle. This joint is a conflicting or redundant constraint.\n",
+             joint->getFullLabel()
+diff --git a/src/Mod/Assembly/App/AssemblyObject.h b/src/Mod/Assembly/App/AssemblyObject.h
+index 63bb7168d883a97ee35cb150be3f205840b881f3..c40fb38903e3b54999274325f74fdf616f4e2187 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.h
++++ b/src/Mod/Assembly/App/AssemblyObject.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -90,6 +91,7 @@ public:
+ 
+     App::DocumentObjectExecReturn* execute() override;
+     void onChanged(const App::Property* prop) override;
++    void onDocumentRestored() override;
+     /* Solve the assembly. It will update first the joints, solve, update placements of the parts
+     and redraw the joints Args : enableRedo : This store initial positions to enable undo while
+     being in an active transaction (joint creation).*/
+@@ -108,6 +110,8 @@ public:
+     bool requiresRigidSolveForMove(const std::vector<App::DocumentObject*>& movedParts);
+ 
+     Base::Placement getMbdPlacement(std::shared_ptr<MbD::ASMTPart> mbdPart);
++    // world = solver + solverShift() (round 3: a far model is solved translated to the origin)
++    Base::Vector3d solverShift() const;
+     bool validateNewPlacements();
+     void setNewPlacements();
+     static void redrawJointPlacements(std::vector<App::DocumentObject*> joints);
+@@ -153,6 +157,31 @@ public:
+         std::string& markerNameJ
+     );
+     int slidingPartIndex(App::DocumentObject* joint);
++    // Issues 060/064: the side of a rack-and-pinion / pin-slot joint that carries the line (rack, slot): 1 or 2,
++    // 0 when the geometry cannot be a line-and-axis pair (the joint is then reported, never dropped silently).
++    int lineSideOfJoint(App::DocumentObject* joint, std::string* why = nullptr);
++    // Marker on the line side. Rack and pinion: origin at the rack's JCS origin, z = the pinion axis, x = the rack
++    // line oriented by the no-slip condition (and ReverseDirection). Pin slot: origin on the centre line of the
++    // slot, x along the slot, z = the normal of the slot plane (both from the slot geometry). role (optional) gets
++    // the orientation that was chosen, for the phase fingerprint.
++    std::string makeLineAxisMarker(
++        App::DocumentObject* joint,
++        int lineSide,
++        std::string* why = nullptr,
++        std::string* role = nullptr
++    );
++    // Issue 061: joint couplings (motion links) of the joints handed to the solver.
++    void jointCouplings(const std::vector<App::DocumentObject*>& joints);
++    // Issues 060/061: phase state of transmissions and couplings (see MbD::Constraint::phaseState).
++    std::string phaseFingerprint(App::DocumentObject* joint);
++    std::vector<double> storedPhaseState(App::DocumentObject* joint, const std::string& fingerprint);
++    void notePhaseJoint(
++        App::DocumentObject* joint,
++        const std::shared_ptr<MbD::ASMTJoint>& mbdJoint,
++        const std::string& role = std::string()
++    );
++    void capturePhaseStates();
++    void commitPhaseStates();
+ 
+     void jointParts(std::vector<App::DocumentObject*> joints);
+     JointGroup* getJointGroup() const;
+@@ -269,6 +298,53 @@ private:
+     void updateRigidPlacementCache();
+     void prepareMbdForIslandDrag(std::vector<App::DocumentObject*> dragParts);
+ 
++    // Solver correctness and diagnostics (issues 059, 062, 063, 065).
++    // One build-and-solve of the MbD model. anchors: parts held at their current placement by a temporary fixing
++    // joint (065: the part the user moved keeps its placement, the joints carry the others). limitDragParts: parts
++    // that keep their position with the drag weight while the joint limits are enforced (062). Returns 0, -1
++    // (solver error), -3 (conflicting constraints: a removed constraint that does not hold) or -6 (nothing
++    // grounded); placements are written only on 0.
++    // A part held by a temporary fixing joint at target (065). With a start, the part starts at it (its last
++    // solved placement) and the anchor carries it to target: transmission phases (rack and pinion, gear, screw,
++    // belt) and angle branches are then taken from a consistent state (060).
++    struct AnchorSpec
++    {
++        App::DocumentObject* part {nullptr};
++        Base::Placement target;
++        bool hasStart {false};
++        Base::Placement start;
++    };
++    // withLimits runs the limit pass (only the final pass does; the trial passes find the edit, the final pass
++    // enforces the limits and gives the status).
++    int solvePass(
++        const std::vector<AnchorSpec>& anchors,
++        const std::vector<App::DocumentObject*>& limitDragParts,
++        bool saveUndo,
++        bool trial = false,
++        bool withLimits = true
++    );
++    std::vector<AnchorSpec> makeAnchorSpecs(const std::vector<App::DocumentObject*>& moved, bool withStart);
++    int solveAnchoredFromLastSolve(const std::vector<AnchorSpec>& specs, bool saveUndo);
++    int solveDragPass(const std::vector<App::DocumentObject*>& moved);
++    std::vector<App::DocumentObject*> getPartsMovedSinceLastSolve();
++    // A grounded part the user placed since the last solve carries the parts jointed to it (round 3).
++    void carryWithMovedGroundedParts();
++    // The conditioning of a fresh solver model (ASMTAssembly::conditionBodyFrames).
++    void conditionSolverModel();
++    void recordSolvedPlacements();
++    // After a file is opened the placements stored in it are the last solved state (issue 065, round 2).
++    void recordRestoredPlacements();
++    bool lastSolvedPlacement(App::DocumentObject* obj, Base::Placement& plc) const;
++    bool hasUnsatisfiedConstraints();
++    double solverLengthScale();
++    std::unordered_set<App::DocumentObject*> partsConnectedTo(
++        const std::unordered_set<App::DocumentObject*>& roots,
++        const std::vector<App::DocumentObject*>& joints
++    );
++    void collectMalformedJoints();
++    void noteUnsupportedLimits(App::DocumentObject* joint, JointType jointType);
++    int stopSimulationAtLimits();
++
+     std::shared_ptr<MbD::ASMTAssembly> mbdAssembly;
+ 
+     std::unordered_map<App::DocumentObject*, MbDPartData> objectPartMap;
+@@ -281,6 +357,54 @@ private:
+ 
+     std::vector<std::pair<App::DocumentObject*, Base::Placement>> previousPositions;
+ 
++    // Issues 060/061: transmissions and couplings of the current solver model (joint name -> solver joint and the
++    // fingerprint of the joint definition), their states after the last successful pass of the running solve
++    // (continuation sub-steps build a new model each), and the markers every joint got (for couplings).
++    struct PhaseJoint
++    {
++        App::DocumentObject* joint {nullptr};
++        std::shared_ptr<MbD::ASMTJoint> mbdJoint;
++        std::string fingerprint;
++    };
++    std::unordered_map<std::string, PhaseJoint> phaseJoints;
++    std::unordered_map<std::string, std::vector<double>> pendingPhaseStates;
++    struct JointMarkers
++    {
++        std::string markerI, markerJ;
++        JointType type {};
++        bool lineMarkerX {false};  // pin-slot: the travel is along x of marker I
++    };
++    std::unordered_map<App::DocumentObject*, JointMarkers> jointMarkers;
++
++    // Placement of every solved part after the last successful solve, by object name (065).
++    std::unordered_map<std::string, Base::Placement> lastSolvedPlacements;
++    // Placements written during the running solve(), with their value before it (restored when it fails).
++    std::unordered_map<App::DocumentObject*, Base::Placement> placementJournal;
++    bool journalActive {false};
++    // Round 4: placements the grounded-part carry wrote in the running solve(). They belong to the state every
++    // pass of that solve starts from (a fallback pass restores them, not the journal's pre-carry values); only a
++    // failed solve goes back to the journal.
++    std::unordered_map<App::DocumentObject*, Base::Placement> carriedPlacements;
++    // Round 5 (MINOR 3 of the r4 review): the edit reference ("moved since the last solve") belongs to the undo
++    // copy as much as the placements do. solveStartReference is the reference before the running solve() (before
++    // the grounded-part carry); savePlacementsForUndo keeps it with the undo copy and undoSolve restores it.
++    std::unordered_map<std::string, Base::Placement> solveStartReference;
++    std::unordered_map<std::string, Base::Placement> undoReference;
++    bool hasUndoReference {false};
++    // True during a trial pass: the passes that only try an edit do not repeat the warnings of the final pass.
++    bool quietPass {false};
++
++    // Joint limits of a simulation (062): the solver stops the run at the one it reaches; this names it.
++    struct SimulationLimit
++    {
++        std::string limitName;
++        std::string jointLabel;
++        bool angular {false};
++        bool isMax {false};
++        double value {0.0};
++    };
++    std::vector<SimulationLimit> simulationLimits;
++
+     bool bundleFixed;
+ 
+     // True while solve() is running; breaks the solve()/updateSolveStatus() cycle.
+@@ -297,6 +421,8 @@ private:
+     std::vector<std::string> lastConflictingJoints;
+     std::vector<std::string> lastPartialRedundantJoints;
+     std::vector<std::string> lastMalformedJoints;
++    // CPP-1d: joints the last pass left on their opposite spin branch (no admissible placement found).
++    std::vector<std::string> lastOppositeBranchJoints;
+ };
+ 
+ }  // namespace Assembly
+diff --git a/src/Mod/Assembly/App/AssemblyObject.pyi b/src/Mod/Assembly/App/AssemblyObject.pyi
+index 95db04dc83b64ac2da040478fdd992248c148b15..35208556ae130cded53a49f8aecc6555411b94a1 100644
+--- a/src/Mod/Assembly/App/AssemblyObject.pyi
++++ b/src/Mod/Assembly/App/AssemblyObject.pyi
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ from __future__ import annotations
+ 
+@@ -78,6 +79,18 @@ class AssemblyObject(Part):
+         """Return Number of frames"""
+         ...
+ 
++    @constmethod
++    def getSolverStatus(self) -> dict:
++        """
++        Status of the last solve.
++
++        Returns a dict: 'status' (0, or the error code of solve()), 'dof' (degrees of freedom left),
++        'conflicting', 'redundant', 'partiallyRedundant', 'malformed' (lists of joint names).
++        A conflicting joint is one whose constraint the solver had to drop and that does not hold;
++        a redundant joint holds although the solver did not need it.
++        """
++        ...
++
+     @constmethod
+     def updateSolveStatus(self) -> Any:
+         """updateSolveStatus()
+diff --git a/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp b/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
+index ddd002de8afee318291be92003d31df7bc07a749..8a59daccbb7d914670dd407c84f6419f726adc93 100644
+--- a/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
++++ b/src/Mod/Assembly/App/AssemblyObjectPyImp.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2024 Ondsel <development@ondsel.com>                     *
+@@ -112,6 +113,29 @@ PyObject* AssemblyObjectPy::numberOfFrames(PyObject* args) const
+     return Py_BuildValue("k", ret);
+ }
+ 
++PyObject* AssemblyObjectPy::getSolverStatus(PyObject* args) const
++{
++    if (!PyArg_ParseTuple(args, "")) {
++        return nullptr;
++    }
++    auto* assembly = this->getAssemblyObjectPtr();
++    auto toList = [](const std::vector<std::string>& names) {
++        Py::List list;
++        for (const auto& name : names) {
++            list.append(Py::String(name));
++        }
++        return list;
++    };
++    Py::Dict ret;
++    ret.setItem("status", Py::Long(assembly->getLastSolverStatus()));
++    ret.setItem("dof", Py::Long(assembly->getLastDoF()));
++    ret.setItem("conflicting", toList(assembly->getLastConflicting()));
++    ret.setItem("redundant", toList(assembly->getLastRedundant()));
++    ret.setItem("partiallyRedundant", toList(assembly->getLastPartiallyRedundant()));
++    ret.setItem("malformed", toList(assembly->getLastMalformed()));
++    return Py::new_reference_to(ret);
++}
++
+ PyObject* AssemblyObjectPy::updateSolveStatus(PyObject* args) const
+ {
+     if (!PyArg_ParseTuple(args, "")) {
+diff --git a/src/Mod/Assembly/App/AssemblyUtils.h b/src/Mod/Assembly/App/AssemblyUtils.h
+index 5296675ffa8a5e8c9afcb187203fb0ac2974ec83..a863693af814b7622d2a5565d8b2bb911c327d6a 100644
+--- a/src/Mod/Assembly/App/AssemblyUtils.h
++++ b/src/Mod/Assembly/App/AssemblyUtils.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -64,6 +65,9 @@ enum class JointType
+     Screw,
+     Gears,
+     Belt,
++    // Issue 064 (appended: the enumeration index is stored in files).
++    PinSlot,
++    Planar,
+ };
+ 
+ enum class GeometryType
+diff --git a/src/Mod/Assembly/CommandCreateJoint.py b/src/Mod/Assembly/CommandCreateJoint.py
+index b5e21640743da0887f6dbe30e9799f68ac3b2a82..36ebd3e5dce7e9dfbd927b2fbc672d9aefba4d93 100644
+--- a/src/Mod/Assembly/CommandCreateJoint.py
++++ b/src/Mod/Assembly/CommandCreateJoint.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # /**************************************************************************
+ #                                                                           *
+ #    Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -295,7 +296,8 @@ class CommandCreateJointRackPinion:
+             "ToolTip": QT_TRANSLATE_NOOP(
+                 "Assembly_CreateJointRackPinion",
+                 "<p>Creates a rack and pinion joint that links a part with a slider joint to a part with a revolute joint</p>"
+-                "<p>Select the same coordinate systems as the revolute and slider joints. The pitch radius defines the movement ratio between the rack and the pinion.</p>",
++                "<p>Select the same coordinate systems as the revolute and slider joints. The pitch radius defines the movement ratio between the rack and the pinion.</p>"
++                "<p>The rack moves so that the pinion rolls on it without slip, whichever edge or face of the rack is selected; Reverse flips the direction.</p>",
+             ),
+             "CmdType": "ForEdit",
+         }
+@@ -400,6 +402,89 @@ class CommandGroupGearBelt:
+         return isCreateJointActive()
+ 
+ 
++class CommandCreateJointPinSlot:
++    def __init__(self):
++        pass
++
++    def GetResources(self):
++        return {
++            "Pixmap": "Assembly_CreateJointPinSlot",
++            "MenuText": QT_TRANSLATE_NOOP("Assembly_CreateJointPinSlot", "Pin Slot Joint"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Assembly_CreateJointPinSlot",
++                "Creates a pin slot joint: the pin turns about its axis and slides along the centre line of the "
++                "slot. Select the slot (its bottom face, a side edge, an end arc or a wall; a straight edge also "
++                "gives the slide direction) and the pin (a circular edge or face).",
++            ),
++            "CmdType": "ForEdit",
++        }
++
++    def IsActive(self):
++        return isCreateJointActive()
++
++    def Activated(self):
++        activateJoint(JointObject.JointTypes.index("PinSlot"))
++
++
++class CommandCreateJointPlanar:
++    def __init__(self):
++        pass
++
++    def GetResources(self):
++        return {
++            "Pixmap": "Assembly_CreateJointPlanar",
++            "MenuText": QT_TRANSLATE_NOOP("Assembly_CreateJointPlanar", "Planar Joint"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Assembly_CreateJointPlanar",
++                "Creates a planar joint: two faces stay in contact (or at the given offset); the part slides in the "
++                "plane and turns about its normal.",
++            ),
++            "CmdType": "ForEdit",
++        }
++
++    def IsActive(self):
++        return isCreateJointActive()
++
++    def Activated(self):
++        activateJoint(JointObject.JointTypes.index("Planar"))
++
++
++class CommandCreateJointMotionLink:
++    def __init__(self):
++        pass
++
++    def GetResources(self):
++        return {
++            "Pixmap": "Assembly_CreateJointMotionLink",
++            "MenuText": QT_TRANSLATE_NOOP("Assembly_CreateJointMotionLink", "Motion Link"),
++            "ToolTip": QT_TRANSLATE_NOOP(
++                "Assembly_CreateJointMotionLink",
++                "<p>Links the motion of two joints: the second joint moves Ratio times the first one "
++                "(mm or degrees), in Solve, drag and simulation.</p>"
++                "<p>Example: the cage of a linear guide follows the table at 1/2.</p>",
++            ),
++            "CmdType": "ForEdit",
++        }
++
++    def IsActive(self):
++        assembly = UtilsAssembly.activeAssembly()
++        return (
++            assembly is not None
++            and noOtherTaskActive()
++            and len(JointObject.motionLinkEligibleJoints(assembly)) >= 2
++        )
++
++    def Activated(self):
++        if JointObject.activeTask:
++            JointObject.activeTask.reject()
++        panel = JointObject.TaskAssemblyCreateMotionLink()
++        dialog = Gui.Control.showDialog(panel)
++        if dialog is not None:
++            dialog.setAutoCloseOnTransactionChange(True)
++            dialog.setAutoCloseOnDeletedDocument(True)
++            dialog.setDocumentName(App.ActiveDocument.Name)
++
++
+ def createJointRigidGroupJoint(objs):
+     if not UtilsAssembly.activeAssembly():
+         return None
+@@ -591,3 +676,7 @@ if App.GuiUp:
+     Gui.addCommand("Assembly_CreateJointBelt", CommandCreateJointBelt())
+     Gui.addCommand("Assembly_CreateJointGearBelt", CommandGroupGearBelt())
+     Gui.addCommand("Assembly_CreateJointRigidGroup", CommandCreateJointRigidGroup())
++    # Pin Slot joint: NOT activated in this build (the slot recognition is not finished).
++    # Gui.addCommand("Assembly_CreateJointPinSlot", CommandCreateJointPinSlot())
++    Gui.addCommand("Assembly_CreateJointPlanar", CommandCreateJointPlanar())
++    Gui.addCommand("Assembly_CreateJointMotionLink", CommandCreateJointMotionLink())
+diff --git a/src/Mod/Assembly/Gui/Commands.cpp b/src/Mod/Assembly/Gui/Commands.cpp
+index 401387c64bfd3980bc4b7e594c787d210b0f8ba7..1cbff203ad57a756a88bf0f3e33d3bfa571b8b60 100644
+--- a/src/Mod/Assembly/Gui/Commands.cpp
++++ b/src/Mod/Assembly/Gui/Commands.cpp
+@@ -1,4 +1,5 @@
+ // SPDX - License - Identifier: LGPL - 2.1 - or -later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2025 Pierre-Louis Boyer                                  *
+@@ -178,9 +179,8 @@ void CmdAssemblySelectConflictingConstraints::activated(int iMsg)
+         return;
+     }
+ 
+-    // NOTE: The solver currently reports conflicting constraints as redundant.
+-    // This uses the redundant list until the solver provides a separate conflicting list.
+-    selectObjectsByName(assembly, assembly->getLastRedundant());
++    // The solver tells conflicting joints (a removed constraint that does not hold) from redundant ones.
++    selectObjectsByName(assembly, assembly->getLastConflicting());
+ }
+ 
+ bool CmdAssemblySelectConflictingConstraints::isActive()
+diff --git a/src/Mod/Assembly/Gui/Resources/Assembly.qrc b/src/Mod/Assembly/Gui/Resources/Assembly.qrc
+index 9381256f56216f61b610eeca89a1d1a15a741e0a..a89625114517a490d850593095dc8af41304475e 100644
+--- a/src/Mod/Assembly/Gui/Resources/Assembly.qrc
++++ b/src/Mod/Assembly/Gui/Resources/Assembly.qrc
+@@ -1,3 +1,4 @@
++<!-- Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt -->
+ <RCC>
+     <qresource prefix="/">
+         <file>icons/Assembly_ActivateAssembly.svg</file>
+@@ -22,6 +23,8 @@
+         <file>icons/Assembly_CreateJointPulleys.svg</file>
+         <file>icons/Assembly_CreateJointRackPinion.svg</file>
+         <file>icons/Assembly_CreateJointScrew.svg</file>
++        <file>icons/Assembly_CreateJointPinSlot.svg</file>
++        <file>icons/Assembly_CreateJointMotionLink.svg</file>
+         <file>icons/Assembly_CreateJointRigidGroup.svg</file>
+         <file>icons/Assembly_ExportASMT.svg</file>
+         <file>icons/Assembly_SelectJointsOfComponent.svg</file>
+diff --git a/src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointMotionLink.svg b/src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointMotionLink.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..082c7c30903e2944a43b518f7e5e086adfb697e4
+--- /dev/null
++++ b/src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointMotionLink.svg
+@@ -0,0 +1,13 @@
++<?xml version="1.0" encoding="UTF-8" standalone="no"?>
++<!-- Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt -->
++<svg xmlns="http://www.w3.org/2000/svg" width="64px" height="64px" viewBox="0 0 64 64" version="1.1">
++  <defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#729fcf"/><stop offset="1" stop-color="#3465a4"/></linearGradient><linearGradient id="y" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fce94f"/><stop offset="1" stop-color="#c4a000"/></linearGradient></defs>
++  <rect x="4" y="8" width="56" height="10" rx="2" fill="url(#b)" stroke="#0b1521" stroke-width="2"/>
++  <rect x="4" y="46" width="56" height="10" rx="2" fill="url(#b)" stroke="#0b1521" stroke-width="2"/>
++  <path d="M10 13 H50 M44 8.5 L50 13 L44 17.5" fill="none" stroke="#fce94f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
++  <path d="M10 51 H30 M24 46.5 L30 51 L24 55.5" fill="none" stroke="#fce94f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
++  <rect x="20" y="24" width="12" height="16" rx="6" fill="none" stroke="#302b00" stroke-width="5"/>
++  <rect x="32" y="24" width="12" height="16" rx="6" fill="none" stroke="#302b00" stroke-width="5"/>
++  <rect x="20" y="24" width="12" height="16" rx="6" fill="none" stroke="#edd400" stroke-width="2.5"/>
++  <rect x="32" y="24" width="12" height="16" rx="6" fill="none" stroke="#edd400" stroke-width="2.5"/>
++</svg>
+diff --git a/src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointPinSlot.svg b/src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointPinSlot.svg
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3dec79bb04eedbf6df5277c3f4aa3696f79783e
+--- /dev/null
++++ b/src/Mod/Assembly/Gui/Resources/icons/Assembly_CreateJointPinSlot.svg
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="UTF-8" standalone="no"?>
++<!-- Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt -->
++<svg xmlns="http://www.w3.org/2000/svg" width="64px" height="64px" viewBox="0 0 64 64" version="1.1">
++  <defs><linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#729fcf"/><stop offset="1" stop-color="#3465a4"/></linearGradient><linearGradient id="y" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fce94f"/><stop offset="1" stop-color="#c4a000"/></linearGradient></defs>
++  <path d="M5 14 H59 V50 H5 Z M14 26 A6 6 0 0 0 14 38 H50 A6 6 0 0 0 50 26 Z" fill="url(#b)" fill-rule="evenodd" stroke="#0b1521" stroke-width="2" stroke-linejoin="round"/>
++  <circle cx="24" cy="32" r="5" fill="url(#y)" stroke="#302b00" stroke-width="2"/>
++  <path d="M33 32 H46 M42 28 L46 32 L42 36" fill="none" stroke="#302b00" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
++</svg>
+diff --git a/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp b/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
+index 4a27e98291350275a074cf571733b167f453c3e4..2df6ae1eafdc0e4b0e141e70afbfbb866c5ca818 100644
+--- a/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
++++ b/src/Mod/Assembly/Gui/ViewProviderAssembly.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ /****************************************************************************
+  *                                                                          *
+  *   Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -1891,25 +1892,19 @@ void ViewProviderAssembly::UpdateSolverInformation()
+     auto* assembly = getObject<AssemblyObject>();
+ 
+     int dofs = assembly->getLastDoF();
++    bool hasConflicts = assembly->getLastHasConflicts();
+     bool hasRedundancies = assembly->getLastHasRedundancies();
+     bool hasMalformed = assembly->getLastHasMalformedConstraints();
+ 
+     if (assembly->isEmpty()) {
+         signalSetUp(QStringLiteral("empty"), tr("Empty Assembly"), QString(), QString());
+     }
+-    else if (dofs < 0 || /*hasConflicts*/ hasRedundancies) {  // over-constrained
+-        // Currently the solver does not distinguish between conflicts and redundancies.
+-        /*signalSetUp(QStringLiteral("conflicting_constraints"),
+-                    tr("Over-constrained:") + QLatin1String(" "),
+-                    QStringLiteral("#conflicting"),
+-                    QStringLiteral("(%1)").arg(objListHelper(assembly,
+-           assembly->getLastConflicting())));*/
+-        // So for now we report like follows:
++    else if (hasConflicts) {  // over-constrained: removed constraints that do not hold
+         signalSetUp(
+             QStringLiteral("conflicting_constraints"),
+             tr("Over-constrained:") + QLatin1String(" "),
+             QStringLiteral("#conflicting"),
+-            QStringLiteral("(%1)").arg(objListHelper(assembly, assembly->getLastRedundant()))
++            QStringLiteral("(%1)").arg(objListHelper(assembly, assembly->getLastConflicting()))
+         );
+     }
+     else if (hasMalformed) {  // malformed joints
+@@ -1920,15 +1915,7 @@ void ViewProviderAssembly::UpdateSolverInformation()
+             QStringLiteral("(%1)").arg(objListHelper(assembly, assembly->getLastMalformed()))
+         );
+     }
+-    // Currently the solver does not distinguish between conflicts and redundancies.
+-    /* else if (hasRedundancies) {
+-        signalSetUp(QStringLiteral("redundant_constraints"),
+-                    tr("Redundant joints:") + QLatin1String(" "),
+-                    QStringLiteral("#redundant"),
+-                    QStringLiteral("(%1)").arg(objListHelper(assembly,
+-    assembly->getLastRedundant())));
+-    }
+-    else if (hasPartiallyRedundant) {
++    /* else if (hasPartiallyRedundant) {
+         signalSetUp(
+             QStringLiteral("partially_redundant_constraints"),
+             tr("Partially redundant:") + QLatin1String(" "),
+@@ -1944,6 +1931,14 @@ void ViewProviderAssembly::UpdateSolverInformation()
+             QStringLiteral("")
+         );
+     }
++    else if (hasRedundancies) {  // satisfied, but more constraints than needed
++        signalSetUp(
++            QStringLiteral("redundant_constraints"),
++            tr("Redundant joints:") + QLatin1String(" "),
++            QStringLiteral("#redundant"),
++            QStringLiteral("(%1)").arg(objListHelper(assembly, assembly->getLastRedundant()))
++        );
++    }
+     else if (dofs > 0) {
+         signalSetUp(
+             QStringLiteral("under_constrained"),
+diff --git a/src/Mod/Assembly/InitGui.py b/src/Mod/Assembly/InitGui.py
+index e2ac92c0ebe5c0efa2b345341a32c39b156087f3..baee82774b950eb1e7c1f6499bfb79dc9ff2d84e 100644
+--- a/src/Mod/Assembly/InitGui.py
++++ b/src/Mod/Assembly/InitGui.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # /**************************************************************************
+ #                                                                           *
+ #    Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -108,6 +109,7 @@ class AssemblyWorkbench(Workbench):
+             "Assembly_CreateJointCylindrical",
+             "Assembly_CreateJointSlider",
+             "Assembly_CreateJointBall",
++            "Assembly_CreateJointPlanar",
+             "Separator",
+             "Assembly_CreateJointDistance",
+             "Assembly_CreateJointParallel",
+@@ -117,6 +119,7 @@ class AssemblyWorkbench(Workbench):
+             "Assembly_CreateJointRackPinion",
+             "Assembly_CreateJointScrew",
+             "Assembly_CreateJointGearBelt",
++            "Assembly_CreateJointMotionLink",
+         ]
+ 
+         self.appendToolbar(QT_TRANSLATE_NOOP("Workbench", "Assembly"), cmdList)
+@@ -247,6 +250,7 @@ class AssemblyWorkbench(Workbench):
+                     "Assembly_CreateJointCylindrical",
+                     "Assembly_CreateJointSlider",
+                     "Assembly_CreateJointBall",
++                    "Assembly_CreateJointPlanar",
+                     "Separator",
+                     "Assembly_CreateJointDistance",
+                     "Assembly_CreateJointParallel",
+diff --git a/src/Mod/Assembly/JointObject.py b/src/Mod/Assembly/JointObject.py
+index a29299b8202f5a5f161971e1c6a4f0f61e199f25..9f89e08e2219b310e8bca24dbee1b19b6d1243a3 100644
+--- a/src/Mod/Assembly/JointObject.py
++++ b/src/Mod/Assembly/JointObject.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ # /**************************************************************************
+ #                                                                           *
+ #    Copyright (c) 2023 Ondsel <development@ondsel.com>                     *
+@@ -60,6 +61,8 @@ TranslatedJointTypes = [
+     translate("Assembly", "Screw"),
+     translate("Assembly", "Gears"),
+     translate("Assembly", "Belt"),
++    translate("Assembly", "Pin Slot"),
++    translate("Assembly", "Planar"),
+ ]
+ 
+ JointTypes = [
+@@ -76,14 +79,34 @@ JointTypes = [
+     "Screw",
+     "Gears",
+     "Belt",
++    # Issue 064; appended because the index of a type is what files store.
++    "PinSlot",
++    "Planar",
+ ]
+ 
++# Joint types that exist in the enumeration (the index of a type is what files store) but are not offered:
++# Pin Slot until its slot recognition is finished. The solver reports such a joint as not applied.
++ReservedJointTypes = ["PinSlot"]
++
++
++def disableReservedJointTypes(combo):
++    model = combo.model()
++    for name in ReservedJointTypes:
++        try:
++            item = model.item(JointTypes.index(name))
++            if item is not None:
++                item.setEnabled(False)
++        except Exception:
++            pass
++
++
+ JointUsingAngle = [
+     "Angle",
+ ]
+ 
+ JointUsingDistance = [
+     "Distance",
++    "Planar",
+     "RackPinion",
+     "Screw",
+     "Gears",
+@@ -111,6 +134,7 @@ JointUsingRotation = [
+ ]
+ 
+ JointUsingReverse = [
++    "Planar",
+     "Fixed",
+     "Revolute",
+     "Cylindrical",
+@@ -130,6 +154,7 @@ JointUsingLimitAngle = [
+ ]
+ 
+ JointUsingPreSolve = [
++    "Planar",
+     "Fixed",
+     "Revolute",
+     "Cylindrical",
+@@ -137,12 +162,61 @@ JointUsingPreSolve = [
+     "Ball",
+ ]
+ 
++# Issues 060/061: joints whose solver constraint has a phase (a constant and continuous angles) that is kept between
++# solves in the hidden property TransmissionPhase (written by the solver, see AssemblyObject::commitPhaseStates).
++JointUsingPhase = [
++    "RackPinion",
++    "Screw",
++    "Gears",
++    "Belt",
++]
++
++# Issue 060 round 2: joints whose direction of travel the user can flip with Reverse (property ReverseDirection)
++# instead of flipping a part: the rack's travel for a given pinion turn.
++JointUsingDirectionReverse = [
++    "RackPinion",
++]
++
+ JointParallelForbidden = [
+     "Angle",
+     "Perpendicular",
+ ]
+ 
+ 
++def addPhaseProperty(obj):
++    """Hidden state of a transmission / joint coupling kept between solves (issues 060/061): written by the
++    solver after a successful solve; empty = the phase is taken from the current placements at the next solve."""
++    if not hasattr(obj, "TransmissionPhase"):
++        obj.addProperty(
++            "App::PropertyFloatList",
++            "TransmissionPhase",
++            "Joint",
++            QT_TRANSLATE_NOOP(
++                "App::Property",
++                "Phase of the transmission kept between solves (written by the solver)",
++            ),
++            locked=True,
++        )
++    obj.setPropertyStatus("TransmissionPhase", ["Hidden", "Output", "NoRecompute"])
++
++
++def addReverseDirectionProperty(obj):
++    """Issue 060 round 2: Reverse of a rack and pinion. The solver orients the rack so that the pinion rolls on it
++    without slip; ReverseDirection makes the rack go the other way for the same pinion turn."""
++    if not hasattr(obj, "ReverseDirection"):
++        obj.addProperty(
++            "App::PropertyBool",
++            "ReverseDirection",
++            "Joint",
++            QT_TRANSLATE_NOOP(
++                "App::Property",
++                "Rack and pinion: the rack moves the other way for the same turn of the pinion "
++                "(off = rolling without slip on the side the pinion is on)",
++            ),
++            locked=True,
++        )
++
++
+ def solveIfAllowed(assembly, storePrev=False):
+     if assembly.Type == "Assembly" and Preferences.preferences().GetBool(
+         "SolveInJointCreation", True
+@@ -173,6 +247,10 @@ def getContext(obj):
+ # From these a placement is computed. It is relative to the Object.
+ class Joint:
+     def __init__(self, joint, type_index):
++        if JointTypes[type_index] in ReservedJointTypes:
++            # Not activated in this build: a new joint of this type is refused before the object is touched, as in
++            # the build without the type (JointTypes.index raised there).
++            raise ValueError("'%s' is not available in this build" % JointTypes[type_index])
+         joint.Proxy = self
+ 
+         joint.addExtension("App::SuppressibleExtensionPython")
+@@ -357,11 +435,20 @@ class Joint:
+         if not hasattr(joint, "AngleMax"):
+             self.addAngleMaxProperty(joint)
+ 
++        self.addPhaseProperty(joint)
++
+         joint.setPropertyStatus("Distance", "AllowNegativeValues")
+         joint.setPropertyStatus("Distance2", "AllowNegativeValues")
+         joint.setPropertyStatus("LengthMin", "AllowNegativeValues")
+         joint.setPropertyStatus("LengthMax", "AllowNegativeValues")
+ 
++    def addPhaseProperty(self, joint):
++        # Issues 060/061: only the joints with a phase get the property.
++        if joint.JointType in JointUsingPhase:
++            addPhaseProperty(joint)
++        if joint.JointType in JointUsingDirectionReverse:
++            addReverseDirectionProperty(joint)
++
+     def addReference1Property(self, joint):
+         joint.addProperty(
+             "App::PropertyXLinkSub",
+@@ -772,6 +859,7 @@ class Joint:
+ 
+         if prop == "JointType":
+             newType = joint.JointType
++            self.addPhaseProperty(joint)
+             tr_new_type = TranslatedJointTypes[JointTypes.index(newType)]
+ 
+             # Find the old joint type in the label and replace it
+@@ -808,6 +896,9 @@ class Joint:
+         if prop == "Distance" and joint.JointType == "Distance":
+             solveIfAllowed(self.getAssembly(joint))
+ 
++        if prop == "ReverseDirection" and joint.JointType in JointUsingDirectionReverse:
++            solveIfAllowed(self.getAssembly(joint))
++
+         if prop == "Angle" and joint.JointType == "Angle":
+             if joint.Angle != 0.0:
+                 self.preventParallel(joint)
+@@ -1212,6 +1303,10 @@ class ViewProviderJoint:
+             return ":/icons/Assembly_CreateJointGears.svg"
+         elif self.app_obj.JointType == "Belt":
+             return ":/icons/Assembly_CreateJointPulleys.svg"
++        elif self.app_obj.JointType == "PinSlot":
++            return ":/icons/Assembly_CreateJointPinSlot.svg"
++        elif self.app_obj.JointType == "Planar":
++            return ":/icons/Assembly_CreateJointPlanar.svg"
+ 
+         return ":/icons/Assembly_CreateJoint.svg"
+ 
+@@ -1225,6 +1320,10 @@ class ViewProviderJoint:
+         overlays = {}
+ 
+         assembly = self.app_obj.Proxy.getAssembly(self.app_obj)
++        # GroupExtension transfers remove the old membership before adding
++        # the new one. The next group-change signal refreshes the overlay.
++        if assembly is None:
++            return overlays
+         # Assuming Reference1 corresponds to the first part link
+         if hasattr(self.app_obj, "Reference1"):
+             part = UtilsAssembly.getMovingPart(self.app_obj.Reference1)
+@@ -1776,6 +1875,8 @@ class TaskAssemblyCreateJoint(QtCore.QObject):
+             self.jForm.isolateType.hide()
+ 
+         self.jForm.jointType.addItems(TranslatedJointTypes)
++        # Pin Slot is reserved in the enumeration (stored indices) but not activated in this build.
++        disableReservedJointTypes(self.jForm.jointType)
+ 
+         self.jForm.jointType.setCurrentIndex(jointTypeIndex)
+         self.jType = JointTypes[self.jForm.jointType.currentIndex()]
+@@ -2033,6 +2134,11 @@ class TaskAssemblyCreateJoint(QtCore.QObject):
+             self.joint.AngleMax = self.jForm.limitRotMaxSpinbox.property("rawValue")
+ 
+     def onReverseClicked(self):
++        if self.jType in JointUsingDirectionReverse:
++            # rack and pinion: the direction of travel flips, no part is turned over
++            addReverseDirectionProperty(self.joint)
++            self.joint.ReverseDirection = not self.joint.ReverseDirection
++            return
+         self.joint.Proxy.flipOnePart(self.joint)
+ 
+     def onRotate90Clicked(self):
+@@ -2069,6 +2175,8 @@ class TaskAssemblyCreateJoint(QtCore.QObject):
+                 self.jForm.distanceLabel.setText(translate("Assembly", "Radius 1"))
+             elif jType == "Screw":
+                 self.jForm.distanceLabel.setText(translate("Assembly", "Thread pitch"))
++            elif jType == "Planar":
++                self.jForm.distanceLabel.setText(translate("Assembly", "Offset"))
+             else:
+                 self.jForm.distanceLabel.setText(translate("Assembly", "Pitch radius"))
+ 
+@@ -2103,7 +2211,9 @@ class TaskAssemblyCreateJoint(QtCore.QObject):
+         self.jForm.rotationLabel.setVisible(not advancedOffset and needRotation)
+         self.jForm.rotationSpinbox.setVisible(not advancedOffset and needRotation)
+ 
+-        self.jForm.PushButtonReverse.setVisible(jType in JointUsingReverse)
++        self.jForm.PushButtonReverse.setVisible(
++            jType in JointUsingReverse or jType in JointUsingDirectionReverse
++        )
+         self.jForm.PushButtonRotate90.setVisible(jType in JointUsingReverse)
+ 
+         needLengthLimits = jType in JointUsingLimitLength
+@@ -2482,3 +2592,416 @@ class TaskAssemblyCreateJoint(QtCore.QObject):
+     def clearSelection(self, doc_name):
+         self.refs.clear()
+         self.updateJoint()
++
++
++# ---------------------------------------------------------------------------------------------------------------
++# Motion link (issue 061): couples the coordinates of two joints, q2 = Ratio * q1 + phase. The coordinate of a joint
++# is the motion the joint leaves free: the travel of a Slider / Pin Slot, the angle of a Revolute; a Cylindrical or
++# Pin Slot joint uses Coordinate1 / Coordinate2 to choose. Ratio is in mm and degrees (mm per degree, degrees per
++# mm, ...). The phase is taken from the placements when the link is made and then kept (TransmissionPhase).
++# Example: the cage of a linear guide travels half of the table: Joint1 = table slider, Joint2 = cage slider,
++# Ratio = 0.5.
++
++MotionLinkJointTypes = ["Revolute", "Slider", "Cylindrical"]
++MotionLinkCoordinates = ["Automatic", "Rotation", "Translation"]
++
++
++def isMotionLink(obj):
++    return (
++        obj is not None
++        and hasattr(obj, "Joint1")
++        and hasattr(obj, "Joint2")
++        and hasattr(obj, "Ratio")
++    )
++
++
++def motionLinkEligibleJoints(assembly):
++    """Joints of the assembly a motion link can couple, in tree order."""
++    out = []
++    group = UtilsAssembly.getJointGroup(assembly) if assembly else None
++    if group is None:
++        return out
++    for obj in group.Group:
++        if getattr(obj, "JointType", None) in MotionLinkJointTypes and not isMotionLink(obj):
++            out.append(obj)
++    return out
++
++
++class CouplingJoint:
++    def __init__(self, obj, joint1=None, joint2=None, ratio=1.0):
++        obj.Proxy = self
++        obj.addExtension("App::SuppressibleExtensionPython")
++        self.createProperties(obj)
++        obj.Joint1 = joint1
++        obj.Joint2 = joint2
++        obj.Ratio = ratio
++
++    def onDocumentRestored(self, obj):
++        self.createProperties(obj)
++
++    def createProperties(self, obj):
++        if not hasattr(obj, "Joint1"):
++            obj.addProperty(
++                "App::PropertyLink",
++                "Joint1",
++                "Motion Link",
++                QT_TRANSLATE_NOOP("App::Property", "The joint whose motion drives the link"),
++                locked=True,
++            )
++        if not hasattr(obj, "Joint2"):
++            obj.addProperty(
++                "App::PropertyLink",
++                "Joint2",
++                "Motion Link",
++                QT_TRANSLATE_NOOP("App::Property", "The joint that follows the first one"),
++                locked=True,
++            )
++        if not hasattr(obj, "Ratio"):
++            obj.addProperty(
++                "App::PropertyFloat",
++                "Ratio",
++                "Motion Link",
++                QT_TRANSLATE_NOOP(
++                    "App::Property",
++                    "Motion of the second joint per unit of motion of the first (mm or degrees)",
++                ),
++                locked=True,
++            )
++            obj.Ratio = 1.0
++        for name, tip in (
++            ("Coordinate1", "Which motion of the first joint is linked (for cylindrical and pin slot joints)"),
++            ("Coordinate2", "Which motion of the second joint is linked (for cylindrical and pin slot joints)"),
++        ):
++            if not hasattr(obj, name):
++                obj.addProperty(
++                    "App::PropertyEnumeration",
++                    name,
++                    "Motion Link",
++                    QT_TRANSLATE_NOOP("App::Property", tip),
++                    locked=True,
++                )
++                setattr(obj, name, MotionLinkCoordinates)
++                setattr(obj, name, "Automatic")
++        addPhaseProperty(obj)
++
++    def dumps(self):
++        return None
++
++    def loads(self, state):
++        return None
++
++    def getAssembly(self, obj):
++        for o in obj.InList:
++            if o.isDerivedFrom("Assembly::JointGroup"):
++                for a in o.InList:
++                    if a.isDerivedFrom("Assembly::AssemblyObject"):
++                        return a
++        return None
++
++    def onChanged(self, obj, prop):
++        if App.isRestoring():
++            return
++        if prop in ("Joint1", "Joint2", "Ratio", "Coordinate1", "Coordinate2", "Suppressed"):
++            assembly = self.getAssembly(obj)
++            if assembly is not None and activeCouplingTask is None:
++                solveIfAllowed(assembly)
++
++    def execute(self, obj):
++        pass
++
++
++class ViewProviderCouplingJoint:
++    def __init__(self, vobj):
++        vobj.Proxy = self
++        vobj.addExtension("Gui::ViewProviderSuppressibleExtensionPython")
++
++    def attach(self, vobj):
++        self.app_obj = vobj.Object
++        self.node = coin.SoGroup()
++        vobj.addDisplayMode(self.node, "Wireframe")
++
++    def getDisplayModes(self, obj):
++        return ["Wireframe"]
++
++    def getDefaultDisplayMode(self):
++        return "Wireframe"
++
++    def getIcon(self):
++        return ":/icons/Assembly_CreateJointMotionLink.svg"
++
++    def dumps(self):
++        return None
++
++    def loads(self, state):
++        return None
++
++    def setupContextMenu(self, vobj, menu):
++        action = menu.addAction(translate("Assembly", "Edit Motion Link"))
++        action.triggered.connect(lambda: self.editLink(vobj))
++        return False
++
++    def doubleClicked(self, vobj):
++        return self.editLink(vobj)
++
++    def editLink(self, vobj):
++        App.ActiveDocument.abortTransaction()  # close the auto-transaction
++        task = Gui.Control.activeTaskDialog()
++        if task:
++            task.reject()
++        assembly = vobj.Object.Proxy.getAssembly(vobj.Object)
++        if assembly is None:
++            return False
++        if UtilsAssembly.activeAssembly() != assembly:
++            vobj.Document.setEdit(assembly)
++        panel = TaskAssemblyCreateMotionLink(vobj.Object)
++        dialog = Gui.Control.showDialog(panel)
++        if dialog is not None:
++            dialog.setAutoCloseOnTransactionChange(True)
++            dialog.setAutoCloseOnDeletedDocument(True)
++            dialog.setDocumentName(App.ActiveDocument.Name)
++        return True
++
++    def canDelete(self, _obj):
++        return True
++
++
++activeCouplingTask = None
++
++
++class TaskAssemblyCreateMotionLink(QtCore.QObject):
++    """Create / edit a motion link: pick two joints (combo boxes or a click on a joint in the tree), the ratio,
++    OK / Cancel (Enter / Esc)."""
++
++    def __init__(self, linkObj=None):
++        super().__init__()
++        global activeCouplingTask
++        activeCouplingTask = self
++
++        self.assembly = UtilsAssembly.activeAssembly()
++        if linkObj is not None:
++            self.assembly = linkObj.Proxy.getAssembly(linkObj)
++        self.doc = self.assembly.Document
++        self.link = linkObj
++        self.creating = linkObj is None
++        self.joints = motionLinkEligibleJoints(self.assembly)
++
++        self.form = QtWidgets.QWidget()
++        self.form.setWindowTitle(translate("Assembly", "Motion Link"))
++        self.form.setObjectName("TaskAssemblyCreateMotionLink")
++        lay = QtWidgets.QFormLayout(self.form)
++        hint = QtWidgets.QLabel(
++            translate(
++                "Assembly",
++                "Joint 2 moves Ratio times Joint 1 (mm or degrees). "
++                "Click a joint in the tree to fill the next field.",
++            )
++        )
++        hint.setWordWrap(True)
++        lay.addRow(hint)
++        self.combo1 = QtWidgets.QComboBox()
++        self.combo1.setObjectName("joint1Combo")
++        self.combo2 = QtWidgets.QComboBox()
++        self.combo2.setObjectName("joint2Combo")
++        for c in (self.combo1, self.combo2):
++            c.addItem("")
++            for j in self.joints:
++                c.addItem(j.Label, j.Name)
++        self.coord1 = QtWidgets.QComboBox()
++        self.coord1.setObjectName("coordinate1Combo")
++        self.coord2 = QtWidgets.QComboBox()
++        self.coord2.setObjectName("coordinate2Combo")
++        for c in (self.coord1, self.coord2):
++            c.addItems([translate("Assembly", m) for m in MotionLinkCoordinates])
++        # A FreeCAD quantity box: takes "0.5" and "0,5" in every locale, and expressions.
++        self.ratio = Gui.UiLoader().createWidget("Gui::QuantitySpinBox")
++        self.ratio.setObjectName("ratioSpinbox")
++        self.ratio.setProperty("minimum", -1.0e6)
++        self.ratio.setProperty("maximum", 1.0e6)
++        self.ratio.setProperty("decimals", 6)
++        self.setRatio(1.0)
++        # Round 2: Reverse flips the sign of the ratio; the line below says which way Joint 2 goes.
++        self.reverse = QtWidgets.QCheckBox(translate("Assembly", "Reverse"))
++        self.reverse.setObjectName("reverseCheckbox")
++        self.reverse.setToolTip(
++            translate("Assembly", "Joint 2 moves against the positive direction of Joint 1 (negative ratio)")
++        )
++        self.signHint = QtWidgets.QLabel("")
++        self.signHint.setObjectName("signHintLabel")
++        self.signHint.setWordWrap(True)
++        lay.addRow(translate("Assembly", "Joint 1"), self.combo1)
++        lay.addRow(translate("Assembly", "Motion 1"), self.coord1)
++        lay.addRow(translate("Assembly", "Joint 2"), self.combo2)
++        lay.addRow(translate("Assembly", "Motion 2"), self.coord2)
++        lay.addRow(translate("Assembly", "Ratio"), self.ratio)
++        lay.addRow("", self.reverse)
++        lay.addRow(self.signHint)
++        self.message = QtWidgets.QLabel("")
++        self.message.setObjectName("messageLabel")
++        self.message.setWordWrap(True)
++        lay.addRow(self.message)
++
++        if self.creating:
++            Gui.ActiveDocument.openCommand("Create Motion Link")
++            picked = []
++            for sel in Gui.Selection.getSelectionEx("", 0):
++                cands = [sel.Object]
++                for s in sel.SubElementNames:
++                    sub = sel.Object.getSubObject(s, retType=1)
++                    if sub is not None:
++                        cands.append(sub)
++                for obj in cands:
++                    if obj in self.joints and obj not in picked:
++                        picked.append(obj)
++            for c, j in zip((self.combo1, self.combo2), picked):
++                self.setCombo(c, j)
++        else:
++            Gui.ActiveDocument.openCommand("Edit Motion Link")
++            self.setCombo(self.combo1, self.link.Joint1)
++            self.setCombo(self.combo2, self.link.Joint2)
++            self.setRatio(self.link.Ratio)
++            self.coord1.setCurrentIndex(MotionLinkCoordinates.index(self.link.Coordinate1))
++            self.coord2.setCurrentIndex(MotionLinkCoordinates.index(self.link.Coordinate2))
++
++        for c in (self.combo1, self.combo2):
++            c.currentIndexChanged.connect(self.adaptUi)
++        self.ratio.valueChanged.connect(self.onRatioChanged)
++        self.reverse.toggled.connect(self.onReverseToggled)
++        self.onRatioChanged()
++        self.adaptUi()
++        Gui.Selection.clearSelection()
++        Gui.Selection.addObserver(self, Gui.Selection.ResolveMode.NoResolve)
++        # Esc = Cancel and Enter = OK, in the 3D view (as the joint panel) and in the panel itself
++        self.view = Gui.ActiveDocument.activeView() if Gui.ActiveDocument else None
++        self.callbackKey = None
++        if self.view is not None and hasattr(self.view, "addEventCallback"):
++            self.callbackKey = self.view.addEventCallback("SoKeyboardEvent", self.keyboardEvent)
++        self.shortcuts = []
++        for key, fn in ((QtCore.Qt.Key_Escape, self.reject), (QtCore.Qt.Key_Return, self.accept),
++                        (QtCore.Qt.Key_Enter, self.accept)):
++            sc = QtGui.QShortcut(QtGui.QKeySequence(key), self.form)
++            sc.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
++            sc.activated.connect(fn)
++            self.shortcuts.append(sc)
++
++    def keyboardEvent(self, info):
++        if info["State"] == "UP" and info["Key"] == "ESCAPE":
++            self.reject()
++        elif info["State"] == "UP" and info["Key"] == "RETURN":
++            self.accept()
++
++    def setRatio(self, value):
++        self.ratio.setProperty("rawValue", float(value))
++
++    def onReverseToggled(self, checked):
++        value = abs(self.ratioValue())
++        self.setRatio(-value if checked else value)
++        self.onRatioChanged()
++
++    def onRatioChanged(self, *args):
++        value = self.ratioValue()
++        self.reverse.blockSignals(True)
++        self.reverse.setChecked(value < 0.0)
++        self.reverse.blockSignals(False)
++        if value > 0.0:
++            text = translate(
++                "Assembly", "Joint 2 moves {} per unit of Joint 1, in its positive direction when Joint 1 does."
++            )
++        elif value < 0.0:
++            text = translate(
++                "Assembly", "Joint 2 moves {} per unit of Joint 1, against its positive direction when Joint 1 moves on."
++            )
++        else:
++            text = translate("Assembly", "Ratio {}: Joint 2 is held still.")
++        self.signHint.setText(text.format(abs(round(value, 6))))
++
++    def ratioValue(self):
++        return float(self.ratio.property("rawValue"))
++
++    def setCombo(self, combo, joint):
++        if joint is None:
++            combo.setCurrentIndex(0)
++            return
++        i = combo.findData(joint.Name)
++        if i >= 0:
++            combo.setCurrentIndex(i)
++
++    def jointOf(self, combo):
++        name = combo.currentData()
++        return self.doc.getObject(name) if name else None
++
++    def adaptUi(self, *args):
++        for combo, coord in ((self.combo1, self.coord1), (self.combo2, self.coord2)):
++            j = self.jointOf(combo)
++            coord.setEnabled(j is not None and j.JointType == "Cylindrical")
++        j1, j2 = self.jointOf(self.combo1), self.jointOf(self.combo2)
++        if j1 is None or j2 is None:
++            self.message.setText(translate("Assembly", "Select two joints."))
++        elif j1 == j2:
++            self.message.setText(translate("Assembly", "Select two different joints."))
++        else:
++            self.message.setText("")
++
++    def addSelection(self, doc_name, obj_name, sub_name, mousePos):
++        # A click on a joint in the tree fills the first empty field, else the second one.
++        obj = App.getDocument(doc_name).getObject(obj_name)
++        if sub_name:
++            sub_obj = obj.getSubObject(sub_name, retType=1)
++            if sub_obj is not None:
++                obj = sub_obj
++        if obj not in self.joints:
++            return
++        if self.jointOf(self.combo1) is None:
++            self.setCombo(self.combo1, obj)
++        else:
++            self.setCombo(self.combo2, obj)
++
++    def getStandardButtons(self):
++        return QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
++
++    def accept(self):
++        if getattr(self, "finished", False):
++            return True
++        j1, j2 = self.jointOf(self.combo1), self.jointOf(self.combo2)
++        if j1 is None or j2 is None or j1 == j2:
++            self.adaptUi()
++            return False  # the panel stays open and says what is missing
++        global activeCouplingTask
++        if self.creating:
++            group = UtilsAssembly.getJointGroup(self.assembly)
++            self.link = group.newObject("App::FeaturePython", "MotionLink")
++            CouplingJoint(self.link, j1, j2, self.ratioValue())
++            if App.GuiUp:
++                ViewProviderCouplingJoint(self.link.ViewObject)
++            self.link.Label = translate("Assembly", "Motion Link")
++        else:
++            self.link.Joint1 = j1
++            self.link.Joint2 = j2
++            self.link.Ratio = self.ratioValue()
++        self.link.Coordinate1 = MotionLinkCoordinates[self.coord1.currentIndex()]
++        self.link.Coordinate2 = MotionLinkCoordinates[self.coord2.currentIndex()]
++        activeCouplingTask = None
++        self.doc.recompute()
++        solveIfAllowed(self.assembly)
++        Gui.ActiveDocument.commitCommand()
++        self.finish()
++        return True
++
++    def reject(self):
++        if getattr(self, "finished", False):
++            return True
++        global activeCouplingTask
++        activeCouplingTask = None
++        Gui.ActiveDocument.abortCommand()
++        self.finish()
++        return True
++
++    def finish(self):
++        if getattr(self, "finished", False):
++            return
++        self.finished = True
++        Gui.Selection.removeObserver(self)
++        if self.callbackKey is not None:
++            self.view.removeEventCallback("SoKeyboardEvent", self.callbackKey)
++            self.callbackKey = None
++        if Gui.Control.activeDialog():
++            Gui.Control.closeDialog()

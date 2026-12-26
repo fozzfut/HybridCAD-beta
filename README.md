@@ -9,6 +9,7 @@ CAD for Windows, made for an engineer and AI agents who work on the same project
 My name is Ilia Sidorov, I am an R&D engineer. I got tired of Fusion 360, so I forked FreeCAD. I rebuild its tools and the geometry kernel under them, and I added a review module: I give parts to AI agents there, check what they made, and finish by hand what is left.
 
 - **Film**, 28 minutes, contents in its description, the same jobs in FreeCAD 26.3.0 and in HybridCAD beta: [youtu.be/81Wh3bxc23Y](https://youtu.be/81Wh3bxc23Y)
+- **Code**: my changes in FreeCAD and its geometry kernel are open, the code of my own module can be read. [What lies where](#code-and-licences)
 - **My site**: [iliasidorov.com](https://iliasidorov.com)
 
 ## Ask for access
@@ -83,9 +84,14 @@ The export replaces your user name, folders, computer name and e-mail. **The mod
 - AI agents are the exception. When you give an agent a task, the part, its pictures, your words and the files that the agent reads go to the AI service, through your own account with it. An agent may search the web, and it reads only the folder of your project and the folders you add yourself. You can switch both off. Full access to your computer is off until you turn it on.
 - These limits keep an agent to its work, but **they are not a wall**: its code runs inside HybridCAD with your rights. Do not let agents work on a computer with other people's secrets.
 
-## Licences and sources
+## Code and licences
 
-- FreeCAD, Open CASCADE Technology and OndselSolver, which I changed, are under the GNU LGPL 2.1. Everyone who gets the program also gets their complete sources. Some of my kernel fixes are already public: [freecad-kernel-fixes](https://github.com/fozzfut/freecad-kernel-fixes).
-- The HybridCAD module itself (ribbon, review, agents) is my own closed code. Testers use it under the [terms for testers](BETA-TERMS.md).
+| Where | What it is | Licence |
+|---|---|---|
+| [`patches`](patches) | everything I changed in FreeCAD, in its geometry kernel Open CASCADE Technology and in OndselSolver, the solver of assemblies | **open**, GNU LGPL 2.1 |
+| [`HybridDesign`](HybridDesign) | my own module: the ribbon, the modelling operations, the review, the agents, the drawings | **closed**: you may read the code, but not use it |
+| the installer | the beta, on request | [terms for testers](BETA-TERMS.md) |
+
+This is the code of HybridCAD beta 1, [LICENSE.md](LICENSE.md) says it in full. Everyone who gets the program also gets the complete sources of the libraries I changed. Some of my kernel fixes are explained with the cases they solve in [freecad-kernel-fixes](https://github.com/fozzfut/freecad-kernel-fixes).
 
 HybridCAD is an independent project. It is not affiliated with or endorsed by the FreeCAD project, Open Cascade, Autodesk or Anthropic. Fusion 360 is a trademark of Autodesk, Claude is a trademark of Anthropic. FreeCAD itself lives at [freecad.org](https://www.freecad.org).

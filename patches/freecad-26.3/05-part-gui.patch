@@ -1,0 +1,3904 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] PartGui: display meshes are reused, picking uses an index
+
+- A display mesh is reused when the content of the face is the same
+  (DisplayMeshReuse).
+- Picking a face with the mouse uses an index of its triangles
+  (SoBrepPickAccel).
+- A body that shows its features does not mesh its own shape once more.
+- The box of a selection of faces counts only the selected faces.
+---
+ src/Mod/Part/Gui/AppPartGui.cpp       |   50 +
+ src/Mod/Part/Gui/CMakeLists.txt       |    5 +
+ src/Mod/Part/Gui/DisplayMeshReuse.cpp | 1764 +++++++++++++++++++++++++
+ src/Mod/Part/Gui/DisplayMeshReuse.h   |  127 ++
+ src/Mod/Part/Gui/SoBrepEdgeSet.cpp    |  206 +++
+ src/Mod/Part/Gui/SoBrepEdgeSet.h      |    2 +
+ src/Mod/Part/Gui/SoBrepFaceSet.cpp    |  252 +++-
+ src/Mod/Part/Gui/SoBrepPickAccel.cpp  |  650 +++++++++
+ src/Mod/Part/Gui/SoBrepPickAccel.h    |  279 ++++
+ src/Mod/Part/Gui/ViewProviderExt.cpp  |  209 ++-
+ src/Mod/Part/Gui/ViewProviderExt.h    |    3 +
+ 11 files changed, 3523 insertions(+), 24 deletions(-)
+ create mode 100644 src/Mod/Part/Gui/DisplayMeshReuse.cpp
+ create mode 100644 src/Mod/Part/Gui/DisplayMeshReuse.h
+ create mode 100644 src/Mod/Part/Gui/SoBrepPickAccel.cpp
+ create mode 100644 src/Mod/Part/Gui/SoBrepPickAccel.h
+
+diff --git a/src/Mod/Part/Gui/AppPartGui.cpp b/src/Mod/Part/Gui/AppPartGui.cpp
+index f4465b8ac5f3bd30cecacf1522abad9b7683cba6..4aa29af51870eee226c91ab9b52a398c8ad0b0bd 100644
+--- a/src/Mod/Part/Gui/AppPartGui.cpp
++++ b/src/Mod/Part/Gui/AppPartGui.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2002 Juergen Riegel <juergen.riegel@web.de>             *
+@@ -23,6 +24,7 @@
+  *                                                                         *
+  ***************************************************************************/
+ 
++#include <App/Application.h>
+ #include <Base/Console.h>
+ #include <Base/Interpreter.h>
+ #include <Base/PyObjectBase.h>
+@@ -44,6 +46,7 @@
+ #include "PreviewUpdateScheduler.h"
+ #include "SoBrepEdgeSet.h"
+ #include "SoBrepFaceSet.h"
++#include "SoBrepPickAccel.h"
+ #include "SoBrepPointSet.h"
+ #include "SoFCShapeObject.h"
+ #include "ViewProvider.h"
+@@ -105,10 +108,52 @@ public:
+     Module()
+         : Py::ExtensionModule<Module>("PartGui")
+     {
++        add_varargs_method(
++            "pickAccelStatus",
++            &Module::pickAccelStatus,
++            "pickAccelStatus() -> dict: counters of the face/edge ray-pick acceleration"
++        );
++        add_varargs_method(
++            "setPickAccel",
++            &Module::setPickAccel,
++            "setPickAccel(bool): switch the face/edge ray-pick acceleration on or off for this "
++            "session (default: parameter Mod/Part/PickBVH, true)"
++        );
+         initialize("This module is the PartGui module.");  // register with Python
+     }
+ 
+ private:
++    Py::Object pickAccelStatus(const Py::Tuple& args)
++    {
++        if (!PyArg_ParseTuple(args.ptr(), "")) {
++            throw Py::Exception();
++        }
++        const PickAccel::Stats& st = PickAccel::stats();
++        Py::Dict d;
++        d.setItem("enabled", Py::Boolean(PickAccel::enabled()));
++        auto put = [&d](const char* name, unsigned long long v) {
++            d.setItem(name, Py::asObject(PyLong_FromUnsignedLongLong(v)));
++        };
++        put("face_picks_fast", st.facePicksFast);
++        put("face_picks_stock", st.facePicksStock);
++        put("edge_picks_fast", st.edgePicksFast);
++        put("edge_picks_stock", st.edgePicksStock);
++        put("triangles_generated", st.trianglesGenerated);
++        put("segments_generated", st.segmentsGenerated);
++        put("builds", st.builds);
++        put("build_us", st.buildMicroseconds);
++        put("unsupported", st.unsupported);
++        return d;
++    }
++    Py::Object setPickAccel(const Py::Tuple& args)
++    {
++        PyObject* on = nullptr;
++        if (!PyArg_ParseTuple(args.ptr(), "O!", &PyBool_Type, &on)) {
++            throw Py::Exception();
++        }
++        PickAccel::enabledFlag() = (on == Py_True);
++        return Py::None();
++    }
+ };
+ 
+ PyObject* initModule()
+@@ -136,6 +181,11 @@ PyMOD_INIT_FUNC(PartGui)
+     }
+ 
+     PyObject* partGuiModule = PartGui::initModule();
++    PartGui::PickAccel::enabledFlag() = App::GetApplication()
++                                            .GetParameterGroupByPath(
++                                                "User parameter:BaseApp/Preferences/Mod/Part"
++                                            )
++                                            ->GetBool("PickBVH", true);
+ 
+     Base::Console().log("Loading GUI of Part module… done\n");
+ 
+diff --git a/src/Mod/Part/Gui/CMakeLists.txt b/src/Mod/Part/Gui/CMakeLists.txt
+index 160463cf9b078a1788fbefa08275428c4c9523a2..0b23ba5b26d3c83a303ec45012ad7c8b12dee7b9 100644
+--- a/src/Mod/Part/Gui/CMakeLists.txt
++++ b/src/Mod/Part/Gui/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: LGPL-2.1-or-later
++# Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ set(PartGui_LIBS
+     Part
+@@ -174,6 +175,8 @@ SET(PartGui_SRCS
+     SoBrepEdgeSet.h
+     SoBrepFaceSet.cpp
+     SoBrepFaceSet.h
++    SoBrepPickAccel.cpp
++    SoBrepPickAccel.h
+     SoBrepPointSet.cpp
+     SoBrepPointSet.h
+     ViewProvider.cpp
+@@ -188,6 +191,8 @@ SET(PartGui_SRCS
+     ViewProviderDatum.h
+     ViewProviderExt.cpp
+     ViewProviderExt.h
++    DisplayMeshReuse.cpp
++    DisplayMeshReuse.h
+     ViewProviderReference.cpp
+     ViewProviderReference.h
+     ViewProviderBox.cpp
+diff --git a/src/Mod/Part/Gui/DisplayMeshReuse.cpp b/src/Mod/Part/Gui/DisplayMeshReuse.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4efd520ca84066c9a5a7768fcedf12bcdbf6e7ed
+--- /dev/null
++++ b/src/Mod/Part/Gui/DisplayMeshReuse.cpp
+@@ -0,0 +1,1764 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++/***************************************************************************
++ *   Copyright (c) 2026 freecad-kernel-fixes, defect 013                   *
++ *                                                                         *
++ *   This file is part of the FreeCAD CAx development system.              *
++ *                                                                         *
++ *   This library is free software; you can redistribute it and/or         *
++ *   modify it under the terms of the GNU Library General Public           *
++ *   License as published by the Free Software Foundation; either          *
++ *   version 2 of the License, or (at your option) any later version.      *
++ *                                                                         *
++ *   This library  is distributed in the hope that it will be useful,      *
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
++ *   GNU Library General Public License for more details.                  *
++ *                                                                         *
++ ***************************************************************************/
++
++#include "DisplayMeshReuse.h"
++
++#include <App/Application.h>
++#include <Base/Console.h>
++
++#include <BinTools_Curve2dSet.hxx>
++#include <BinTools_CurveSet.hxx>
++#include <BinTools_OStream.hxx>
++#include <BinTools_SurfaceSet.hxx>
++#include <BRep_Builder.hxx>
++#include <BRep_CurveRepresentation.hxx>
++#include <BRep_GCurve.hxx>
++#include <BRep_TEdge.hxx>
++#include <BRep_TFace.hxx>
++#include <BRep_TVertex.hxx>
++#include <BRep_Tool.hxx>
++#include <BRepBuilderAPI_Copy.hxx>
++#include <BRepMesh_IncrementalMesh.hxx>
++#include <BRepMesh_ShapeTool.hxx>
++#include <BRepTools.hxx>
++#include <Geom2d_Curve.hxx>
++#include <Geom_Curve.hxx>
++#include <Geom_Surface.hxx>
++#include <Poly_Polygon3D.hxx>
++#include <Poly_PolygonOnTriangulation.hxx>
++#include <Poly_Triangulation.hxx>
++#include <Precision.hxx>
++#include <Standard_Failure.hxx>
++#include <TopExp.hxx>
++#include <TopExp_Explorer.hxx>
++#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
++#include <TopTools_IndexedMapOfShape.hxx>
++#include <TopTools_ListOfShape.hxx>
++#include <TopoDS.hxx>
++#include <TopoDS_Compound.hxx>
++#include <TopoDS_Edge.hxx>
++#include <TopoDS_Face.hxx>
++#include <TopoDS_Iterator.hxx>
++#include <TopoDS_LockedShape.hxx>
++#include <TopoDS_TShape.hxx>
++#include <TopoDS_Vertex.hxx>
++#include <gp_Trsf.hxx>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <initializer_list>
++#include <memory>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <system_error>
++#include <type_traits>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++FC_LOG_LEVEL_INIT("Part", true, true)
++
++using namespace PartGui;
++
++namespace
++{
++
++// ---------------------------------------------------------------------------------------------------------------------
++// 128-bit content keys (lane R-013). MurmurHash3 x64_128 (A. Appleby, public domain), fed incrementally. A key collision
++// between two faces of different content would give a face a wrong mesh; with 128 bits the probability for n registered
++// faces is about n^2 / 2^129 (1e-30 for a million faces), below any hardware error rate (decision D-R013-4).
++struct Key128
++{
++    std::uint64_t lo = 0;
++    std::uint64_t hi = 0;
++    bool operator==(const Key128& other) const
++    {
++        return lo == other.lo && hi == other.hi;
++    }
++    bool operator!=(const Key128& other) const
++    {
++        return !(*this == other);
++    }
++};
++
++class Hash128
++{
++public:
++    void bytes(const void* data, std::size_t size)
++    {
++        const auto* p = static_cast<const unsigned char*>(data);
++        total += size;
++        if (fill > 0) {
++            const std::size_t take = std::min(size, sizeof(buffer) - fill);
++            std::memcpy(buffer + fill, p, take);
++            fill += take;
++            p += take;
++            size -= take;
++            if (fill < sizeof(buffer)) {
++                return;
++            }
++            block(buffer);
++            fill = 0;
++        }
++        while (size >= sizeof(buffer)) {
++            block(p);
++            p += sizeof(buffer);
++            size -= sizeof(buffer);
++        }
++        if (size > 0) {
++            std::memcpy(buffer, p, size);
++            fill = size;
++        }
++    }
++    template<class T>
++    void add(const T& value)
++    {
++        static_assert(std::is_trivially_copyable<T>::value, "hash only plain values");
++        bytes(&value, sizeof(T));
++    }
++    void add(const Key128& key)
++    {
++        add(key.lo);
++        add(key.hi);
++    }
++    Key128 finish() const
++    {
++        std::uint64_t a = h1;
++        std::uint64_t b = h2;
++        std::uint64_t k1 = 0;
++        std::uint64_t k2 = 0;
++        for (std::size_t i = fill; i-- > 8;) {
++            k2 = (k2 << 8) | buffer[i];
++        }
++        for (std::size_t i = std::min<std::size_t>(fill, 8); i-- > 0;) {
++            k1 = (k1 << 8) | buffer[i];
++        }
++        if (fill > 8) {
++            k2 *= c2;
++            k2 = rotl(k2, 33);
++            k2 *= c1;
++            b ^= k2;
++        }
++        if (fill > 0) {
++            k1 *= c1;
++            k1 = rotl(k1, 31);
++            k1 *= c2;
++            a ^= k1;
++        }
++        a ^= total;
++        b ^= total;
++        a += b;
++        b += a;
++        a = fmix(a);
++        b = fmix(b);
++        a += b;
++        b += a;
++        return Key128 {a, b};
++    }
++
++private:
++    static constexpr std::uint64_t c1 = 0x87c37b91114253d5ULL;
++    static constexpr std::uint64_t c2 = 0x4cf5ad432745937fULL;
++    static std::uint64_t rotl(std::uint64_t x, int r)
++    {
++        return (x << r) | (x >> (64 - r));
++    }
++    static std::uint64_t fmix(std::uint64_t k)
++    {
++        k ^= k >> 33;
++        k *= 0xff51afd7ed558ccdULL;
++        k ^= k >> 33;
++        k *= 0xc4ceb9fe1a85ec53ULL;
++        k ^= k >> 33;
++        return k;
++    }
++    void block(const unsigned char* p)
++    {
++        std::uint64_t k1;
++        std::uint64_t k2;
++        std::memcpy(&k1, p, 8);
++        std::memcpy(&k2, p + 8, 8);
++        k1 *= c1;
++        k1 = rotl(k1, 31);
++        k1 *= c2;
++        h1 ^= k1;
++        h1 = rotl(h1, 27);
++        h1 += h2;
++        h1 = h1 * 5 + 0x52dce729;
++        k2 *= c2;
++        k2 = rotl(k2, 33);
++        k2 *= c1;
++        h2 ^= k2;
++        h2 = rotl(h2, 31);
++        h2 += h1;
++        h2 = h2 * 5 + 0x38495ab5;
++    }
++
++    std::uint64_t h1 = 0x13013013013ULL;  // seed
++    std::uint64_t h2 = 0x13013013013ULL;
++    std::uint64_t total = 0;
++    unsigned char buffer[16] {};
++    std::size_t fill = 0;
++};
++
++// Every value of a placement BRepMesh uses (it evaluates surfaces and curves through gp_Trsf, and stores the nodes after
++// the inverse transformation of the face's location, BRepMesh_ShapeTool::AddInFace): so a location enters by its bits.
++void addLocation(Hash128& h, const TopLoc_Location& location)
++{
++    if (location.IsIdentity()) {
++        h.add(std::uint8_t(0));
++        return;
++    }
++    h.add(std::uint8_t(1));
++    const gp_Trsf& t = location.Transformation();
++    h.add(static_cast<int>(t.Form()));
++    h.add(t.ScaleFactor());
++    for (int r = 1; r <= 3; ++r) {
++        for (int c = 1; c <= 3; ++c) {
++            h.add(t.HVectorialPart().Value(r, c));
++        }
++    }
++    h.add(t.TranslationPart().X());
++    h.add(t.TranslationPart().Y());
++    h.add(t.TranslationPart().Z());
++}
++
++// A Geom object's content: its binary serialisation (BinTools writes every parameter - type, poles, weights, knots,
++// multiplicities, axes, radii, basis curves - as raw doubles and integers). Objects BinTools cannot write keep the old
++// identity: their address (still unique: the cache below holds them).
++// A stream buffer that feeds every byte written to it into a hash (BinTools writes through a std::ostream).
++class HashingBuffer: public std::streambuf
++{
++public:
++    explicit HashingBuffer(Hash128& target)
++        : hash(target)
++    {}
++
++protected:
++    int_type overflow(int_type c) override
++    {
++        if (c != traits_type::eof()) {
++            const char ch = traits_type::to_char_type(c);
++            hash.bytes(&ch, 1);
++        }
++        return traits_type::not_eof(c);
++    }
++    std::streamsize xsputn(const char* data, std::streamsize size) override
++    {
++        hash.bytes(data, static_cast<std::size_t>(size));
++        return size;
++    }
++
++private:
++    Hash128& hash;
++};
++
++template<class Writer>
++Key128 serialisedKey(const Standard_Transient* object, char tag, Writer write)
++{
++    Hash128 h;
++    h.add(tag);
++    Hash128 content;
++    try {
++        HashingBuffer buffer(content);
++        std::ostream stream(&buffer);
++        BinTools_OStream out(stream);
++        write(out);
++        stream.flush();
++        h.add(std::uint8_t(1));
++        h.add(content.finish());
++    }
++    catch (const Standard_Failure&) {
++        h.add(std::uint8_t(2));
++        h.add(reinterpret_cast<std::uintptr_t>(object));
++    }
++    return h.finish();
++}
++
++// Content keys of Geom objects, kept across passes while the object lives: the cache holds a handle, so an address
++// cannot be reused by another object while its entry exists. Geometry inside a built shape is not changed in place
++// (OCCT modifies shapes by replacing representations, BRep_Builder::UpdateEdge/UpdateFace); the verify mode bypasses
++// the cache and recomputes every key (decision D-R013-3).
++struct GeometryCacheEntry
++{
++    Handle(Standard_Transient) object;
++    Key128 key;
++};
++
++struct ReuseEntry
++{
++    Standard_Real lin;
++    Standard_Real ang;
++    bool csd;
++    Key128 key;            // content key of the face in the shape it was meshed in
++    std::uint64_t cheap;   // pre-filter key (location, surface type, tolerance, vertex points)
++    Handle(Poly_Triangulation) triangulation;
++    // per distinct edge of the face, in the order TopExp_Explorer(face, TopAbs_EDGE) first meets them: the polygon(s) of
++    // the edge on this triangulation (two for an edge closed on the face)
++    std::vector<std::pair<Handle(Poly_PolygonOnTriangulation), Handle(Poly_PolygonOnTriangulation)>> polygons;
++    const void* owner;
++    // round 2 (F1): every edge polygon carries the nominal edge deflection - no edge of this mesh was refined by
++    // BRepMesh_ModelHealer; only clean entries are kept or given (see entryClean)
++    bool clean;
++};
++
++struct ReuseRegistry
++{
++    std::mutex mutex;
++    std::unordered_map<const TopoDS_TShape*, ReuseEntry> entries;
++    std::unordered_multimap<std::uint64_t, const TopoDS_TShape*> byCheap;
++    std::unordered_map<const Standard_Transient*, GeometryCacheEntry> geometry;
++    // the faces each view provider owns (may name faces it no longer owns; checked when used)
++    std::unordered_map<const void*, std::vector<const TopoDS_TShape*>> byOwner;
++    std::size_t cursor = 0;            // the bucket the next sweep of entries starts from
++    std::size_t geometryCursor = 0;    // same for the geometry cache
++    std::size_t geometryInserted = 0;  // geometry keys cached since the last sweep (round 2, F2: sets its budget)
++
++    void unindex(const TopoDS_TShape* key, std::uint64_t cheap)
++    {
++        auto range = byCheap.equal_range(cheap);
++        for (auto it = range.first; it != range.second; ++it) {
++            if (it->second == key) {
++                byCheap.erase(it);
++                return;
++            }
++        }
++    }
++    void erase(std::unordered_map<const TopoDS_TShape*, ReuseEntry>::iterator it)
++    {
++        unindex(it->first, it->second.cheap);
++        entries.erase(it);
++    }
++    void erase(const TopoDS_TShape* key)
++    {
++        const auto it = entries.find(key);
++        if (it != entries.end()) {
++            erase(it);
++        }
++    }
++    void put(const TopoDS_TShape* key, ReuseEntry&& entry)
++    {
++        erase(key);
++        byCheap.emplace(entry.cheap, key);
++        const void* owner = entry.owner;
++        entries.emplace(key, std::move(entry));
++        if (owner != nullptr) {
++            byOwner[owner].push_back(key);
++        }
++    }
++    void setOwner(const TopoDS_TShape* key, ReuseEntry& entry, const void* owner)
++    {
++        if (entry.owner != owner && owner != nullptr) {
++            byOwner[owner].push_back(key);
++        }
++        entry.owner = owner;
++    }
++    static bool dead(const ReuseEntry& entry)
++    {
++        return entry.triangulation->GetRefCount() == 1;
++    }
++
++    // Drops dead entries (face and edges gone) that no view provider may still ask for: those without owner, and those of
++    // `owner` - its pass has just consumed them. At most `budget` entries are looked at per call, resuming where the last
++    // call stopped: the cost stays proportional to the faces just meshed (a full sweep on each of 5000 parts opened
++    // would be quadratic). Then the same for the geometry cache, with a budget of at least twice the keys cached since
++    // the last sweep (round 2, F2): a rebuilt part caches 5-8 geometry objects per face, more than the entry budget, and
++    // a sweep that looks at fewer entries than were added lets the cache (and the geometry it holds) grow without
++    // bound. Looking at 2 x inserted more per pass, round robin, keeps the cache at about twice the live geometry: an
++    // object is dropped at the latest one cycle (size / (2 x inserted) passes) after it died.
++    void sweep(std::size_t budget, const void* owner)
++    {
++        std::vector<const TopoDS_TShape*> drop;
++        const std::size_t buckets = entries.bucket_count();
++        if (!entries.empty() && buckets != 0) {
++            std::size_t visited = 0;
++            std::size_t bucket = cursor % buckets;
++            for (std::size_t step = 0; step < buckets && visited < budget; ++step) {
++                for (auto it = entries.cbegin(bucket); it != entries.cend(bucket); ++it) {
++                    ++visited;
++                    if (dead(it->second) && (it->second.owner == nullptr || it->second.owner == owner)) {
++                        drop.push_back(it->first);
++                    }
++                }
++                bucket = (bucket + 1) % buckets;
++            }
++            cursor = bucket;
++        }
++        for (const TopoDS_TShape* key : drop) {
++            erase(key);
++        }
++        std::vector<const Standard_Transient*> unused;
++        const std::size_t gbuckets = geometry.bucket_count();
++        const std::size_t gbudget = 2 * geometryInserted + budget;
++        geometryInserted = 0;
++        if (!geometry.empty() && gbuckets != 0) {
++            std::size_t visited = 0;
++            std::size_t bucket = geometryCursor % gbuckets;
++            for (std::size_t step = 0; step < gbuckets && visited < gbudget; ++step) {
++                for (auto it = geometry.cbegin(bucket); it != geometry.cend(bucket); ++it) {
++                    ++visited;
++                    if (it->second.object->GetRefCount() == 1) {
++                        unused.push_back(it->first);
++                    }
++                }
++                bucket = (bucket + 1) % gbuckets;
++            }
++            geometryCursor = bucket;
++        }
++        for (const Standard_Transient* key : unused) {
++            geometry.erase(key);
++        }
++    }
++    // The dead entries of `owner` (its pass is over, or it is gone: then its live entries lose their owner).
++    // O(faces of the owner), through byOwner.
++    void dropDeadOf(const void* owner, bool release)
++    {
++        const auto list = byOwner.find(owner);
++        if (list == byOwner.end()) {
++            return;
++        }
++        std::unordered_set<const TopoDS_TShape*> keep;
++        for (const TopoDS_TShape* key : list->second) {
++            const auto it = entries.find(key);
++            if (it == entries.end() || it->second.owner != owner) {
++                continue;
++            }
++            if (dead(it->second)) {
++                erase(it);
++            }
++            else if (release) {
++                it->second.owner = nullptr;
++            }
++            else {
++                keep.insert(key);
++            }
++        }
++        if (keep.empty()) {
++            byOwner.erase(list);
++        }
++        else {
++            list->second.assign(keep.begin(), keep.end());
++        }
++    }
++};
++
++ReuseRegistry& reuseRegistry()
++{
++    // Never destroyed: at exit it may still hold triangulations; the process returns the memory, and no OCCT object
++    // is released during the static destruction of PartGui.
++    static ReuseRegistry* instance = new ReuseRegistry();
++    return *instance;
++}
++
++thread_local const void* currentOwner = nullptr;
++thread_local bool traceKeys = false;  // verify mode, main thread only: log the parts of each face key
++std::uint64_t cheapKey(const TopoDS_Face& face);
++
++// The keys of one pass: Geom objects through the registry's cache (or recomputed in verify mode), TShapes memoised
++// for the pass only (their tolerances and representations may be changed in place between passes).
++class PassHasher
++{
++public:
++    PassHasher(ReuseRegistry& registry, bool useCache)
++        : reg(registry)
++        , cache(useCache)
++    {}
++
++    Key128 surface(const Handle(Geom_Surface)& s)
++    {
++        return geometry(s.get(), 'S', [&s](BinTools_OStream& out) { BinTools_SurfaceSet::WriteSurface(s, out); });
++    }
++    Key128 curve(const Handle(Geom_Curve)& c)
++    {
++        return geometry(c.get(), 'C', [&c](BinTools_OStream& out) { BinTools_CurveSet::WriteCurve(c, out); });
++    }
++    Key128 curve2d(const Handle(Geom2d_Curve)& c)
++    {
++        return geometry(c.get(), 'P', [&c](BinTools_OStream& out) { BinTools_Curve2dSet::WriteCurve2d(c, out); });
++    }
++
++    // What BRepMesh reads for a face, located and oriented as it meets the face in the shape (R-013, "functional"
++    // content: the answers of the BRep_Tool queries the mesher makes, not the representation lists - so a copy of a
++    // shape, whose edges and vertices may carry their representations in another order or with extra vertex
++    // parameters, has the key of the original): surface with its full placement, tolerance, natural restriction; the
++    // wires and edges in stored order with their cumulative orientation; per edge its flags, tolerance, 3D curve (with
++    // placement and range), its pcurve on this face (with range) and whether it is closed on the face; per vertex its
++    // point (raw bits + placement) and tolerance, and the curve parameter of an internal or external vertex.
++    // Geometry by content (binary serialisation), values by their bits.
++    Key128 faceContent(const TopoDS_Face& face)
++    {
++        Hash128 h;
++        TopLoc_Location surfaceLocation;
++        const Handle(Geom_Surface)& s = BRep_Tool::Surface(face, surfaceLocation);
++        h.add(surface(s));
++        addLocation(h, surfaceLocation);
++        h.add(BRep_Tool::Tolerance(face));
++        h.add(BRep_Tool::NaturalRestriction(face));
++        for (TopoDS_Iterator it(face); it.More(); it.Next()) {
++            const TopoDS_Shape& child = it.Value();
++            h.add(static_cast<int>(child.ShapeType()));
++            h.add(static_cast<int>(child.Orientation()));
++            if (child.ShapeType() == TopAbs_WIRE) {
++                for (TopoDS_Iterator ie(child); ie.More(); ie.Next()) {
++                    if (ie.Value().ShapeType() == TopAbs_EDGE) {
++                        h.add(edgeContent(TopoDS::Edge(ie.Value()), face));
++                    }
++                }
++                h.add(std::uint8_t(0xEE));
++            }
++            else if (child.ShapeType() == TopAbs_EDGE) {
++                h.add(edgeContent(TopoDS::Edge(child), face));
++            }
++            else if (child.ShapeType() == TopAbs_VERTEX) {
++                h.add(vertexContent(TopoDS::Vertex(child)));
++            }
++        }
++        return h.finish();
++    }
++
++    // The pcurve of an edge occurrence on a face with its range, found as BRep_Tool::CurveOnSurface(edge, face) finds
++    // it (BRep_Tool.cxx: the face's surface and location, the edge reversed on a reversed face, the representation
++    // IsCurveOnSurface(S, L / edge location), PCurve2 for a reversed edge closed on the face). When no pcurve is stored,
++    // BRep_Tool computes one from the 3D curve and the surface (a plane) - both are already in the key, so only that
++    // fact is hashed (the projection is not paid here).
++    Key128 pcurveOn(const TopoDS_Edge& edge, const TopoDS_Face& face)
++    {
++        Hash128 h;
++        TopLoc_Location surfaceLocation;
++        const Handle(Geom_Surface)& s = BRep_Tool::Surface(face, surfaceLocation);
++        TopoDS_Edge local = edge;
++        if (face.Orientation() == TopAbs_REVERSED) {
++            local.Reverse();
++        }
++        const bool reversed = local.Orientation() == TopAbs_REVERSED;
++        const TopLoc_Location stored = surfaceLocation.Predivided(local.Location());
++        const auto* tedge = static_cast<const BRep_TEdge*>(edge.TShape().get());
++        bool found = false;
++        for (NCollection_List<Handle(BRep_CurveRepresentation)>::Iterator it(tedge->Curves()); it.More(); it.Next()) {
++            const Handle(BRep_CurveRepresentation)& cr = it.Value();
++            if (!cr->IsCurveOnSurface(s, stored)) {
++                continue;
++            }
++            const auto* gc = static_cast<const BRep_GCurve*>(cr.get());
++            const bool closed = gc->IsCurveOnClosedSurface();
++            h.add('s');
++            h.add(curve2d(closed && reversed ? gc->PCurve2() : gc->PCurve()));
++            h.add(gc->First());
++            h.add(gc->Last());
++            h.add(closed);
++            found = true;
++            break;
++        }
++        if (!found) {
++            h.add('c');
++        }
++        return h.finish();
++    }
++
++private:
++    Key128 edgeContent(const TopoDS_Edge& edge, const TopoDS_Face& face)
++    {
++        Hash128 h;
++        h.add('E');
++        h.add(static_cast<int>(edge.Orientation()));
++        const auto* tedge = static_cast<const BRep_TEdge*>(edge.TShape().get());
++        h.add(tedge->Tolerance());
++        h.add(tedge->SameParameter());
++        h.add(tedge->SameRange());
++        h.add(tedge->Degenerated());
++        TopLoc_Location curveLocation;
++        Standard_Real first = 0.0;
++        Standard_Real last = 0.0;
++        const Handle(Geom_Curve) c = BRep_Tool::Curve(edge, curveLocation, first, last);
++        h.add(curve(c));
++        addLocation(h, curveLocation);
++        h.add(first);
++        h.add(last);
++        h.add(pcurveOn(edge, face));
++        for (TopoDS_Iterator iv(edge); iv.More(); iv.Next()) {
++            const TopoDS_Vertex& vertex = TopoDS::Vertex(iv.Value());
++            h.add(static_cast<int>(vertex.Orientation()));
++            h.add(vertexContent(vertex));
++            if (vertex.Orientation() == TopAbs_INTERNAL || vertex.Orientation() == TopAbs_EXTERNAL) {
++                try {
++                    h.add(BRep_Tool::Parameter(vertex, edge));
++                }
++                catch (const Standard_Failure&) {
++                    h.add(std::uint8_t(0xFF));
++                }
++            }
++        }
++        h.add(std::uint8_t(0xED));
++        return h.finish();
++    }
++
++    // BRepMesh reads a vertex through BRep_Tool::Pnt (the point placed by the vertex's location) and
++    // BRep_Tool::Tolerance: a copy that stores the placed point with no location is the same vertex for it.
++    static Key128 vertexContent(const TopoDS_Vertex& vertex)
++    {
++        Hash128 h;
++        const gp_Pnt p = BRep_Tool::Pnt(vertex);
++        h.add(p.X());
++        h.add(p.Y());
++        h.add(p.Z());
++        h.add(BRep_Tool::Tolerance(vertex));
++        return h.finish();
++    }
++
++    template<class Writer>
++    Key128 geometry(const Standard_Transient* object, char tag, Writer write)
++    {
++        if (object == nullptr) {
++            Hash128 h;
++            h.add(tag);
++            h.add(std::uint8_t(0));
++            return h.finish();
++        }
++        const auto memo = local.find(object);
++        if (memo != local.end()) {
++            return memo->second.key;
++        }
++        if (cache) {
++            const auto it = reg.geometry.find(object);
++            if (it != reg.geometry.end()) {
++                local.emplace(object, GeometryCacheEntry {it->second.object, it->second.key});
++                return it->second.key;
++            }
++        }
++        const Key128 key = serialisedKey(object, tag, write);
++        // held for the pass: an object made for a query (a pcurve BRep_Tool computes on a plane) must not free its
++        // address for another one while the memo names it
++        local.emplace(object, GeometryCacheEntry {Handle(Standard_Transient)(object), key});
++        if (cache && reg.geometry.emplace(object, GeometryCacheEntry {Handle(Standard_Transient)(object), key}).second) {
++            ++reg.geometryInserted;
++        }
++        return key;
++    }
++
++    ReuseRegistry& reg;
++    bool cache;
++    std::unordered_map<const Standard_Transient*, GeometryCacheEntry> local;
++};
++
++// Which faces of the shape use each edge, in the order BRepMesh's model meets them (the faces in explorer order, the
++// edges of each face in explorer order; one face occurrence per TShape and location, as the model keeps them). The first
++// of them gives the pcurve an edge is tessellated on (BRepMesh_EdgeDiscret::process, PCurve 0); all of them split it
++// (BRepMesh_CurveTessellator::splitByDeflection2d).
++class EdgeOwners
++{
++public:
++    explicit EdgeOwners(const TopoDS_Shape& shape)
++    {
++        for (TopExp_Explorer xf(shape, TopAbs_FACE); xf.More(); xf.Next()) {
++            const int before = faces.Extent();
++            const int fi = faces.Add(xf.Current());
++            if (fi <= before) {
++                continue;
++            }
++            for (TopExp_Explorer xe(xf.Current(), TopAbs_EDGE); xe.More(); xe.Next()) {
++                const int ei = edges.Add(xe.Current());
++                if (ei > static_cast<int>(owners.size())) {
++                    owners.resize(ei);
++                }
++                owners[ei - 1].emplace_back(fi, TopoDS::Edge(xe.Current()));
++            }
++        }
++        surfaceKeys.resize(faces.Extent());
++        surfaceKnown.assign(faces.Extent(), false);
++    }
++
++    // The content key of a face occurrence (location, orientation, functional content) and, for each of its edges, the
++    // faces that share the edge: order, surface (content and placement), orientation of the edge in them, the pcurve of
++    // the edge on them, and which of them is this face.
++    Key128 faceKey(const TopoDS_Face& face, PassHasher& hasher)
++    {
++        Hash128 h;
++        h.add('F');
++        addLocation(h, face.Location());
++        h.add(static_cast<int>(face.Orientation()));
++        const Key128 content = hasher.faceContent(face);
++        h.add(content);
++        const int fi = faces.FindIndex(face);
++        h.add(fi != 0);
++        Hash128 context;  // verify-mode trace only
++        for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++            const int ei = edges.FindIndex(xe.Current());
++            h.add(std::uint8_t(0xE0));
++            if (ei == 0 || fi == 0) {
++                continue;
++            }
++            for (const auto& [owner, occurrence] : owners[ei - 1]) {
++                const Key128 pcurve = hasher.pcurveOn(occurrence, TopoDS::Face(faces(owner)));
++                h.add(surfaceKey(owner, hasher));
++                h.add(static_cast<int>(occurrence.Orientation()));
++                h.add(pcurve);
++                h.add(owner == fi);
++                context.add(surfaceKey(owner, hasher));
++                context.add(static_cast<int>(occurrence.Orientation()));
++                context.add(pcurve);
++                context.add(owner == fi);
++            }
++        }
++        const Key128 key = h.finish();
++        if (traceKeys) {
++            Hash128 where;
++            addLocation(where, face.Location());
++            FC_LOG("display mesh reuse key: cheap " << cheapKey(face) << " location " << where.finish().lo
++                   << " orientation " << static_cast<int>(face.Orientation()) << " content " << content.lo
++                   << " context " << context.finish().lo << " owners-of-face " << fi << " key " << key.lo);
++        }
++        return key;
++    }
++
++private:
++    Key128 surfaceKey(int fi, PassHasher& hasher)
++    {
++        if (!surfaceKnown[fi - 1]) {
++            const TopoDS_Face& face = TopoDS::Face(faces(fi));
++            TopLoc_Location location;
++            const Handle(Geom_Surface)& surface = BRep_Tool::Surface(face, location);
++            Hash128 h;
++            h.add(hasher.surface(surface));
++            addLocation(h, location);
++            h.add(static_cast<int>(face.Orientation()));
++            h.add(BRep_Tool::Tolerance(face));
++            surfaceKeys[fi - 1] = h.finish();
++            surfaceKnown[fi - 1] = true;
++        }
++        return surfaceKeys[fi - 1];
++    }
++
++    TopTools_IndexedMapOfShape faces;
++    TopTools_IndexedMapOfShape edges;
++    std::vector<std::vector<std::pair<int, TopoDS_Edge>>> owners;
++    std::vector<Key128> surfaceKeys;
++    std::vector<bool> surfaceKnown;
++};
++
++// A cheap pre-filter for the search of a face with equal content: face location and orientation, surface type, face
++// tolerance, the number of edge occurrences and the placed vertex points (bits) in explorer order. Faces rebuilt with equal
++// geometry have equal vertex points; the full key is computed only when an entry with the same pre-filter exists.
++std::uint64_t cheapKey(const TopoDS_Face& face)
++{
++    Hash128 h;
++    addLocation(h, face.Location());
++    h.add(static_cast<int>(face.Orientation()));
++    const auto* tface = static_cast<const BRep_TFace*>(face.TShape().get());
++    h.add(tface->Surface().IsNull() ? std::uintptr_t(0)
++                                    : reinterpret_cast<std::uintptr_t>(tface->Surface()->DynamicType().get()));
++    h.add(tface->Tolerance());
++    int edgesNb = 0;
++    for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++        ++edgesNb;
++    }
++    h.add(edgesNb);
++    for (TopExp_Explorer xv(face, TopAbs_VERTEX); xv.More(); xv.Next()) {
++        const gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(xv.Current()));
++        h.add(p.X());
++        h.add(p.Y());
++        h.add(p.Z());
++    }
++    return h.finish().lo;
++}
++
++// The distinct edges of a face (TShape AND location: one TEdge can bound a face twice at two locations, e.g. the
++// top and bottom edges of an extruded side face, and has one polygon per location) in first-meeting order (explorer),
++// located as the explorer gives them.
++std::vector<TopoDS_Edge> distinctEdges(const TopoDS_Face& face)
++{
++    std::vector<TopoDS_Edge> result;
++    TopTools_IndexedMapOfShape seen;
++    for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++        const int before = seen.Extent();
++        if (seen.Add(xe.Current()) > before) {
++            result.push_back(TopoDS::Edge(xe.Current()));
++        }
++    }
++    return result;
++}
++
++// The polygons of each distinct edge on the triangulation; false when an edge has none (the entry cannot give its mesh).
++bool collectPolygons(const TopoDS_Face& face,
++                     const Handle(Poly_Triangulation)& triangulation,
++                     std::vector<std::pair<Handle(Poly_PolygonOnTriangulation), Handle(Poly_PolygonOnTriangulation)>>&
++                         polygons)
++{
++    polygons.clear();
++    // the location the mesher stored the polygons with (BRepMesh_ModelPostProcessor: the face's triangulation location,
++    // divided by the edge's own, as BRep_Builder::UpdateEdge does)
++    TopLoc_Location faceLocation;
++    BRep_Tool::Triangulation(face, faceLocation);
++    for (const TopoDS_Edge& edge : distinctEdges(face)) {
++        const auto* tedge = static_cast<const BRep_TEdge*>(edge.TShape().get());
++        const TopLoc_Location stored = faceLocation.Predivided(edge.Location());
++        Handle(Poly_PolygonOnTriangulation) p1;
++        Handle(Poly_PolygonOnTriangulation) p2;
++        for (NCollection_List<Handle(BRep_CurveRepresentation)>::Iterator it(tedge->Curves()); it.More(); it.Next()) {
++            const Handle(BRep_CurveRepresentation)& cr = it.Value();
++            if (cr->IsPolygonOnTriangulation(triangulation, stored)) {
++                p1 = cr->PolygonOnTriangulation();
++                if (cr->IsPolygonOnClosedTriangulation()) {
++                    p2 = cr->PolygonOnTriangulation2();
++                }
++                break;
++            }
++        }
++        if (p1.IsNull()) {
++            polygons.clear();
++            return false;
++        }
++        polygons.emplace_back(p1, p2);
++    }
++    return true;
++}
++
++// Round 2 (F1). The deflection BRepMesh gives an edge before any healing (BRepMesh_Deflection::ComputeDeflection for an
++// edge, absolute mode as FreeCAD meshes: IMeshTools_Parameters::Relative is false): the linear deflection, or the
++// distance of a vertex from its curve end when that is larger. The polygons it stores on the faces carry it
++// (BRepMesh_ModelPostProcessor: Poly_PolygonOnTriangulation::Deflection = the edge deflection); an edge the healer refined
++// carries max(that / 3^k, Precision::Confusion()), k >= 1 (BRepMesh_ModelHealer, EdgeAmplifier).
++double nominalEdgeDeflection(const TopoDS_Edge& edge, Standard_Real lin)
++{
++    double deflection = lin;
++    TopoDS_Vertex first;
++    TopoDS_Vertex last;
++    TopExp::Vertices(edge, first, last);
++    Handle(Geom_Curve) curve;
++    double f = 0.0;
++    double l = 0.0;
++    if (BRepMesh_ShapeTool::Range(edge, curve, f, l)) {
++        const double df = first.IsNull() ? -1.0 : BRep_Tool::Pnt(first).Distance(curve->Value(f));
++        const double dl = last.IsNull() ? -1.0 : BRep_Tool::Pnt(last).Distance(curve->Value(l));
++        deflection = std::max(std::max(df, dl), deflection);
++    }
++    return deflection;
++}
++
++// A mesh is clean when no polygon of its edges was refined by the healer: each carries more than half its nominal
++// deflection (a refined one carries a third or less; the half is a margin for the rounding of the vertex distance,
++// not a tuned value). When a third of the nominal deflection would fall to Precision::Confusion() the two cannot be
++// told apart, and the mesh is not clean (it is then never reused).
++bool entryClean(const TopoDS_Face& face,
++                Standard_Real lin,
++                const std::vector<std::pair<Handle(Poly_PolygonOnTriangulation), Handle(Poly_PolygonOnTriangulation)>>&
++                    polygons)
++{
++    const std::vector<TopoDS_Edge> edges = distinctEdges(face);
++    if (polygons.empty() || edges.size() != polygons.size()) {
++        return false;
++    }
++    try {
++        for (std::size_t i = 0; i < edges.size(); ++i) {
++            const double nominal = nominalEdgeDeflection(edges[i], lin);
++            if (!(nominal / 3.0 > Precision::Confusion())) {
++                return false;
++            }
++            for (const Handle(Poly_PolygonOnTriangulation)& polygon : {polygons[i].first, polygons[i].second}) {
++                if (!polygon.IsNull() && !(polygon->Deflection() > 0.5 * nominal)) {
++                    return false;
++                }
++            }
++        }
++    }
++    catch (const Standard_Failure&) {
++        return false;
++    }
++    return true;
++}
++
++// Two polygons of one edge on two triangulations are the same discretisation (round 2, F1): the mesher writes one
++// discretisation of an edge to every face it meshes on it (BRepMesh_ModelPostProcessor), with the same count and
++// deflection, and for a same-parameter edge the same parameters.
++bool sameDiscretisation(const Handle(Poly_PolygonOnTriangulation)& a,
++                        const Handle(Poly_PolygonOnTriangulation)& b,
++                        bool sameParameter)
++{
++    if (a.IsNull() || b.IsNull()) {
++        return a.IsNull() == b.IsNull();
++    }
++    if (a->NbNodes() != b->NbNodes() || a->Deflection() != b->Deflection()) {
++        return false;
++    }
++    if (sameParameter && a->HasParameters() && b->HasParameters()) {
++        for (int i = 1; i <= a->NbNodes(); ++i) {
++            if (a->Parameter(i) != b->Parameter(i)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++// verify mode: edges of kept/received faces without their polygon on the face's triangulation
++int missingPolygons(const std::vector<std::pair<TopoDS_Face, Handle(Poly_Triangulation)>>& faces)
++{
++    int missing = 0;
++    for (const auto& [face, triangulation] : faces) {
++        TopLoc_Location location;
++        const Handle(Poly_Triangulation) t = BRep_Tool::Triangulation(face, location);
++        if (t != triangulation) {
++            continue;
++        }
++        for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++            if (BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xe.Current()), t, location).IsNull()) {
++                ++missing;
++            }
++        }
++    }
++    return missing;
++}
++
++enum class ReuseVerdict
++{
++    Keep,
++    NoEntry,
++    OtherTriangulation,
++    ParamsDiffer,
++    EdgePolygonsMissing,
++    GeometryChanged,
++    HealerRefined
++};
++
++bool sameParams(const ReuseEntry& entry, const DisplayMeshReuse::Params& params)
++{
++    return entry.lin == params.lin && entry.ang == params.ang && entry.csd == params.csd;
++}
++
++void tally(DisplayMeshReuse::Stats& stats, ReuseVerdict verdict)
++{
++    switch (verdict) {
++        case ReuseVerdict::NoEntry:
++            ++stats.noEntry;
++            break;
++        case ReuseVerdict::OtherTriangulation:
++            ++stats.otherTriangulation;
++            break;
++        case ReuseVerdict::ParamsDiffer:
++            ++stats.paramsDiffer;
++            break;
++        case ReuseVerdict::EdgePolygonsMissing:
++            ++stats.edgePolygonsMissing;
++            break;
++        case ReuseVerdict::GeometryChanged:
++            ++stats.geometryChanged;
++            break;
++        case ReuseVerdict::HealerRefined:
++            ++stats.healerRefined;
++            break;
++        case ReuseVerdict::Keep:
++            ++stats.kept;
++            break;
++    }
++}
++
++}  // namespace
++
++DisplayMeshReuse::OwnerScope::OwnerScope(const void* owner)
++    : previous(currentOwner)
++{
++    currentOwner = owner;
++}
++
++DisplayMeshReuse::OwnerScope::~OwnerScope()
++{
++    currentOwner = previous;
++}
++
++void DisplayMeshReuse::releaseOwner(const void* owner)
++{
++    if (owner == nullptr) {
++        return;
++    }
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    reg.dropDeadOf(owner, true);
++}
++
++bool DisplayMeshReuse::verifyEnabled()
++{
++    return App::GetApplication()
++        .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Mod/Part")
++        ->GetBool("DisplayMeshReuseVerify", false);
++}
++
++DisplayMeshReuse::Stats DisplayMeshReuse::prepare(const TopoDS_Shape& shape, const Params& params)
++{
++    Stats stats;
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    const BRep_Builder builder;
++    const Handle(Poly_Triangulation) noTriangulation;
++    const Handle(Poly_PolygonOnTriangulation) noPolygon;
++    const Handle(Poly_Polygon3D) noPolygon3D;
++    std::unordered_set<const TopoDS_TShape*> seenFaces;
++    std::unordered_set<const Poly_Triangulation*> kept;
++    PassHasher hasher(reg, !DisplayMeshReuse::verifyEnabled());
++    traceKeys = DisplayMeshReuse::verifyEnabled();
++    std::unique_ptr<EdgeOwners> owners;  // built at the first key this pass needs
++    auto keyOf = [&](const TopoDS_Face& face) {
++        if (!owners) {
++            owners = std::make_unique<EdgeOwners>(shape);
++        }
++        return owners->faceKey(face, hasher);
++    };
++    std::vector<TopoDS_Face> candidates;  // without triangulation now: may receive the mesh of an equal face
++
++    // Faces: BRepTools::Clean (BRepTools.cxx:770-809, OCCT 7.8.1) for each face, except the ones judged Keep.
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(xp.Current());
++        if (!seenFaces.insert(face.TShape().get()).second) {
++            continue;
++        }
++        ++stats.faces;
++        if (!BRep_Tool::IsGeometric(face)) {
++            ++stats.noSurface;
++            continue;
++        }
++        TopLoc_Location location;
++        const Handle(Poly_Triangulation) triangulation = BRep_Tool::Triangulation(face, location);
++        if (triangulation.IsNull()) {
++            ++stats.fresh;
++            candidates.push_back(face);
++            continue;
++        }
++        const auto entry = reg.entries.find(face.TShape().get());
++        ReuseVerdict verdict = ReuseVerdict::Keep;
++        if (entry == reg.entries.end()) {
++            verdict = ReuseVerdict::NoEntry;
++        }
++        else if (entry->second.triangulation != triangulation) {
++            verdict = ReuseVerdict::OtherTriangulation;
++        }
++        else if (!sameParams(entry->second, params)) {
++            verdict = ReuseVerdict::ParamsDiffer;
++        }
++        else if (!entry->second.clean) {
++            // round 2 (F1): its mesh depends on the self-intersecting wire of some face at the time it was made
++            verdict = ReuseVerdict::HealerRefined;
++        }
++        else {
++            for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++                if (BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xe.Current()), triangulation, location).IsNull()) {
++                    verdict = ReuseVerdict::EdgePolygonsMissing;
++                    break;
++                }
++            }
++            if (verdict == ReuseVerdict::Keep && entry->second.key != keyOf(face)) {
++                verdict = ReuseVerdict::GeometryChanged;
++            }
++        }
++        tally(stats, verdict);
++        if (verdict == ReuseVerdict::Keep) {
++            // The face keeps its triangulation and its edges keep their polygons on it, but gets everything else
++            // BRepTools::Clean would have done to it (finding F-DLV1): BRep_Builder::UpdateEdge on each edge (a polygon
++            // on this triangulation is removed: the edge is checked for a lock, then Modified) and
++            // BRep_Builder::UpdateFace (lock check, then Modified). Modified(Standard_True) also resets the Checked flag
++            // (TopoDS_TShape.hxx), so BRepMesh's shape visitor runs BRepTools::Update(face) (UV points of the edges,
++            // then Checked) on it as on a cleaned face; afterMeshing() adds what storing a new triangulation would do.
++            // The keys and BRepMesh read neither flag.
++            for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++                const Handle(TopoDS_TShape)& tedge = xe.Current().TShape();
++                if (tedge->Locked()) {
++                    throw TopoDS_LockedShape("BRep_Builder::UpdateEdge");
++                }
++                tedge->Modified(Standard_True);
++            }
++            if (face.TShape()->Locked()) {
++                throw TopoDS_LockedShape("BRep_Builder::UpdateFace");
++            }
++            face.TShape()->Modified(Standard_True);
++            kept.insert(triangulation.get());
++            stats.keptFaces.emplace_back(face, triangulation);
++            reg.setOwner(entry->first, entry->second, currentOwner);
++            continue;
++        }
++        for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++            builder.UpdateEdge(TopoDS::Edge(xe.Current()), noPolygon, triangulation, location);
++        }
++        builder.UpdateFace(face, noTriangulation);
++        if (entry != reg.entries.end()) {
++            reg.erase(entry);
++        }
++        candidates.push_back(face);
++    }
++
++    // R-013: a face without triangulation receives the mesh of a registered face with equal content key and parameters
++    // (the face it replaces, or a live face with equal content) - exactly the triangulation and edge polygons BRepMesh
++    // made from equal input, so exactly what it would make for this face.
++    if (!reg.byCheap.empty()) {
++        for (const TopoDS_Face& face : candidates) {
++            const std::uint64_t cheap = cheapKey(face);
++            auto range = reg.byCheap.equal_range(cheap);
++            if (range.first == range.second) {
++                continue;
++            }
++            ++stats.prefilterHits;
++            const Key128 key = keyOf(face);
++            const TopoDS_TShape* donorKey = nullptr;
++            for (auto it = range.first; it != range.second; ++it) {
++                const auto found = reg.entries.find(it->second);
++                if (found == reg.entries.end()) {
++                    continue;  // not reachable: the index follows the entries
++                }
++                const ReuseEntry& candidate = found->second;
++                if (candidate.key == key && sameParams(candidate, params) && candidate.clean
++                    && !candidate.polygons.empty() && !candidate.triangulation.IsNull()) {
++                    donorKey = it->second;
++                    break;
++                }
++            }
++            if (donorKey == nullptr) {
++                continue;
++            }
++            const std::vector<TopoDS_Edge> edges = distinctEdges(face);
++            ReuseEntry& donor = reg.entries.find(donorKey)->second;
++            if (edges.size() != donor.polygons.size()) {
++                continue;  // not reachable for equal keys; kept as a guard
++            }
++            const bool alive = !ReuseRegistry::dead(donor);
++            ReuseEntry received {params.lin, params.ang, params.csd, key, cheap, {}, {}, currentOwner, true};
++            if (alive) {
++                // the giving face still shows it: a copy, so that the two faces never share a triangulation
++                received.triangulation = new Poly_Triangulation(donor.triangulation);
++                for (const auto& [p1, p2] : donor.polygons) {
++                    received.polygons.emplace_back(p1->Copy(), p2.IsNull() ? p2 : p2->Copy());
++                }
++                ++stats.donatedCopies;
++            }
++            else {
++                received.triangulation = donor.triangulation;
++                received.polygons = donor.polygons;
++                reg.erase(donorKey);
++            }
++            // BRepMesh gives a new face a triangulation without normals (FreeCAD computes them for the display)
++            received.triangulation->RemoveNormals();
++            TopLoc_Location location = face.Location();
++            builder.UpdateFace(face, received.triangulation);
++            for (std::size_t i = 0; i < edges.size(); ++i) {
++                const auto& [p1, p2] = received.polygons[i];
++                if (p2.IsNull()) {
++                    builder.UpdateEdge(edges[i], p1, received.triangulation, location);
++                }
++                else {
++                    builder.UpdateEdge(edges[i], p1, p2, received.triangulation, location);
++                }
++            }
++            face.TShape()->Modified(Standard_True);
++            kept.insert(received.triangulation.get());
++            stats.keptFaces.emplace_back(face, received.triangulation);
++            ++stats.donated;
++            reg.put(face.TShape().get(), std::move(received));
++        }
++    }
++
++    traceKeys = false;
++    const bool checking = DisplayMeshReuse::verifyEnabled();
++    if (checking) {
++        FC_LOG("display mesh reuse verify: polygons missing after receiving " << missingPolygons(stats.keptFaces));
++    }
++    // Edges: BRepTools::Clean (BRepTools.cxx:811-860) with theForce, except the polygons on kept triangulations.
++    std::unordered_set<const TopoDS_TShape*> seenEdges;
++    for (TopExp_Explorer xp(shape, TopAbs_EDGE); xp.More(); xp.Next()) {
++        TopoDS_Edge edge = TopoDS::Edge(xp.Current());
++        edge.Location(TopLoc_Location());
++        if (!seenEdges.insert(edge.TShape().get()).second) {
++            continue;
++        }
++        if (!BRep_Tool::IsGeometric(edge)) {
++            continue;
++        }
++        TopLoc_Location location;
++        if (!BRep_Tool::Polygon3D(edge, location).IsNull()) {
++            builder.UpdateEdge(edge, noPolygon3D);
++        }
++        auto* tedge = static_cast<BRep_TEdge*>(edge.TShape().get());
++        NCollection_List<Handle(BRep_CurveRepresentation)>& representations = tedge->ChangeCurves();
++        NCollection_List<Handle(BRep_CurveRepresentation)>::Iterator it(representations);
++        while (it.More()) {
++            const Handle(BRep_CurveRepresentation)& cr = it.Value();
++            if (cr->IsPolygonOnTriangulation() && kept.count(cr->Triangulation().get()) == 0) {
++                representations.Remove(it);
++            }
++            else {
++                it.Next();
++            }
++        }
++        tedge->Modified(Standard_True);
++    }
++    if (checking) {
++        FC_LOG("display mesh reuse verify: polygons missing after the edge cleaning " << missingPolygons(stats.keptFaces));
++    }
++    return stats;
++}
++
++void DisplayMeshReuse::afterMeshing(const Stats& stats)
++{
++    // Stock FreeCAD meshes every face anew: BRepMesh_ShapeVisitor::Visit calls BRepTools::Update(face) (the UV points
++    // of its edges, then Checked), and BRepMesh_ShapeTool::AddInFace stores the triangulation with
++    // BRep_Builder::UpdateFace, which marks the face Modified and so resets Checked. A kept or received face gets the same
++    // two steps here: Update is a no-op when BRepMesh visited the face (it is Checked since that visit) and does the
++    // visitor's work when the face was outside the meshing scope. A face whose triangulation BRepMesh replaced got both
++    // from BRepMesh itself.
++    for (const auto& [face, triangulation] : stats.keptFaces) {
++        TopLoc_Location location;
++        if (BRep_Tool::Triangulation(face, location) != triangulation) {
++            continue;
++        }
++        try {
++            BRepTools::Update(face);
++        }
++        catch (const Standard_Failure&) {
++            // not expected: the same Update ran without error when this face was first meshed, with the geometry the
++            // key still holds. In stock the failure would stay inside BRepMesh (IMeshTools_ModelBuilder
++            // catches Standard_Failure), so it must not leave setupCoinGeometry here either.
++        }
++        face.TShape()->Modified(Standard_True);
++    }
++}
++
++namespace
++{
++void recordLocked(ReuseRegistry& reg, const TopoDS_Shape& shape, const DisplayMeshReuse::Params& params,
++                  const void* owner, bool useCache)
++{
++    std::unordered_set<const TopoDS_TShape*> seen;
++    PassHasher hasher(reg, useCache);
++    std::unique_ptr<EdgeOwners> owners;
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(xp.Current());
++        const TopoDS_TShape* key = face.TShape().get();
++        if (!seen.insert(key).second) {
++            continue;
++        }
++        TopLoc_Location location;
++        const Handle(Poly_Triangulation)& triangulation = BRep_Tool::Triangulation(face, location);
++        if (triangulation.IsNull() || !BRep_Tool::IsGeometric(face)) {
++            reg.erase(key);
++            continue;
++        }
++        const auto it = reg.entries.find(key);
++        if (it != reg.entries.end() && it->second.triangulation == triangulation && sameParams(it->second, params)) {
++            reg.setOwner(it->first, it->second, owner);
++            continue;  // kept or received in prepare(): its key was just computed
++        }
++        if (!owners) {
++            owners = std::make_unique<EdgeOwners>(shape);
++        }
++        ReuseEntry entry {params.lin, params.ang, params.csd, owners->faceKey(face, hasher), cheapKey(face),
++                          triangulation, {}, owner, false};
++        // polygons empty when incomplete: the entry is never kept nor a donor
++        if (collectPolygons(face, triangulation, entry.polygons)) {
++            entry.clean = entryClean(face, params.lin, entry.polygons);
++        }
++        reg.put(key, std::move(entry));
++    }
++    reg.sweep(2 * seen.size() + 64, owner);
++    if (owner != nullptr) {
++        // the pass of this view provider is over: what it did not take from its previous shape is not needed any more
++        reg.dropDeadOf(owner, false);
++    }
++}
++}  // namespace
++
++void DisplayMeshReuse::record(const TopoDS_Shape& shape, const Params& params)
++{
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    recordLocked(reg, shape, params, currentOwner, !verifyEnabled());
++}
++
++DisplayMeshReuse::PendingRecord::PendingRecord(std::future<void>&& worker)
++    : worker(std::move(worker))
++{}
++
++DisplayMeshReuse::PendingRecord::~PendingRecord()
++{
++    wait();
++}
++
++void DisplayMeshReuse::PendingRecord::wait()
++{
++    if (!worker.valid()) {
++        return;
++    }
++    try {
++        worker.get();
++    }
++    catch (...) {
++        // record() stopped part way (out of memory): the entries it made are complete, the faces it did not reach
++        // have no entry and are cleaned by the next prepare() exactly as by BRepTools::Clean
++    }
++}
++
++DisplayMeshReuse::PendingRecord DisplayMeshReuse::recordAsync(const TopoDS_Shape& shape, const Params& params)
++{
++    if (!TopExp_Explorer(shape, TopAbs_FACE).More()) {
++        record(shape, params);  // nothing to key: only a portion of the sweep
++        return PendingRecord();
++    }
++    const void* owner = currentOwner;
++    const bool useCache = !verifyEnabled();
++    if (!useCache) {
++        // verify mode: on this thread, so that the key trace can be logged
++        traceKeys = true;
++        record(shape, params);
++        traceKeys = false;
++        return PendingRecord();
++    }
++    try {
++        return PendingRecord(std::async(std::launch::async, [shape, params, owner, useCache] {
++            ReuseRegistry& reg = reuseRegistry();
++            std::lock_guard<std::mutex> lock(reg.mutex);
++            recordLocked(reg, shape, params, owner, useCache);
++        }));
++    }
++    catch (const std::system_error&) {
++        record(shape, params);  // no thread available: the same work on the caller's thread
++        return PendingRecord();
++    }
++}
++
++namespace
++{
++TopoDS_Shape scopeOf(const TopoDS_Shape& shape, const TopTools_IndexedDataMapOfShapeListOfShape& edgeFaces)
++{
++    std::unordered_set<const TopoDS_TShape*> toMesh;
++    std::unordered_set<const TopoDS_TShape*> all;
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(xp.Current());
++        if (!all.insert(face.TShape().get()).second) {
++            continue;
++        }
++        TopLoc_Location location;
++        if (BRep_Tool::Triangulation(face, location).IsNull()) {
++            toMesh.insert(face.TShape().get());
++        }
++    }
++    if (toMesh.empty() || toMesh.size() == all.size()) {
++        return shape;
++    }
++    std::unordered_set<const TopoDS_TShape*> scope = toMesh;
++    for (Standard_Integer i = 1; i <= edgeFaces.Extent(); ++i) {
++        const TopTools_ListOfShape& faces = edgeFaces(i);
++        bool touches = false;
++        for (TopTools_ListOfShape::Iterator it(faces); it.More() && !touches; it.Next()) {
++            touches = toMesh.count(it.Value().TShape().get()) != 0;
++        }
++        if (!touches) {
++            continue;
++        }
++        for (TopTools_ListOfShape::Iterator it(faces); it.More(); it.Next()) {
++            scope.insert(it.Value().TShape().get());
++        }
++    }
++    if (scope.size() == all.size()) {
++        return shape;
++    }
++    const BRep_Builder builder;
++    TopoDS_Compound compound;
++    builder.MakeCompound(compound);
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        if (scope.count(xp.Current().TShape().get()) != 0) {
++            builder.Add(compound, xp.Current());  // every occurrence, as BRepMesh sees them in the whole shape
++        }
++    }
++    for (TopExp_Explorer xp(shape, TopAbs_EDGE, TopAbs_FACE); xp.More(); xp.Next()) {
++        builder.Add(compound, xp.Current());  // free edges: their 3D polygons were removed, as by the stock
++    }
++    return compound;
++}
++
++// A kept or received face (holding `triangulation`) shares an edge with a face meshed in this pass whose polygon on that
++// edge is another discretisation than its own: the mesher's healer refined the edge (round 2, F1); or with a face the
++// mesher left without a triangulation, whose healer steps cannot be checked (round 3).
++bool staleBoundary(const TopoDS_Face& face,
++                   const Handle(Poly_Triangulation)& triangulation,
++                   const TopTools_IndexedDataMapOfShapeListOfShape& edgeFaces,
++                   const std::unordered_set<const Poly_Triangulation*>& kept)
++{
++    TopLoc_Location faceLocation;
++    BRep_Tool::Triangulation(face, faceLocation);
++    for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++        const TopoDS_Edge& edge = TopoDS::Edge(xe.Current());
++        const int index = edgeFaces.FindIndex(edge);
++        if (index == 0) {
++            continue;
++        }
++        Handle(Poly_PolygonOnTriangulation) mine;
++        bool mineKnown = false;
++        for (TopTools_ListOfShape::Iterator it(edgeFaces(index)); it.More(); it.Next()) {
++            if (it.Value().TShape() == face.TShape()) {
++                continue;
++            }
++            TopLoc_Location otherLocation;
++            const Handle(Poly_Triangulation) other = BRep_Tool::Triangulation(TopoDS::Face(it.Value()), otherLocation);
++            if (other.IsNull()) {
++                // Round 3 (review R-013 r2, F1): the mesher gave up on the neighbour (IMeshData_Failure, e.g. its wire
++                // still self-intersects after the healer's 5 rounds). Its healer may have refined the shared edge, and
++                // a full mesh then meshes this face with the refined polygon, but the evidence (a polygon on the
++                // neighbour) does not exist: the dependency cannot be verified, so it is treated as changed (a volatile
++                // dependency, Mokhov-Mitchell-Peyton Jones 2018/2020). The next pass meshes this face with the failed
++                // one from the discretisation a full mesh starts from.
++                return true;
++            }
++            if (kept.count(other.get()) != 0) {
++                continue;  // kept too: both hold what they held before this pass
++            }
++            if (!mineKnown) {
++                mine = BRep_Tool::PolygonOnTriangulation(edge, triangulation, faceLocation);
++                mineKnown = true;
++            }
++            if (!sameDiscretisation(mine,
++                                    BRep_Tool::PolygonOnTriangulation(edge, other, otherLocation),
++                                    BRep_Tool::SameParameter(edge))) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++// BRepTools::Clean for one face: its triangulation and the polygons of its edges on it
++void cleanFaceMesh(const TopoDS_Face& face)
++{
++    const BRep_Builder builder;
++    TopLoc_Location location;
++    const Handle(Poly_Triangulation) triangulation = BRep_Tool::Triangulation(face, location);
++    if (triangulation.IsNull()) {
++        return;
++    }
++    const Handle(Poly_PolygonOnTriangulation) noPolygon;
++    for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More(); xe.Next()) {
++        builder.UpdateEdge(TopoDS::Edge(xe.Current()), noPolygon, triangulation, location);
++    }
++    builder.UpdateFace(face, Handle(Poly_Triangulation)());
++}
++}  // namespace
++
++TopoDS_Shape DisplayMeshReuse::meshingScope(const TopoDS_Shape& shape)
++{
++    TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
++    TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
++    return scopeOf(shape, edgeFaces);
++}
++
++void DisplayMeshReuse::mesh(const TopoDS_Shape& shape, const IMeshTools_Parameters& meshParams, Stats& stats)
++{
++    stats.meshPasses = 0;
++    stats.stale = 0;
++    stats.wholeShape = false;
++    if (stats.keptFaces.empty()) {
++        BRepMesh_IncrementalMesh(shape, meshParams);
++        stats.meshPasses = 1;
++        return;
++    }
++    // At most this many passes with kept faces. A refinement that reaches a kept face grows the region by the faces
++    // around it, one ring per pass; a shape that needs more is meshed as a whole, exactly as FreeCAD 1.1.1 meshes it.
++    const int maxPasses = 3;
++    TopTools_IndexedDataMapOfShapeListOfShape edgeFaces;
++    TopExp::MapShapesAndUniqueAncestors(shape, TopAbs_EDGE, TopAbs_FACE, edgeFaces);
++    for (int pass = 1;; ++pass) {
++        BRepMesh_IncrementalMesh(scopeOf(shape, edgeFaces), meshParams);
++        stats.meshPasses = pass;
++        std::unordered_set<const Poly_Triangulation*> kept;
++        for (const auto& [face, triangulation] : stats.keptFaces) {
++            TopLoc_Location location;
++            if (BRep_Tool::Triangulation(face, location) == triangulation) {
++                kept.insert(triangulation.get());
++            }
++        }
++        std::unordered_set<const TopoDS_TShape*> stale;
++        for (const auto& [face, triangulation] : stats.keptFaces) {
++            if (kept.count(triangulation.get()) != 0 && staleBoundary(face, triangulation, edgeFaces, kept)) {
++                stale.insert(face.TShape().get());
++            }
++        }
++        if (stale.empty()) {
++            return;
++        }
++        stats.stale += static_cast<int>(stale.size());
++        const bool whole = pass >= maxPasses;
++        // The stale faces and every face meshed in this pass lose their meshes: the next pass meshes the grown region
++        // from the discretisation a full mesh starts from, so its healer takes the same steps as in a full mesh.
++        std::unordered_set<const TopoDS_TShape*> seen;
++        for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++            const TopoDS_Face& face = TopoDS::Face(xp.Current());
++            if (!seen.insert(face.TShape().get()).second) {
++                continue;
++            }
++            TopLoc_Location location;
++            const Handle(Poly_Triangulation) triangulation = BRep_Tool::Triangulation(face, location);
++            if (triangulation.IsNull()) {
++                continue;
++            }
++            if (whole || kept.count(triangulation.get()) == 0 || stale.count(face.TShape().get()) != 0) {
++                cleanFaceMesh(face);
++            }
++        }
++        auto& faces = stats.keptFaces;
++        faces.erase(std::remove_if(faces.begin(),
++                                   faces.end(),
++                                   [](const std::pair<TopoDS_Face, Handle(Poly_Triangulation)>& item) {
++                                       TopLoc_Location location;
++                                       return BRep_Tool::Triangulation(item.first, location) != item.second;
++                                   }),
++                    faces.end());
++        if (whole) {
++            stats.wholeShape = true;
++            BRepMesh_IncrementalMesh(shape, meshParams);
++            stats.meshPasses = pass + 1;
++            return;
++        }
++    }
++}
++
++namespace
++{
++// "" when equal, else what differs first
++std::string triangulationDifference(const Handle(Poly_Triangulation)& a, const Handle(Poly_Triangulation)& b)
++{
++    if (a.IsNull() || b.IsNull()) {
++        return a.IsNull() == b.IsNull() ? "" : "one has no triangulation";
++    }
++    std::ostringstream why;
++    if (a->NbNodes() != b->NbNodes() || a->NbTriangles() != b->NbTriangles() || a->HasUVNodes() != b->HasUVNodes()) {
++        why << "sizes nodes " << a->NbNodes() << "/" << b->NbNodes() << " triangles " << a->NbTriangles() << "/"
++            << b->NbTriangles();
++        return why.str();
++    }
++    if (a->Deflection() != b->Deflection()) {
++        why.precision(17);
++        why << "deflection value " << a->Deflection() << "/" << b->Deflection();
++        return why.str();
++    }
++    for (int i = 1; i <= a->NbNodes(); ++i) {
++        const gp_Pnt pa = a->Node(i);
++        const gp_Pnt pb = b->Node(i);
++        if (pa.X() != pb.X() || pa.Y() != pb.Y() || pa.Z() != pb.Z()) {
++            why.precision(17);
++            why << "node " << i << " (" << pa.X() << " " << pa.Y() << " " << pa.Z() << ") / (" << pb.X() << " "
++                << pb.Y() << " " << pb.Z() << ")";
++            return why.str();
++        }
++        if (a->HasUVNodes()) {
++            const gp_Pnt2d ua = a->UVNode(i);
++            const gp_Pnt2d ub = b->UVNode(i);
++            if (ua.X() != ub.X() || ua.Y() != ub.Y()) {
++                why.precision(17);
++                why << "uv node " << i << " (" << ua.X() << " " << ua.Y() << ") / (" << ub.X() << " " << ub.Y() << ")";
++                return why.str();
++            }
++        }
++    }
++    for (int i = 1; i <= a->NbTriangles(); ++i) {
++        int a1, a2, a3, b1, b2, b3;
++        a->Triangle(i).Get(a1, a2, a3);
++        b->Triangle(i).Get(b1, b2, b3);
++        if (a1 != b1 || a2 != b2 || a3 != b3) {
++            why << "triangle " << i;
++            return why.str();
++        }
++    }
++    return "";
++}
++
++bool samePolygon(const Handle(Poly_PolygonOnTriangulation)& a, const Handle(Poly_PolygonOnTriangulation)& b)
++{
++    if (a.IsNull() || b.IsNull()) {
++        return a.IsNull() == b.IsNull();
++    }
++    if (a->NbNodes() != b->NbNodes() || a->HasParameters() != b->HasParameters()) {
++        return false;
++    }
++    for (int i = 1; i <= a->NbNodes(); ++i) {
++        if (a->Node(i) != b->Node(i) || (a->HasParameters() && a->Parameter(i) != b->Parameter(i))) {
++            return false;
++        }
++    }
++    return true;
++}
++}  // namespace
++
++int DisplayMeshReuse::verify(const TopoDS_Shape& shape, const IMeshTools_Parameters& meshParams, const Stats& stats)
++{
++    FC_LOG("display mesh reuse verify: polygons missing after meshing " << missingPolygons(stats.keptFaces));
++    std::unordered_set<const TopoDS_TShape*> reused;
++    for (const auto& [face, triangulation] : stats.keptFaces) {
++        reused.insert(face.TShape().get());
++    }
++    // a deep copy (new TShapes, copied geometry, no meshes) meshed as stock FreeCAD meshes a shape without meshes. Not
++    // cleaned: a sub-shape the copy might share with the original would lose the display's polygons.
++    BRepBuilderAPI_Copy copier(shape, Standard_True, Standard_False);
++    const TopoDS_Shape copy = copier.Shape();
++    int sharedOrMeshed = 0;
++    for (TopExp_Explorer xp(copy, TopAbs_FACE); xp.More(); xp.Next()) {
++        TopLoc_Location location;
++        if (!BRep_Tool::Triangulation(TopoDS::Face(xp.Current()), location).IsNull()) {
++            ++sharedOrMeshed;
++        }
++    }
++    BRepMesh_IncrementalMesh(copy, meshParams);
++    int compared = 0;
++    int reusedCompared = 0;
++    int reusedDiffer = 0;
++    int freshDiffer = 0;
++    std::unordered_set<const TopoDS_TShape*> seen;
++    for (TopExp_Explorer xp(shape, TopAbs_FACE); xp.More(); xp.Next()) {
++        const TopoDS_Face& face = TopoDS::Face(xp.Current());
++        if (!seen.insert(face.TShape().get()).second) {
++            continue;
++        }
++        const TopoDS_Face stockFace = TopoDS::Face(copier.ModifiedShape(face));
++        TopLoc_Location l1, l2;
++        const Handle(Poly_Triangulation) mine = BRep_Tool::Triangulation(face, l1);
++        const Handle(Poly_Triangulation) stock = BRep_Tool::Triangulation(stockFace, l2);
++        std::string why = triangulationDifference(mine, stock);
++        bool same = why.empty();
++        if (same && !mine.IsNull()) {
++            TopExp_Explorer xs(stockFace, TopAbs_EDGE);
++            int edgeNo = 0;
++            for (TopExp_Explorer xe(face, TopAbs_EDGE); xe.More() && xs.More() && same; xe.Next(), xs.Next()) {
++                ++edgeNo;
++                same = samePolygon(BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xe.Current()), mine, l1),
++                                   BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xs.Current()), stock, l2));
++                if (!same) {
++                    // an edge closed on the face: the copy may store its two polygons the other way round
++                    const TopoDS_Edge re = TopoDS::Edge(xe.Current().Reversed());
++                    const TopoDS_Edge rs = TopoDS::Edge(xs.Current().Reversed());
++                    same = samePolygon(BRep_Tool::PolygonOnTriangulation(re, mine, l1),
++                                       BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xs.Current()), stock, l2))
++                        && samePolygon(BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xe.Current()), mine, l1),
++                                       BRep_Tool::PolygonOnTriangulation(rs, stock, l2))
++                        && BRep_Tool::IsClosed(TopoDS::Edge(xe.Current()), face);
++                }
++                if (!same) {
++                    const Handle(Poly_PolygonOnTriangulation) pa =
++                        BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xe.Current()), mine, l1);
++                    const Handle(Poly_PolygonOnTriangulation) pb =
++                        BRep_Tool::PolygonOnTriangulation(TopoDS::Edge(xs.Current()), stock, l2);
++                    std::ostringstream d;
++                    d.precision(17);
++                    d << "polygon of edge " << edgeNo << " orientation " << static_cast<int>(xe.Current().Orientation());
++                    for (const auto& q : {pa, pb}) {
++                        d << " |";
++                        if (q.IsNull()) {
++                            d << " null";
++                            continue;
++                        }
++                        d << " n " << q->NbNodes() << " defl " << q->Deflection() << " params " << q->HasParameters()
++                          << ":";
++                        for (int i = 1; i <= q->NbNodes(); ++i) {
++                            d << " " << q->Node(i);
++                            if (q->HasParameters()) {
++                                d << "@" << q->Parameter(i);
++                            }
++                        }
++                    }
++                    why = d.str();
++                }
++            }
++        }
++        ++compared;
++        const bool wasReused = reused.count(face.TShape().get()) != 0;
++        reusedCompared += wasReused ? 1 : 0;
++        if (!same) {
++            (wasReused ? reusedDiffer : freshDiffer) += 1;
++            FC_LOG("display mesh reuse verify: face " << compared << " ("
++                   << (wasReused ? "kept or received" : "meshed now") << ") differs from a stock mesh: " << why);
++        }
++    }
++    FC_LOG("display mesh reuse verify: faces " << compared << " (copy faces with a mesh before meshing "
++           << sharedOrMeshed << "), kept or received " << reusedCompared
++           << ", differing kept or received " << reusedDiffer << ", differing meshed now " << freshDiffer);
++    return reusedDiffer;
++}
++
++std::size_t DisplayMeshReuse::sweepAll()
++{
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    const std::size_t before = reg.entries.size();
++    for (auto it = reg.entries.begin(); it != reg.entries.end();) {
++        if (ReuseRegistry::dead(it->second)) {
++            reg.unindex(it->first, it->second.cheap);
++            it = reg.entries.erase(it);
++        }
++        else {
++            ++it;
++        }
++    }
++    for (auto it = reg.geometry.begin(); it != reg.geometry.end();) {
++        if (it->second.object->GetRefCount() == 1) {
++            it = reg.geometry.erase(it);
++        }
++        else {
++            ++it;
++        }
++    }
++    for (auto it = reg.byOwner.begin(); it != reg.byOwner.end();) {
++        std::vector<const TopoDS_TShape*>& keys = it->second;
++        std::unordered_set<const TopoDS_TShape*> live;
++        for (const TopoDS_TShape* key : keys) {
++            const auto e = reg.entries.find(key);
++            if (e != reg.entries.end() && e->second.owner == it->first) {
++                live.insert(key);
++            }
++        }
++        if (live.empty()) {
++            it = reg.byOwner.erase(it);
++        }
++        else {
++            keys.assign(live.begin(), live.end());
++            ++it;
++        }
++    }
++    reg.cursor = 0;
++    reg.geometryCursor = 0;
++    reg.geometryInserted = 0;
++    return before - reg.entries.size();
++}
++
++std::size_t DisplayMeshReuse::geometryCacheSize()
++{
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    return reg.geometry.size();
++}
++
++std::size_t DisplayMeshReuse::size()
++{
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    return reg.entries.size();
++}
++
++void DisplayMeshReuse::clear()
++{
++    ReuseRegistry& reg = reuseRegistry();
++    std::lock_guard<std::mutex> lock(reg.mutex);
++    reg.entries.clear();
++    reg.byCheap.clear();
++    reg.byOwner.clear();
++    reg.geometry.clear();
++    reg.geometryInserted = 0;
++}
+diff --git a/src/Mod/Part/Gui/DisplayMeshReuse.h b/src/Mod/Part/Gui/DisplayMeshReuse.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8de75946e0ee76e4bfa7b6f2e00a1d1e9b1e335e
+--- /dev/null
++++ b/src/Mod/Part/Gui/DisplayMeshReuse.h
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++
++/***************************************************************************
++ *   Copyright (c) 2026 freecad-kernel-fixes, defect 013                   *
++ *                                                                         *
++ *   This file is part of the FreeCAD CAx development system.              *
++ *                                                                         *
++ *   This library is free software; you can redistribute it and/or         *
++ *   modify it under the terms of the GNU Library General Public           *
++ *   License as published by the Free Software Foundation; either          *
++ *   version 2 of the License, or (at your option) any later version.      *
++ *                                                                         *
++ *   This library  is distributed in the hope that it will be useful,      *
++ *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
++ *   GNU Library General Public License for more details.                  *
++ *                                                                         *
++ ***************************************************************************/
++
++#ifndef PARTGUI_DISPLAYMESHREUSE_H
++#define PARTGUI_DISPLAYMESHREUSE_H
++
++#include <Poly_Triangulation.hxx>
++#include <Standard_TypeDef.hxx>
++#include <TopoDS_Face.hxx>
++#include <TopoDS_Shape.hxx>
++
++#include <cstddef>
++#include <future>
++#include <utility>
++#include <vector>
++
++namespace PartGui
++{
++
++/** Display meshes that survive an edit (freecad-kernel-fixes, defect 013).
++ *
++ * FreeCAD 1.1.1 cleaned every face before meshing a shape for display (BRepTools::Clean in
++ * ViewProviderPartExt::setupCoinGeometry), so an edit that changed 4 faces of 174 meshed all 174 again.
++ * This registry keeps, per face (its TopoDS_TShape), the triangulation the display mesher made, the
++ * parameters it was made with and a fingerprint of the face's geometry. Before meshing, a face keeps its
++ * triangulation only if it still holds exactly that triangulation, the parameters are equal, every edge of
++ * the face still carries its polygon on it and the geometry is unchanged; every other face is cleaned the
++ * way BRepTools::Clean cleans it, and so are the edges, except for the polygons on kept triangulations.
++ * BRepMesh_IncrementalMesh then meshes the cleaned faces, reuses the kept ones and takes the edges they
++ * share from the kept faces' polygons, so the display mesh has no cracks. Internal to PartGui, not exported.
++ */
++class DisplayMeshReuse
++{
++public:
++    struct Params
++    {
++        Standard_Real lin;  ///< IMeshTools_Parameters::Deflection
++        Standard_Real ang;  ///< IMeshTools_Parameters::Angle, radians
++        bool csd;           ///< IMeshTools_Parameters::ControlSurfaceDeflection
++    };
++
++    struct Stats
++    {
++        int faces = 0;                ///< distinct faces (TShapes) of the shape
++        int kept = 0;                 ///< keep their triangulation
++        int fresh = 0;                ///< had no triangulation
++        int noSurface = 0;            ///< no surface: left as they are, as BRepTools::Clean does
++        int noEntry = 0;              ///< cleaned: the triangulation was not made by this mesher
++        int otherTriangulation = 0;   ///< cleaned: holds another triangulation than the registered one
++        int paramsDiffer = 0;         ///< cleaned: registered with other parameters
++        int edgePolygonsMissing = 0;  ///< cleaned: an edge lost its polygon on the triangulation
++        int geometryChanged = 0;      ///< cleaned: face, edge or vertex data changed in place
++        int cleaned() const
++        {
++            return noEntry + otherTriangulation + paramsDiffer + edgePolygonsMissing + geometryChanged;
++        }
++        /// the kept faces (one per TShape) with the triangulation they kept - for afterMeshing()
++        std::vector<std::pair<TopoDS_Face, Handle(Poly_Triangulation)>> keptFaces;
++    };
++
++    /// Replaces BRepTools::Clean(shape, Standard_True) before BRepMesh_IncrementalMesh.
++    static Stats prepare(const TopoDS_Shape& shape, const Params& params);
++    /// Right after BRepMesh_IncrementalMesh: gives each kept face what meshing it anew would have given it in stock
++    /// FreeCAD (finding F-DLV1): BRepTools::Update(face) as BRepMesh's shape visitor does, then the Modified mark
++    /// of BRep_Builder::UpdateFace storing the new triangulation (it also resets Checked). Faces BRepMesh did mesh
++    /// again (their triangulation changed) already have both and are left alone.
++    static void afterMeshing(const Stats& stats);
++    /// Registers the triangulations the mesher left on the faces of shape.
++    static void record(const TopoDS_Shape& shape, const Params& params);
++
++    /// record() running on a worker thread; waits for it when destroyed (or at wait()). Owns no shape data.
++    class PendingRecord
++    {
++    public:
++        PendingRecord() = default;
++        explicit PendingRecord(std::future<void>&& worker);
++        PendingRecord(PendingRecord&&) = default;
++        PendingRecord(const PendingRecord&) = delete;
++        PendingRecord& operator=(const PendingRecord&) = delete;
++        PendingRecord& operator=(PendingRecord&&) = default;  // the old worker, if any, is waited for (std::async)
++        ~PendingRecord();
++        /// Blocks until record() is done. An exception of record() (only std::bad_alloc is possible) is swallowed:
++        /// the faces it did not reach stay unregistered and are cleaned by the next prepare(), as FreeCAD 1.1.1 does.
++        void wait();
++
++    private:
++        std::future<void> worker;
++    };
++
++    /// Task 8 of the plan (the cost of record() on a first display, review of Task 7, C1): record() on a worker
++    /// thread, so that the fingerprints of the new faces are computed while the caller builds its Coin arrays from the
++    /// same shape. Both only read the faces, edges and vertices of the shape (the caller writes normals into the
++    /// triangulations, which record() does not read). The caller must keep the result alive only while nothing writes
++    /// into the shape: setupCoinGeometry destroys it before it returns. A shape without faces is recorded at once.
++    static PendingRecord recordAsync(const TopoDS_Shape& shape, const Params& params);
++    /// After prepare(): the faces without triangulation, every face sharing an edge with one of them and the
++    /// free edges, as a compound; the shape itself when that would be every face.
++    static TopoDS_Shape meshingScope(const TopoDS_Shape& shape);
++    /// Drops every entry whose triangulation nobody but the registry holds (a closed document's faces); returns how
++    /// many. O(entries): run once per closed document, not per meshing (record() sweeps in bounded portions).
++    static std::size_t sweepAll();
++    /// Registered faces (measurements and tests).
++    static std::size_t size();
++    /// Forgets every registered face (measurements and tests).
++    static void clear();
++};
++
++}  // namespace PartGui
++
++#endif  // PARTGUI_DISPLAYMESHREUSE_H
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+index c73c34b33df855f48ca9234c0af59022af0fd2c1..a02a9c253dbbdf52a8cc0755bdc3a7fd75a170a0 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2011 Werner Mayer <wmayer[at]users.sourceforge.net>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -29,23 +30,30 @@
+ #include <Inventor/SoPrimitiveVertex.h>
+ #include <Inventor/actions/SoGetBoundingBoxAction.h>
+ #include <Inventor/actions/SoGLRenderAction.h>
++#include <Inventor/actions/SoRayPickAction.h>
++#include <Inventor/caches/SoBoundingBoxCache.h>
+ #include <Inventor/details/SoLineDetail.h>
++#include <Inventor/details/SoPointDetail.h>
+ #include <Inventor/elements/SoCoordinateElement.h>
+ #include <Inventor/elements/SoDepthBufferElement.h>
+ #include <Inventor/elements/SoLazyElement.h>
+ #include <Inventor/elements/SoMaterialBindingElement.h>
++#include <Inventor/elements/SoNormalBindingElement.h>
+ #include <Inventor/elements/SoOverrideElement.h>
++#include <Inventor/elements/SoPickStyleElement.h>
+ #include <Inventor/elements/SoShapeStyleElement.h>
+ #include <Inventor/elements/SoTextureEnabledElement.h>
+ #include <Inventor/errors/SoDebugError.h>
+ #include <Inventor/misc/SoState.h>
+ #include <Inventor/nodes/SoGroup.h>
++#include <Inventor/nodes/SoVertexProperty.h>
+ #include <Inventor/actions/SoSearchAction.h>
+ 
+ #include <Gui/Selection/SoFCUnifiedSelection.h>
+ #include <Gui/Selection/Selection.h>
+ #include <Base/Color.h>
+ #include "SoBrepEdgeSet.h"
++#include "SoBrepPickAccel.h"
+ #include "ViewProviderExt.h"
+ 
+ #include <Gui/Inventor/So3DAnnotation.h>
+@@ -278,6 +286,7 @@ SoBrepEdgeSet::SoBrepEdgeSet()
+ 
+ SoBrepEdgeSet::~SoBrepEdgeSet()
+ {
++    PickAccel::forget(this);
+     if (overlayLineSet) {
+         overlayLineSet->unref();
+         overlayLineSet = nullptr;
+@@ -787,6 +796,203 @@ void SoBrepEdgeSet::doAction(SoAction* action)
+     inherited::doAction(action);
+ }
+ 
++void SoBrepEdgeSet::rayPick(SoRayPickAction* action)
++{
++    // Ray pick of a big edge set: SoShape::rayPick (pick style, object-space ray, bounding box
++    // cache test) followed by only the line segments the pick cone can reach, generated exactly as
++    // Coin's SoIndexedLineSet::generatePrimitives (line-strip branch) would generate them: same
++    // vertex data, details and ascending order, see SoBrepPickAccel.h. Everything else, and every
++    // case the fast path cannot reproduce, is Coin's own SoShape::rayPick.
++    SoState* state = action->getState();
++    const auto style = SoPickStyleElement::get(state);
++    if (!PickAccel::enabled() || this->coordIndex.getNum() < PickAccel::MinSegments
++        || this->vertexProperty.getValue() || this->getNodeType() == SoNode::VRML1
++        || (style != SoPickStyleElement::SHAPE && style != SoPickStyleElement::SHAPE_ON_TOP
++            && style != SoPickStyleElement::SHAPE_FRONTFACES)
++        || !PickAccel::isGuiThread()) {
++        inherited::rayPick(action);
++        return;
++    }
++    // bindings as SoIndexedLineSet::findMaterialBinding / findNormalBinding (Coin)
++    enum
++    {
++        OVERALL = 0,
++        PER_SEGMENT,
++        PER_SEGMENT_INDEXED,
++        PER_LINE,
++        PER_LINE_INDEXED,
++        PER_VERTEX,
++        PER_VERTEX_INDEXED,
++        UNKNOWN
++    };
++    static_assert(
++        int(SoNormalBindingElement::OVERALL) == int(SoMaterialBindingElement::OVERALL)
++            && int(SoNormalBindingElement::PER_PART) == int(SoMaterialBindingElement::PER_PART)
++            && int(SoNormalBindingElement::PER_PART_INDEXED) == int(SoMaterialBindingElement::PER_PART_INDEXED)
++            && int(SoNormalBindingElement::PER_FACE) == int(SoMaterialBindingElement::PER_FACE)
++            && int(SoNormalBindingElement::PER_FACE_INDEXED) == int(SoMaterialBindingElement::PER_FACE_INDEXED)
++            && int(SoNormalBindingElement::PER_VERTEX) == int(SoMaterialBindingElement::PER_VERTEX)
++            && int(SoNormalBindingElement::PER_VERTEX_INDEXED)
++                == int(SoMaterialBindingElement::PER_VERTEX_INDEXED),
++        "binding values"
++    );
++    auto mapBinding = [](int b) -> int {
++        switch (b) {
++            case SoMaterialBindingElement::OVERALL:
++                return OVERALL;
++            case SoMaterialBindingElement::PER_VERTEX:
++                return PER_VERTEX;
++            case SoMaterialBindingElement::PER_VERTEX_INDEXED:
++                return PER_VERTEX_INDEXED;
++            case SoMaterialBindingElement::PER_PART:
++                return PER_SEGMENT;
++            case SoMaterialBindingElement::PER_PART_INDEXED:
++                return PER_SEGMENT_INDEXED;
++            case SoMaterialBindingElement::PER_FACE:
++                return PER_LINE;
++            case SoMaterialBindingElement::PER_FACE_INDEXED:
++                return PER_LINE_INDEXED;
++            default:
++                return UNKNOWN;
++        }
++    };
++    int mbind = mapBinding(SoMaterialBindingElement::get(state));
++    int nbind = mapBinding(SoNormalBindingElement::get(state));
++    // per-segment bindings use Coin's LINES branch: not reproduced here
++    if (mbind == UNKNOWN || nbind == UNKNOWN || mbind == PER_SEGMENT || mbind == PER_SEGMENT_INDEXED
++        || nbind == PER_SEGMENT || nbind == PER_SEGMENT_INDEXED || !PickAccel::noTextures(state)) {
++        ++PickAccel::stats().edgePicksStock;
++        inherited::rayPick(action);
++        return;
++    }
++
++    // SoShape::rayPick: shouldRayPick() is TRUE for the SHAPE styles checked above
++    this->computeObjectSpaceRay(action);
++    const SoBoundingBoxCache* bboxcache = this->getBoundingBoxCache();
++    if (bboxcache && bboxcache->isValid(state)) {
++        const SbBox3f& box = bboxcache->getProjectedBox();
++        if (box.isEmpty() || !action->intersect(box, TRUE)) {
++            return;  // Coin skips generatePrimitives
++        }
++    }
++
++    static std::vector<uint32_t> candidates;  // GUI thread only
++    const PickAccel::Entry* entry = nullptr;
++    if (!PickAccel::edgeCandidates(this, &this->coordIndex, action, state, candidates, entry)) {
++        inherited::rayPick(action);  // the same object-space ray and box test, then Coin's loop
++        return;
++    }
++
++    const SoCoordinateElement* coords;
++    const SbVec3f* normals;
++    const int32_t* cindices;
++    int numindices;
++    const int32_t* normindices;
++    const int32_t* texindices;
++    const int32_t* matindices;
++    SbBool normalCacheUsed;
++    this->getVertexData(
++        state,
++        coords,
++        normals,
++        cindices,
++        normindices,
++        texindices,
++        matindices,
++        numindices,
++        TRUE,
++        normalCacheUsed
++    );
++    if (!normals) {
++        nbind = OVERALL;
++    }
++    if (mbind == PER_VERTEX_INDEXED && !matindices) {
++        matindices = cindices;
++    }
++    if (nbind == PER_VERTEX_INDEXED && !normindices) {
++        normindices = cindices;
++    }
++    if (mbind == PER_VERTEX || mbind == PER_LINE) {
++        matindices = nullptr;
++    }
++    if (nbind == PER_VERTEX || nbind == PER_LINE) {
++        normindices = nullptr;
++    }
++    if (nbind == OVERALL) {
++        normindices = nullptr;
++    }
++    if (mbind == OVERALL) {
++        matindices = nullptr;
++    }
++
++    SoPrimitiveVertex vertex;
++    SoPointDetail pointDetail;
++    SoLineDetail lineDetail;
++    vertex.setDetail(&pointDetail);
++    SbVec3f dummynormal(0.0f, 0.0f, 1.0f);
++    const SbVec3f* initialnormal = normals ? normals : &dummynormal;
++    if (nbind == OVERALL) {
++        vertex.setNormal(*initialnormal);
++    }
++
++    // Vertex k of polyline p, as Coin's line-strip loop sets it. The first vertex of a polyline
++    // takes matindices[moff] / matnr (and the normal likewise); later vertices advance per vertex
++    // only for PER_VERTEX(_INDEXED), otherwise they keep the first vertex's values.
++    auto setVertex = [&](uint32_t p, uint32_t k, SoPointDetail& pointDetail) {
++        const uint32_t start = entry->lineStart[p];
++        const int32_t i = cindices[start + k];
++        const bool perVertexM = mbind >= PER_VERTEX;
++        const uint32_t km = perVertexM ? k : 0;
++        if (matindices) {
++            const uint32_t off = (mbind == PER_VERTEX_INDEXED ? start : p) + km;
++            pointDetail.setMaterialIndex(matindices[off]);
++            vertex.setMaterialIndex(matindices[off]);
++        }
++        else if (mbind != OVERALL) {
++            const int32_t m = static_cast<int32_t>((mbind == PER_VERTEX ? entry->lineVertBefore[p] : p) + km);
++            pointDetail.setMaterialIndex(m);
++            vertex.setMaterialIndex(m);
++        }
++        const bool perVertexN = nbind >= PER_VERTEX;
++        const uint32_t kn = perVertexN ? k : 0;
++        const SbVec3f* currnormal = initialnormal;
++        if (normindices) {
++            const uint32_t off = (nbind == PER_VERTEX_INDEXED ? start : p) + kn;
++            pointDetail.setNormalIndex(normindices[off]);
++            currnormal = &normals[normindices[off]];
++        }
++        else if (nbind != OVERALL) {
++            const int32_t n = static_cast<int32_t>((nbind == PER_VERTEX ? entry->lineVertBefore[p] : p) + kn);
++            pointDetail.setNormalIndex(n);
++            currnormal = &normals[n];
++        }
++        vertex.setNormal(*currnormal);
++        pointDetail.setCoordinateIndex(i);
++        vertex.setPoint(coords->get3(i));
++    };
++
++    // Coin's line-strip primitive data keeps the point detail of the strip's FIRST vertex as
++    // point 0 of every segment's SoLineDetail (soshape_primdata::copyVertex copies point details
++    // only for face details), while the vertex data (point, normal, material) is the segment's
++    // own start vertex. The restarted strip below feeds that combination.
++    SoPointDetail firstDetail;
++    for (const uint32_t s : candidates) {
++        const uint32_t p = entry->segLine[s];
++        const uint32_t j = entry->segPos[s] - entry->lineStart[p];
++        this->beginShape(action, LINE_STRIP, &lineDetail);
++        setVertex(p, 0, firstDetail);
++        setVertex(p, j, pointDetail);
++        vertex.setDetail(&firstDetail);
++        this->shapeVertex(&vertex);
++        vertex.setDetail(&pointDetail);
++        setVertex(p, j + 1, pointDetail);
++        lineDetail.setLineIndex(static_cast<int>(p));
++        lineDetail.setPartIndex(static_cast<int>(entry->lineSegBefore[p] + j));
++        this->shapeVertex(&vertex);
++        this->endShape();
++    }
++}
++
+ SoDetail* SoBrepEdgeSet::createLineSegmentDetail(
+     SoRayPickAction* action,
+     const SoPrimitiveVertex* v1,
+diff --git a/src/Mod/Part/Gui/SoBrepEdgeSet.h b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+index bebbc2f92e99c599cc4c330ae9b245895dfda987..89c2ef8f90b69d445aff72d1f6a00c7457192f4b 100644
+--- a/src/Mod/Part/Gui/SoBrepEdgeSet.h
++++ b/src/Mod/Part/Gui/SoBrepEdgeSet.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2011 Werner Mayer <wmayer[at]users.sourceforge.net>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -96,6 +97,7 @@ protected:
+     ) override;
+ 
+     void getBoundingBox(SoGetBoundingBoxAction* action) override;
++    void rayPick(SoRayPickAction* action) override;
+ 
+ private:
+     struct SelContext;
+diff --git a/src/Mod/Part/Gui/SoBrepFaceSet.cpp b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+index 1015c86357e9ee4190147196094bcd01d11f8cd8..4c3742fcbdbd9b95d2cef3028f80560b6ae0835a 100644
+--- a/src/Mod/Part/Gui/SoBrepFaceSet.cpp
++++ b/src/Mod/Part/Gui/SoBrepFaceSet.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // SPDX-FileCopyrightText: 2011 Werner Mayer <wmayer[at]users.sourceforge.net>
+ // SPDX-FileCopyrightText: 2026 Joao Matos
+ // SPDX-FileNotice: Part of the FreeCAD project.
+@@ -32,6 +33,7 @@
+ #include <Inventor/actions/SoRayPickAction.h>
+ #include <Inventor/bundles/SoMaterialBundle.h>
+ #include <Inventor/details/SoFaceDetail.h>
++#include <Inventor/details/SoPointDetail.h>
+ #include <Inventor/elements/SoCoordinateElement.h>
+ #include <Inventor/elements/SoDepthBufferElement.h>
+ #include <Inventor/elements/SoLazyElement.h>
+@@ -43,6 +45,7 @@
+ #include <Inventor/elements/SoPolygonOffsetElement.h>
+ #include <Inventor/errors/SoDebugError.h>
+ #include <Inventor/misc/SoState.h>
++#include <Inventor/nodes/SoVertexProperty.h>
+ 
+ #include <Base/Profiler.h>
+ 
+@@ -53,6 +56,7 @@
+ #include <Gui/Inventor/So3DAnnotation.h>
+ 
+ #include "SoBrepFaceSet.h"
++#include "SoBrepPickAccel.h"
+ #include "ViewProviderExt.h"
+ 
+ using namespace PartGui;
+@@ -207,6 +211,7 @@ SoBrepFaceSet::SoBrepFaceSet()
+ 
+ SoBrepFaceSet::~SoBrepFaceSet()
+ {
++    PickAccel::forget(this);
+     if (overlayFaceSet) {
+         overlayFaceSet->unref();
+         overlayFaceSet = nullptr;
+@@ -785,12 +790,257 @@ void SoBrepFaceSet::GLRenderBelowPath(SoGLRenderAction* action)
+ 
+ void SoBrepFaceSet::generatePrimitives(SoAction* action)
+ {
++    // Ray pick of a big face set: generate only the triangles the pick line can reach, exactly as
++    // Coin's SoIndexedFaceSet::generatePrimitives would generate them (same vertex data, details
++    // and ascending order), see SoBrepPickAccel.h. Everything else is Coin's own loop.
++    if (PickAccel::enabled() && action->isOfType(SoRayPickAction::getClassTypeId())
++        && this->coordIndex.getNum() >= 4 * PickAccel::MinTriangles
++        && !this->vertexProperty.getValue() && this->getNodeType() != SoNode::VRML1) {
++        SoState* state = action->getState();
++        // bindings as SoIndexedFaceSet::findMaterialBinding / findNormalBinding (Coin)
++        enum
++        {
++            OVERALL,
++            PER_FACE,
++            PER_FACE_INDEXED,
++            PER_VERTEX,
++            PER_VERTEX_INDEXED,
++            UNKNOWN
++        };
++        // SoNormalBindingElement uses the same values as SoMaterialBindingElement
++        static_assert(
++            int(SoNormalBindingElement::OVERALL) == int(SoMaterialBindingElement::OVERALL)
++            && int(SoNormalBindingElement::PER_PART) == int(SoMaterialBindingElement::PER_PART)
++            && int(SoNormalBindingElement::PER_PART_INDEXED) == int(SoMaterialBindingElement::PER_PART_INDEXED)
++            && int(SoNormalBindingElement::PER_FACE) == int(SoMaterialBindingElement::PER_FACE)
++            && int(SoNormalBindingElement::PER_FACE_INDEXED) == int(SoMaterialBindingElement::PER_FACE_INDEXED)
++            && int(SoNormalBindingElement::PER_VERTEX) == int(SoMaterialBindingElement::PER_VERTEX)
++            && int(SoNormalBindingElement::PER_VERTEX_INDEXED)
++                == int(SoMaterialBindingElement::PER_VERTEX_INDEXED),
++            "binding values"
++        );
++        auto mapBinding = [](int b) -> int {
++            switch (b) {
++                case SoMaterialBindingElement::OVERALL:
++                    return OVERALL;
++                case SoMaterialBindingElement::PER_VERTEX:
++                    return PER_VERTEX;
++                case SoMaterialBindingElement::PER_VERTEX_INDEXED:
++                    return PER_VERTEX_INDEXED;
++                case SoMaterialBindingElement::PER_PART:
++                case SoMaterialBindingElement::PER_FACE:
++                    return PER_FACE;
++                case SoMaterialBindingElement::PER_PART_INDEXED:
++                case SoMaterialBindingElement::PER_FACE_INDEXED:
++                    return PER_FACE_INDEXED;
++                default:
++                    return UNKNOWN;
++            }
++        };
++        int mbind = mapBinding(SoMaterialBindingElement::get(state));
++        int nbind = mapBinding(SoNormalBindingElement::get(state));
++        static std::vector<uint32_t> candidates;  // GUI thread only (faceCandidates checks)
++        if (mbind != UNKNOWN && nbind != UNKNOWN && PickAccel::noTextures(state)
++            && PickAccel::faceCandidates(
++                this,
++                &this->coordIndex,
++                static_cast<SoRayPickAction*>(action),
++                state,
++                candidates
++            )) {
++            const SoCoordinateElement* coords;
++            const SbVec3f* normals;
++            const int32_t* cindices;
++            int numindices;
++            const int32_t* nindices;
++            const int32_t* tindices;
++            const int32_t* mindices;
++            SbBool normalCacheUsed;
++            this->getVertexData(
++                state,
++                coords,
++                normals,
++                cindices,
++                nindices,
++                tindices,
++                mindices,
++                numindices,
++                TRUE,
++                normalCacheUsed
++            );
++            if (normalCacheUsed && nbind == PER_VERTEX) {
++                nbind = PER_VERTEX_INDEXED;
++            }
++            else if (normalCacheUsed && nbind == PER_FACE_INDEXED) {
++                nbind = PER_FACE;
++            }
++            if (nbind == PER_VERTEX_INDEXED && !nindices) {
++                nindices = cindices;
++            }
++            if (mbind == PER_VERTEX_INDEXED && !mindices) {
++                mindices = cindices;
++            }
++
++            SoPrimitiveVertex vertex;
++            SoPointDetail pointDetail;
++            SoFaceDetail faceDetail;
++            vertex.setDetail(&pointDetail);
++            SbVec3f dummynormal(0, 0, 1);
++            const SbVec3f* currnormal = normals ? normals : &dummynormal;
++            vertex.setNormal(*currnormal);
++
++            // State of Coin's loop at triangle t (pure triangles, 4 indices each): material and
++            // normal counters 3t+k (PER_VERTEX) or t (PER_FACE), index pointers 4t+k
++            // (PER_VERTEX_INDEXED) or t (PER_FACE_INDEXED), face and part index t. OVERALL never
++            // sets them (defaults stay).
++            this->beginShape(action, TRIANGLES, &faceDetail);
++            for (const uint32_t t : candidates) {
++                const size_t base = 4 * static_cast<size_t>(t);
++                faceDetail.setFaceIndex(static_cast<int>(t));
++                faceDetail.setPartIndex(static_cast<int>(t));
++                for (int k = 0; k < 3; ++k) {
++                    const int32_t idx = cindices[base + k];
++                    int32_t m = 0;
++                    switch (mbind) {
++                        case PER_VERTEX:
++                            m = static_cast<int32_t>(3 * t + k);
++                            break;
++                        case PER_FACE:
++                            m = static_cast<int32_t>(t);
++                            break;
++                        case PER_VERTEX_INDEXED:
++                            m = mindices[base + k];
++                            break;
++                        case PER_FACE_INDEXED:
++                            m = mindices[t];
++                            break;
++                        default:
++                            break;
++                    }
++                    if (mbind != OVERALL) {
++                        pointDetail.setMaterialIndex(m);
++                        vertex.setMaterialIndex(m);
++                    }
++                    int32_t n = 0;
++                    switch (nbind) {
++                        case PER_VERTEX:
++                            n = static_cast<int32_t>(3 * t + k);
++                            break;
++                        case PER_FACE:
++                            n = static_cast<int32_t>(t);
++                            break;
++                        case PER_VERTEX_INDEXED:
++                            n = nindices[base + k];
++                            break;
++                        case PER_FACE_INDEXED:
++                            n = nindices[t];
++                            break;
++                        default:
++                            break;
++                    }
++                    if (nbind != OVERALL) {
++                        pointDetail.setNormalIndex(n);
++                        currnormal = &normals[n];
++                        vertex.setNormal(*currnormal);
++                    }
++                    pointDetail.setCoordinateIndex(idx);
++                    vertex.setPoint(coords->get3(idx));
++                    this->shapeVertex(&vertex);
++                }
++            }
++            this->endShape();
++            if (normalCacheUsed) {
++                this->readUnlockNormalCache();
++            }
++            return;
++        }
++    }
+     inherited::generatePrimitives(action);
+ }
+ 
++// Extends `box` by the vertices of the topological faces in `parts`. partIndex holds the triangle
++// count of each face; each triangle's indices in coordIndex end with -1 (walked like
++// buildOverlayCoordIndex, so stray delimiters are tolerated). Indices outside the points are skipped.
++static void extendByParts(
++    SbBox3f& box,
++    const SbVec3f* points,
++    const SoCoordinateElement* coords,
++    int pointCount,
++    const int32_t* coordIndex,
++    int coordIndexCount,
++    const int32_t* partTriCounts,
++    int partCount,
++    const std::set<int>& parts
++)
++{
++    if (!coordIndex || coordIndexCount <= 0 || !partTriCounts || partCount <= 0 || parts.empty()) {
++        return;
++    }
++    const int lastPart = *parts.rbegin();
++    int pos = 0;
++    for (int part = 0; part < partCount && part <= lastPart && pos < coordIndexCount; ++part) {
++        const bool include = (parts.find(part) != parts.end());
++        const int tris = partTriCounts[part];
++        for (int t = 0; t < tris && pos < coordIndexCount; ++t) {
++            while (pos < coordIndexCount && coordIndex[pos] < 0) {
++                pos++;
++            }
++            while (pos < coordIndexCount && coordIndex[pos] >= 0) {
++                const int idx = coordIndex[pos++];
++                if (include && idx < pointCount) {
++                    box.extendBy(points ? points[idx] : coords->get3(idx));
++                }
++            }
++            if (pos < coordIndexCount && coordIndex[pos] < 0) {
++                pos++;
++            }
++        }
++    }
++}
++
+ void SoBrepFaceSet::getBoundingBox(SoGetBoundingBoxAction* action)
+ {
+-    inherited::getBoundingBox(action);
++    // A secondary selection context names the faces that count, e.g. the picked face that
++    // ViewProvider::getBoundingBox marks for Std_ViewFitSelection, or the shown faces of a partly
++    // rendered link. Without one, or with all faces, the box is the whole face set (as before).
++    // SoBrepEdgeSet and SoBrepPointSet do the same for their elements.
++    SelContextPtr ctx2 = Gui::SoFCSelectionRoot::getSecondaryActionContext<SelContext>(action, this);
++    if (!ctx2 || ctx2->isSelectAll()) {
++        inherited::getBoundingBox(action);
++        return;
++    }
++    if (ctx2->selectionIndex.empty()) {
++        return;
++    }
++
++    const SbVec3f* points = nullptr;
++    const SoCoordinateElement* coords = nullptr;
++    int pointCount = 0;
++    auto* vertexProp = static_cast<SoVertexProperty*>(this->vertexProperty.getValue());
++    if (vertexProp && vertexProp->vertex.getNum() > 0) {
++        points = vertexProp->vertex.getValues(0);
++        pointCount = vertexProp->vertex.getNum();
++    }
++    else {
++        coords = SoCoordinateElement::getInstance(action->getState());
++        pointCount = coords->getNum();
++    }
++
++    SbBox3f bbox;
++    extendByParts(
++        bbox,
++        points,
++        coords,
++        pointCount,
++        this->coordIndex.getValues(0),
++        this->coordIndex.getNum(),
++        this->partIndex.getValues(0),
++        this->partIndex.getNum(),
++        ctx2->selectionIndex
++    );
++    if (!bbox.isEmpty()) {
++        action->extendBy(bbox);
++    }
+ }
+ 
+ SoDetail* SoBrepFaceSet::createTriangleDetail(
+diff --git a/src/Mod/Part/Gui/SoBrepPickAccel.cpp b/src/Mod/Part/Gui/SoBrepPickAccel.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b664e022185f92324f6bbbdf38e5a248ec571dcb
+--- /dev/null
++++ b/src/Mod/Part/Gui/SoBrepPickAccel.cpp
+@@ -0,0 +1,650 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// SPDX-FileNotice: Part of the FreeCAD project.
++
++/******************************************************************************
++ *                                                                            *
++ *   FreeCAD is free software: you can redistribute it and/or modify          *
++ *   it under the terms of the GNU Lesser General Public License as           *
++ *   published by the Free Software Foundation, either version 2.1 of the     *
++ *   License, or (at your option) any later version.                          *
++ *                                                                            *
++ *   FreeCAD is distributed in the hope that it will be useful, but           *
++ *   WITHOUT ANY WARRANTY; without even the implied warranty of               *
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the            *
++ *   GNU Lesser General Public License for more details.                      *
++ *                                                                            *
++ *   You should have received a copy of the GNU Lesser General Public         *
++ *   License along with FreeCAD.  If not, see                                *
++ *   <https://www.gnu.org/licenses/>.                                         *
++ *                                                                            *
++ ******************************************************************************/
++
++#include <algorithm>
++#include <cfloat>
++#include <chrono>
++#include <cmath>
++#include <new>
++
++#include <QCoreApplication>
++#include <QThread>
++
++#include <Inventor/SbVec3d.h>
++#include <Inventor/SbViewVolume.h>
++#include <Inventor/SbViewportRegion.h>
++#include <Inventor/actions/SoRayPickAction.h>
++#include <Inventor/elements/SoCoordinateElement.h>
++#include <Inventor/elements/SoModelMatrixElement.h>
++#include <Inventor/elements/SoMultiTextureEnabledElement.h>
++#include <Inventor/elements/SoViewVolumeElement.h>
++#include <Inventor/elements/SoViewportRegionElement.h>
++#include <Inventor/fields/SoMFInt32.h>
++#include <Inventor/nodes/SoNode.h>
++#include <Inventor/sensors/SoFieldSensor.h>
++
++#include "SoBrepPickAccel.h"
++
++#ifdef PARTGUI_PICKACCEL_MUTANT
++// Negative-control build only (never shipped): G_MUT=edge0|shrink|order breaks the fast path.
++# include <cstdlib>
++# include <cstring>
++static bool mutant(const char* mode)
++{
++    const char* m = std::getenv("G_MUT");
++    return m && std::strcmp(m, mode) == 0;
++}
++#else
++static constexpr bool mutant(const char*)
++{
++    return false;
++}
++#endif
++
++namespace PartGui
++{
++namespace PickAccel
++{
++
++namespace
++{
++constexpr uint32_t LeafSize = 8;
++
++// Never destroyed: at process exit the entries' field sensors must not detach from nodes that
++// Coin may already have torn down (no static destructor runs for these).
++std::mutex& tableMutex()
++{
++    static std::mutex* m = new std::mutex;
++    return *m;
++}
++
++std::unordered_map<const SoNode*, std::unique_ptr<Entry>>& table()
++{
++    static auto* t = new std::unordered_map<const SoNode*, std::unique_ptr<Entry>>;
++    return *t;
++}
++
++void sensorCB(void* data, SoSensor* /*sensor*/)
++{
++    static_cast<Entry*>(data)->dirty = true;
++}
++
++inline bool finite3(const SbVec3f& p)
++{
++    return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
++}
++
++inline void addBox(std::vector<float>& boxes, size_t id, const SbVec3f* pts[], int n)
++{
++    float* b = &boxes[6 * id];
++    for (int k = 0; k < 3; ++k) {
++        float lo = (*pts[0])[k];
++        float hi = lo;
++        for (int i = 1; i < n; ++i) {
++            lo = std::min(lo, (*pts[i])[k]);
++            hi = std::max(hi, (*pts[i])[k]);
++        }
++        b[k] = lo;
++        b[3 + k] = hi;
++    }
++}
++
++double rootScale(const Entry& e)
++{
++    double s = 0.0;
++    for (int k = 0; k < 3; ++k) {
++        s = std::max({s, std::fabs(e.rootMn[k]), std::fabs(e.rootMx[k])});
++    }
++    return s;
++}
++
++void setRoot(Entry& e)
++{
++    if (e.bvh.empty()) {
++        return;
++    }
++    const Node& r = e.bvh.root();
++    for (int k = 0; k < 3; ++k) {
++        e.rootMn[k] = r.mn[k];
++        e.rootMx[k] = r.mx[k];
++    }
++}
++
++// Pad for float rounding: Coin tests with the double object-space line, we with its float copy
++// (relative error ~1e-7 of the coordinates involved); 1e-5 keeps a margin of two decades.
++inline double roundingPad(const Line& l, const Entry& e, double extra)
++{
++    return 1e-5 * (l.scale + rootScale(e) + extra) + 1e-30;
++}
++
++bool buildFaces(Entry& e, const int32_t* ci, int ni, const SbVec3f* coords, int numCoords)
++{
++    const int nt = (ni + 1) / 4;  // Coin reads 3 indices + a terminator per triangle
++    std::vector<float> boxes(static_cast<size_t>(nt) * 6);
++    std::vector<uint32_t> ids;
++    ids.reserve(nt);
++    for (int t = 0; t < nt; ++t) {
++        const int32_t* v = ci + 4 * static_cast<size_t>(t);
++        for (int k = 0; k < 3; ++k) {
++            if (v[k] < 0 || v[k] >= numCoords) {
++                return false;
++            }
++        }
++        if (4 * t + 3 < ni && v[3] >= 0) {
++            return false;  // quad or polygon: Coin's other modes
++        }
++        const SbVec3f* pts[3] = {&coords[v[0]], &coords[v[1]], &coords[v[2]]};
++        if (!finite3(*pts[0]) || !finite3(*pts[1]) || !finite3(*pts[2])) {
++            e.always.push_back(static_cast<uint32_t>(t));
++            continue;
++        }
++        addBox(boxes, t, pts, 3);
++        ids.push_back(static_cast<uint32_t>(t));
++    }
++    e.bvh.build(boxes, std::move(ids));
++    setRoot(e);
++    return true;
++}
++
++bool buildEdges(Entry& e, const int32_t* ci, int ni, const SbVec3f* coords, int numCoords)
++{
++    // the same walk as SoIndexedLineSet::generatePrimitives (line-strip branch)
++    int pos = 0;
++    uint32_t line = 0;
++    uint32_t vbefore = 0;
++    uint32_t sbefore = 0;
++    while (pos + 1 < ni) {
++        if (ci[pos] < 0 || ci[pos + 1] < 0) {
++            return false;  // polyline with < 2 vertices: not reproduced
++        }
++        const int start = pos;
++        pos += 2;
++        while (pos < ni && ci[pos] >= 0) {
++            ++pos;
++        }
++        const int nv = pos - start;
++        if (pos < ni) {
++            ++pos;  // terminator
++        }
++        for (int k = start; k < start + nv; ++k) {
++            if (ci[k] >= numCoords) {
++                return false;
++            }
++        }
++        e.lineStart.push_back(static_cast<uint32_t>(start));
++        e.lineVertBefore.push_back(vbefore);
++        e.lineSegBefore.push_back(sbefore);
++        for (int j = 0; j + 1 < nv; ++j) {
++            e.segPos.push_back(static_cast<uint32_t>(start + j));
++            e.segLine.push_back(line);
++        }
++        vbefore += static_cast<uint32_t>(nv);
++        sbefore += static_cast<uint32_t>(nv - 1);
++        ++line;
++    }
++    const size_t ns = e.segPos.size();
++    std::vector<float> boxes(ns * 6);
++    std::vector<uint32_t> ids;
++    ids.reserve(ns);
++    for (size_t s = 0; s < ns; ++s) {
++        const SbVec3f* pts[2] = {&coords[ci[e.segPos[s]]], &coords[ci[e.segPos[s] + 1]]};
++        if (!finite3(*pts[0]) || !finite3(*pts[1])) {
++            e.always.push_back(static_cast<uint32_t>(s));
++            continue;
++        }
++        addBox(boxes, s, pts, 2);
++        ids.push_back(static_cast<uint32_t>(s));
++    }
++    e.bvh.build(boxes, std::move(ids));
++    setRoot(e);
++    return true;
++}
++
++// Upper bound of Coin's pick-cone radius (SoRayPickAction::computeWorldSpaceRay, intersect(v0,v1)
++// and intersect(point)) at any ray point within that radius of the node's box, in object space.
++bool coneRadiusObjectSpace(SoRayPickAction* action, SoState* state, const Entry& e, double& ros)
++{
++    const SbViewVolume& vv = SoViewVolumeElement::get(state);
++    const SbViewportRegion& vp = SoViewportRegionElement::get(state);
++    const SbVec2s size = vp.getViewportSizePixels();
++    const double w = vv.getWidth();
++    const double h = vv.getHeight();
++    const double depth = vv.getDepth();
++    const double nearDist = vv.getNearDist();
++    const double rpx = action->getRadius();
++    if (size[0] <= 0 || size[1] <= 0 || !(w > 0.0) || !(h > 0.0) || !(depth > 0.0)
++        || !std::isfinite(w) || !std::isfinite(h) || !std::isfinite(depth)
++        || !std::isfinite(nearDist) || !std::isfinite(rpx) || rpx < 0.0) {
++        return false;
++    }
++    const double rs = h / double(size[1]) * rpx;
++    double delta = 0.0;
++    if (vv.getProjectionType() == SbViewVolume::PERSPECTIVE) {
++        SbVec3d dir(0.0, double(float(h) * 0.5f), nearDist);
++        if (dir.normalize() == 0.0 || dir[2] == 0.0) {
++            return false;
++        }
++        const SbVec3d upperfar = dir * (nearDist + depth) / dir[2];
++        const double farsize = (double(upperfar[1]) * 2.0 / double(size[1])) * rpx;
++        delta = (farsize - rs) / depth;
++    }
++    const double ad = std::fabs(delta);
++    if (!std::isfinite(ad) || ad >= 0.5) {
++        return false;
++    }
++    const double rsRay = std::min(w, h) * FLT_EPSILON;  // radius of a ray set with setRay()
++
++    const SbMatrix& m = SoModelMatrixElement::get(state);
++    if (m[0][3] != 0.0f || m[1][3] != 0.0f || m[2][3] != 0.0f || m[3][3] != 1.0f) {
++        return false;
++    }
++    for (int i = 0; i < 4; ++i) {
++        for (int j = 0; j < 4; ++j) {
++            if (!std::isfinite(m[i][j])) {
++                return false;
++            }
++        }
++    }
++    const SbVec3f pp = vv.getProjectionPoint();
++    SbVec3f pd = vv.getProjectionDirection();
++    double dl = std::sqrt(double(pd[0]) * pd[0] + double(pd[1]) * pd[1] + double(pd[2]) * pd[2]);
++    if (!(dl > 0.0) || !std::isfinite(dl)) {
++        return false;
++    }
++    double rpabs = 0.0;
++    for (int c = 0; c < 8; ++c) {
++        const double p[3] = {c & 1 ? e.rootMx[0] : e.rootMn[0],
++                             c & 2 ? e.rootMx[1] : e.rootMn[1],
++                             c & 4 ? e.rootMx[2] : e.rootMn[2]};
++        double rp = -nearDist;
++        for (int j = 0; j < 3; ++j) {
++            const double wj = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + m[3][j];
++            rp += (wj - pp[j]) * (pd[j] / dl);
++        }
++        rpabs = std::max(rpabs, std::fabs(rp));
++    }
++    double rw = (std::max(rs, rsRay) + ad * rpabs) / (1.0 - ad);
++    rw = rw * 1.5 + FLT_EPSILON * std::max(w, h);
++
++    // |v_object| <= |v_world| * ||L^-1||_F, L = linear part of the model matrix (row vectors)
++    const double a = m[0][0], b = m[0][1], c = m[0][2];
++    const double d = m[1][0], f = m[1][1], g = m[1][2];
++    const double k = m[2][0], l = m[2][1], n = m[2][2];
++    const double det = a * (f * n - g * l) - b * (d * n - g * k) + c * (d * l - f * k);
++    if (!std::isfinite(det) || std::fabs(det) < 1e-300) {
++        return false;
++    }
++    const double cof[9] = {f * n - g * l, c * l - b * n, b * g - c * f,
++                           g * k - d * n, a * n - c * k, c * d - a * g,
++                           d * l - f * k, b * k - a * l, a * f - b * d};
++    double fro = 0.0;
++    for (double v : cof) {
++        fro += v * v;
++    }
++    fro = std::sqrt(fro) / std::fabs(det);
++    ros = rw * fro;
++    return std::isfinite(ros);
++}
++
++// Common part of faceCandidates/edgeCandidates: entry, key, lazy build.
++template<class Build>
++Entry* prepare(const SoNode* node, SoMFInt32* index, SoState* state, const SbVec3f*& coords,
++               Build&& build)
++{
++    Key key;
++    if (!makeKey(state, *index, key, coords)) {
++        return nullptr;
++    }
++    Entry* e = entryFor(node, index);
++    if (e->dirty || !(e->key == key)) {
++        e->reset(key);
++    }
++    if (e->failed) {
++        return nullptr;
++    }
++    if (!e->built) {
++        if (++e->seen < 2) {
++            return nullptr;  // build on the second pick of the same geometry
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        bool ok = false;
++        try {
++            ok = build(*e, key.indexPtr, key.numIndex, coords, key.numCoords);
++        }
++        catch (const std::bad_alloc&) {
++            ok = false;
++        }
++        if (!ok) {
++            const Key k = e->key;
++            e->reset(k);
++            e->failed = true;
++            ++stats().unsupported;
++            return nullptr;
++        }
++        e->built = true;
++        ++stats().builds;
++        stats().buildMicroseconds += static_cast<unsigned long long>(
++            std::chrono::duration_cast<std::chrono::microseconds>(
++                std::chrono::steady_clock::now() - t0
++            )
++                .count()
++        );
++    }
++    return e;
++}
++
++}  // namespace
++
++Stats& stats()
++{
++    static Stats s;
++    return s;
++}
++
++bool& enabledFlag()
++{
++    static bool on = true;
++    return on;
++}
++
++bool isGuiThread()
++{
++    const QCoreApplication* app = QCoreApplication::instance();
++    return app && QThread::currentThread() == app->thread();
++}
++
++bool objectLine(SoRayPickAction* action, Line& line)
++{
++    const SbLine& l = action->getLine();
++    const SbVec3f& p = l.getPosition();
++    const SbVec3f& d = l.getDirection();
++    if (!finite3(p) || !finite3(d)) {
++        return false;
++    }
++    double len = 0.0;
++    line.scale = 0.0;
++    for (int k = 0; k < 3; ++k) {
++        line.o[k] = p[k];
++        line.d[k] = d[k];
++        len += line.d[k] * line.d[k];
++        line.scale = std::max(line.scale, std::fabs(line.o[k]));
++    }
++    return len > 0.99 && len < 1.01;
++}
++
++void BVH::build(const std::vector<float>& boxes, std::vector<uint32_t>&& ids)
++{
++    nodes.clear();
++    order = std::move(ids);
++    const uint32_t n = static_cast<uint32_t>(order.size());
++    if (n == 0) {
++        return;
++    }
++    nodes.reserve(2 * (n / LeafSize) + 2);
++    struct Task
++    {
++        uint32_t node, b, e;
++    };
++    std::vector<Task> todo;
++    todo.push_back({0, 0, n});
++    nodes.emplace_back();
++    while (!todo.empty()) {
++        const Task t = todo.back();
++        todo.pop_back();
++        float mn[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
++        float mx[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
++        float cmn[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
++        float cmx[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
++        for (uint32_t i = t.b; i < t.e; ++i) {
++            const float* bx = &boxes[6 * static_cast<size_t>(order[i])];
++            for (int k = 0; k < 3; ++k) {
++                mn[k] = std::min(mn[k], bx[k]);
++                mx[k] = std::max(mx[k], bx[3 + k]);
++                const float c = bx[k] + bx[3 + k];
++                cmn[k] = std::min(cmn[k], c);
++                cmx[k] = std::max(cmx[k], c);
++            }
++        }
++        for (int k = 0; k < 3; ++k) {
++            nodes[t.node].mn[k] = mn[k];
++            nodes[t.node].mx[k] = mx[k];
++        }
++        int axis = 0;
++        for (int k = 1; k < 3; ++k) {
++            if (cmx[k] - cmn[k] > cmx[axis] - cmn[axis]) {
++                axis = k;
++            }
++        }
++        if (t.e - t.b <= LeafSize || !(cmx[axis] - cmn[axis] > 0.0f)) {
++            nodes[t.node].a = t.b;
++            nodes[t.node].n = t.e - t.b;
++            continue;
++        }
++        const uint32_t mid = t.b + (t.e - t.b) / 2;
++        std::nth_element(
++            order.begin() + t.b,
++            order.begin() + mid,
++            order.begin() + t.e,
++            [&boxes, axis](uint32_t x, uint32_t y) {
++                return boxes[6 * static_cast<size_t>(x) + axis] + boxes[6 * static_cast<size_t>(x) + 3 + axis]
++                    < boxes[6 * static_cast<size_t>(y) + axis] + boxes[6 * static_cast<size_t>(y) + 3 + axis];
++            }
++        );
++        const uint32_t left = static_cast<uint32_t>(nodes.size());
++        nodes.emplace_back();
++        nodes.emplace_back();
++        nodes[t.node].a = left;
++        nodes[t.node].n = 0;
++        todo.push_back({left + 1, mid, t.e});
++        todo.push_back({left, t.b, mid});
++    }
++}
++
++Entry::~Entry()
++{
++    delete sensor;  // detaches from the field
++}
++
++void Entry::reset(const Key& k)
++{
++    key = k;
++    dirty = false;
++    seen = 0;
++    built = false;
++    failed = false;
++    bvh.clear();
++    always.clear();
++    segPos.clear();
++    segLine.clear();
++    lineStart.clear();
++    lineVertBefore.clear();
++    lineSegBefore.clear();
++    for (int i = 0; i < 3; ++i) {
++        rootMn[i] = rootMx[i] = 0.0;
++    }
++}
++
++Entry* entryFor(const SoNode* node, SoMFInt32* index)
++{
++    std::lock_guard<std::mutex> lock(tableMutex());
++    auto& slot = table()[node];
++    if (!slot) {
++        slot = std::make_unique<Entry>();
++        slot->sensor = new SoFieldSensor(sensorCB, slot.get());
++        slot->sensor->setPriority(0);  // immediate: every change of the index field marks the entry
++        slot->sensor->attach(index);
++    }
++    return slot.get();
++}
++
++void forget(const SoNode* node)
++{
++    std::unique_ptr<Entry> gone;
++    {
++        std::lock_guard<std::mutex> lock(tableMutex());
++        auto& t = table();
++        if (t.empty()) {
++            return;
++        }
++        auto it = t.find(node);
++        if (it == t.end()) {
++            return;
++        }
++        gone = std::move(it->second);
++        t.erase(it);
++    }
++}
++
++bool makeKey(SoState* state, const SoMFInt32& index, Key& key, const SbVec3f*& coords)
++{
++    const SoCoordinateElement* ce = SoCoordinateElement::getInstance(state);
++    if (!ce || !ce->is3D()) {
++        return false;
++    }
++    coords = ce->getArrayPtr3();
++    key.numCoords = ce->getNum();
++    if (!coords || key.numCoords <= 0) {
++        return false;
++    }
++    key.coordsId = ce->getNodeId();
++    if (key.coordsId == 0) {
++        return false;  // coordinates not set by a node: no change tracking
++    }
++    key.coordsPtr = coords;
++    key.indexPtr = index.getValues(0);
++    key.numIndex = index.getNum();
++    return key.indexPtr != nullptr;
++}
++
++bool noTextures(SoState* state)
++{
++    int lastenabled = -1;
++    const SbBool* multienabled = SoMultiTextureEnabledElement::getEnabledUnits(state, lastenabled);
++    return lastenabled < 0 && !multienabled;
++}
++
++bool faceCandidates(
++    const SoNode* node,
++    SoMFInt32* index,
++    SoRayPickAction* action,
++    SoState* state,
++    std::vector<uint32_t>& out
++)
++{
++    if (!isGuiThread()) {
++        return false;
++    }
++    Line line;
++    if (!objectLine(action, line)) {
++        ++stats().facePicksStock;
++        return false;
++    }
++    const SbVec3f* coords = nullptr;
++    Entry* e = prepare(node, index, state, coords, buildFaces);
++    if (!e) {
++        ++stats().facePicksStock;
++        return false;
++    }
++    const int32_t* ci = e->key.indexPtr;
++    const double pad = mutant("shrink") ? -1e-3 * rootScale(*e) : roundingPad(line, *e, 0.0);
++    out.clear();
++    e->bvh.query(line, pad, [&](uint32_t t) {
++        const int32_t* v = ci + 4 * static_cast<size_t>(t);
++        const SbVec3f& p0 = coords[v[0]];
++        const SbVec3f& p1 = coords[v[1]];
++        const SbVec3f& p2 = coords[v[2]];
++        double mn[3];
++        double mx[3];
++        for (int k = 0; k < 3; ++k) {
++            mn[k] = std::min({p0[k], p1[k], p2[k]});
++            mx[k] = std::max({p0[k], p1[k], p2[k]});
++        }
++        if (lineHitsBox(line, mn, mx, pad)) {
++            out.push_back(t);
++        }
++    });
++    out.insert(out.end(), e->always.begin(), e->always.end());
++    if (!mutant("order")) {
++        std::sort(out.begin(), out.end());
++    }
++    ++stats().facePicksFast;
++    stats().trianglesGenerated += out.size();
++    return true;
++}
++
++bool edgeCandidates(
++    const SoNode* node,
++    SoMFInt32* index,
++    SoRayPickAction* action,
++    SoState* state,
++    std::vector<uint32_t>& out,
++    const Entry*& entry
++)
++{
++    if (!isGuiThread()) {
++        return false;
++    }
++    Line line;
++    if (!objectLine(action, line)) {
++        ++stats().edgePicksStock;
++        return false;
++    }
++    const SbVec3f* coords = nullptr;
++    Entry* e = prepare(node, index, state, coords, buildEdges);
++    if (!e) {
++        ++stats().edgePicksStock;
++        return false;
++    }
++    double ros = 0.0;
++    if (!e->bvh.empty() && !coneRadiusObjectSpace(action, state, *e, ros)) {
++        ++stats().edgePicksStock;
++        return false;
++    }
++    const int32_t* ci = e->key.indexPtr;
++    if (mutant("edge0")) {
++        ros = 0.0;
++    }
++    const double pad = roundingPad(line, *e, ros) + ros;
++    out.clear();
++    e->bvh.query(line, pad, [&](uint32_t s) {
++        const SbVec3f& p0 = coords[ci[e->segPos[s]]];
++        const SbVec3f& p1 = coords[ci[e->segPos[s] + 1]];
++        double mn[3];
++        double mx[3];
++        for (int k = 0; k < 3; ++k) {
++            mn[k] = std::min(p0[k], p1[k]);
++            mx[k] = std::max(p0[k], p1[k]);
++        }
++        if (lineHitsBox(line, mn, mx, pad)) {
++            out.push_back(s);
++        }
++    });
++    out.insert(out.end(), e->always.begin(), e->always.end());
++    std::sort(out.begin(), out.end());
++    entry = e;
++    ++stats().edgePicksFast;
++    stats().segmentsGenerated += out.size();
++    return true;
++}
++
++}  // namespace PickAccel
++}  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/SoBrepPickAccel.h b/src/Mod/Part/Gui/SoBrepPickAccel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..09b1147b1e4c5bc1c6bd68de90a1b76e5fedc8ea
+--- /dev/null
++++ b/src/Mod/Part/Gui/SoBrepPickAccel.h
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
++// SPDX-FileNotice: Part of the FreeCAD project.
++
++/******************************************************************************
++ *                                                                            *
++ *   FreeCAD is free software: you can redistribute it and/or modify          *
++ *   it under the terms of the GNU Lesser General Public License as           *
++ *   published by the Free Software Foundation, either version 2.1 of the     *
++ *   License, or (at your option) any later version.                          *
++ *                                                                            *
++ *   FreeCAD is distributed in the hope that it will be useful, but           *
++ *   WITHOUT ANY WARRANTY; without even the implied warranty of               *
++ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the            *
++ *   GNU Lesser General Public License for more details.                      *
++ *                                                                            *
++ *   You should have received a copy of the GNU Lesser General Public         *
++ *   License along with FreeCAD.  If not, see                                *
++ *   <https://www.gnu.org/licenses/>.                                         *
++ *                                                                            *
++ ******************************************************************************/
++
++#pragma once
++
++// Ray-pick acceleration for SoBrepFaceSet / SoBrepEdgeSet (defect 016, plan G task B).
++//
++// Coin picks an indexed face/line set by generating EVERY primitive and testing each against the
++// pick ray. The accelerated path generates only the primitives whose bounding boxes the ray can
++// reach, through the same Coin calls (beginShape/shapeVertex/endShape) with the same per-vertex
++// data and in the same (ascending) order as Coin's own SoIndexedFaceSet / SoIndexedLineSet
++// generatePrimitives. A primitive that is skipped cannot produce an intersection:
++//  - triangles: Coin intersects the central ray line only (SoRayPickAction::intersect(v0,v1,v2)),
++//    so a triangle whose box (padded for float rounding) misses the line cannot be hit;
++//  - segments: Coin tests the pick cone, so segment boxes are expanded by an upper bound of the
++//    cone radius (world radius over the node's depth range, mapped to object space).
++// Triangles/segments with a non-finite coordinate are always generated (Coin's tests on NaN
++// data are not predictable from a box). Anything the path cannot reproduce exactly (textures,
++// vertexProperty, non-triangle faces, per-segment line bindings, non-affine matrices, other
++// threads, ...) goes through the stock Coin code.
++//
++// State lives in side tables keyed by node (no change of the exported class layouts).
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++#include <Inventor/SbBasic.h>
++#include <Inventor/SbLinear.h>
++
++class SoNode;
++class SoState;
++class SoRayPickAction;
++class SoMFInt32;
++class SoFieldSensor;
++class SoCoordinateElement;
++
++namespace PartGui
++{
++namespace PickAccel
++{
++
++// ---- switches and counters ------------------------------------------------------------------
++
++struct Stats
++{
++    std::atomic<unsigned long long> facePicksFast {0};    // face set picks done by the fast path
++    std::atomic<unsigned long long> facePicksStock {0};   // big face set picks left to Coin
++    std::atomic<unsigned long long> edgePicksFast {0};
++    std::atomic<unsigned long long> edgePicksStock {0};
++    std::atomic<unsigned long long> trianglesGenerated {0};  // triangles sent to Coin by the fast path
++    std::atomic<unsigned long long> segmentsGenerated {0};
++    std::atomic<unsigned long long> builds {0};
++    std::atomic<unsigned long long> buildMicroseconds {0};
++    std::atomic<unsigned long long> unsupported {0};  // layouts/bindings the fast path refused
++};
++
++Stats& stats();
++bool& enabledFlag();
++inline bool enabled()
++{
++    return enabledFlag();
++}
++
++// Below these sizes Coin's own loop is cheap enough.
++constexpr int MinTriangles = 256;
++constexpr int MinSegments = 256;
++
++bool isGuiThread();
++
++// ---- object-space pick line -----------------------------------------------------------------
++
++struct Line
++{
++    double o[3];
++    double d[3];
++    double scale;  // max |o| component, for the rounding pad
++};
++
++// Reads action->getLine() (object space, set by computeObjectSpaceRay). False if not usable.
++bool objectLine(SoRayPickAction* action, Line& line);
++
++// ---- BVH over primitive boxes -----------------------------------------------------------------
++
++struct Node
++{
++    float mn[3];
++    float mx[3];
++    uint32_t a;  // internal: index of the left child (right = a + 1); leaf: first slot in order
++    uint32_t n;  // 0 for internal nodes, primitive count for leaves
++};
++
++class BVH
++{
++public:
++    // boxes: 6 floats per primitive (min xyz, max xyz), finite. ids: the primitives to index.
++    void build(const std::vector<float>& boxes, std::vector<uint32_t>&& ids);
++    bool empty() const
++    {
++        return nodes.empty();
++    }
++    // Calls leaf(id) for every indexed primitive in a leaf whose box, expanded by pad, the line
++    // crosses.
++    template<class F>
++    void query(const Line& l, double pad, F&& leaf) const;
++    const Node& root() const
++    {
++        return nodes.front();
++    }
++    void clear()
++    {
++        nodes.clear();
++        nodes.shrink_to_fit();
++        order.clear();
++        order.shrink_to_fit();
++    }
++
++private:
++    std::vector<Node> nodes;
++    std::vector<uint32_t> order;
++};
++
++// Slab test of the infinite line against [mn - pad, mx + pad].
++inline bool lineHitsBox(const Line& l, const double mn[3], const double mx[3], double pad)
++{
++    double t0 = -1e300;
++    double t1 = 1e300;
++    for (int k = 0; k < 3; ++k) {
++        const double lo = mn[k] - pad;
++        const double hi = mx[k] + pad;
++        if (l.d[k] == 0.0) {
++            if (l.o[k] < lo || l.o[k] > hi) {
++                return false;
++            }
++            continue;
++        }
++        const double inv = 1.0 / l.d[k];
++        double a = (lo - l.o[k]) * inv;
++        double b = (hi - l.o[k]) * inv;
++        if (a > b) {
++            std::swap(a, b);
++        }
++        if (a > t0) {
++            t0 = a;
++        }
++        if (b < t1) {
++            t1 = b;
++        }
++        if (t0 > t1) {
++            return false;
++        }
++    }
++    return true;
++}
++
++template<class F>
++void BVH::query(const Line& l, double pad, F&& leaf) const
++{
++    if (nodes.empty()) {
++        return;
++    }
++    uint32_t stack[128];
++    int sp = 0;
++    stack[sp++] = 0;
++    while (sp > 0) {
++        const Node& nd = nodes[stack[--sp]];
++        const double mn[3] = {nd.mn[0], nd.mn[1], nd.mn[2]};
++        const double mx[3] = {nd.mx[0], nd.mx[1], nd.mx[2]};
++        if (!lineHitsBox(l, mn, mx, pad)) {
++            continue;
++        }
++        if (nd.n) {
++            for (uint32_t i = 0; i < nd.n; ++i) {
++                leaf(order[nd.a + i]);
++            }
++            continue;
++        }
++        // depth is bounded by the median split (<= 34 levels for 2^32 primitives)
++        stack[sp++] = nd.a + 1;
++        stack[sp++] = nd.a;
++    }
++}
++
++// ---- per-node cache ---------------------------------------------------------------------------
++
++struct Key
++{
++    SbUniqueId coordsId {0};
++    const void* coordsPtr {nullptr};
++    int numCoords {-1};
++    const int32_t* indexPtr {nullptr};
++    int numIndex {-1};
++    bool operator==(const Key& o) const
++    {
++        return coordsId == o.coordsId && coordsPtr == o.coordsPtr && numCoords == o.numCoords
++            && indexPtr == o.indexPtr && numIndex == o.numIndex;
++    }
++};
++
++struct Entry
++{
++    ~Entry();
++    Key key;
++    std::atomic<bool> dirty {false};  // set by the coordIndex field sensor
++    int seen {0};                     // picks with this key before the index is built
++    bool built {false};
++    bool failed {false};              // layout not supported / build failed, for this key
++    BVH bvh;
++    std::vector<uint32_t> always;  // primitives with a non-finite coordinate
++    // edge sets: segment s starts at coordIndex position segPos[s] and belongs to polyline segLine[s]
++    std::vector<uint32_t> segPos;
++    std::vector<uint32_t> segLine;
++    // polylines: first coordIndex position, vertices before, segments before
++    std::vector<uint32_t> lineStart;
++    std::vector<uint32_t> lineVertBefore;
++    std::vector<uint32_t> lineSegBefore;
++    double rootMn[3] {0, 0, 0};
++    double rootMx[3] {0, 0, 0};
++    SoFieldSensor* sensor {nullptr};
++    void reset(const Key& k);
++};
++
++// Entry of a node; created (with a sensor on 'index') on first use. Only on the GUI thread.
++Entry* entryFor(const SoNode* node, SoMFInt32* index);
++// Called from the node destructors.
++void forget(const SoNode* node);
++
++// Key of the current coordinates + index field; false if the coordinates are not plain 3D.
++bool makeKey(SoState* state, const SoMFInt32& index, Key& key, const SbVec3f*& coords);
++
++// Faces: checks the pure-triangle layout "a b c <0" of 'index', builds the BVH (lazily, on the
++// second pick with the same key) and returns the ascending list of candidate triangles.
++// False = use the stock Coin path.
++bool faceCandidates(
++    const SoNode* node,
++    SoMFInt32* index,
++    SoRayPickAction* action,
++    SoState* state,
++    std::vector<uint32_t>& out
++);
++
++// Edges: polylines "a b [c ...] <0" (each with >= 2 vertices; a trailing single index is ignored
++// as Coin does). Out: ascending candidate segment ids; seg/line tables are in the entry.
++bool edgeCandidates(
++    const SoNode* node,
++    SoMFInt32* index,
++    SoRayPickAction* action,
++    SoState* state,
++    std::vector<uint32_t>& out,
++    const Entry*& entry
++);
++
++// True if no texture unit is enabled (SoTextureCoordinateBundle would not need coordinates).
++bool noTextures(SoState* state);
++
++}  // namespace PickAccel
++}  // namespace PartGui
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.cpp b/src/Mod/Part/Gui/ViewProviderExt.cpp
+index f6f3b40179ee9b6d27c554aa8e10fbed36b384da..446ea4a167d4d2c32b0974733572849e2901004e 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.cpp
++++ b/src/Mod/Part/Gui/ViewProviderExt.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2011 Juergen Riegel <juergen.riegel@web.de>             *
+@@ -66,6 +67,7 @@
+ #include <Inventor/nodes/SoPolygonOffset.h>
+ #include <Inventor/nodes/SoSeparator.h>
+ #include <Inventor/nodes/SoShapeHints.h>
++#include <Inventor/nodes/SoSwitch.h>
+ 
+ #include <boost/algorithm/string/predicate.hpp>
+ 
+@@ -92,12 +94,53 @@
+ #include "SoBrepFaceSet.h"
+ #include "SoBrepPointSet.h"
+ #include "TaskFaceAppearances.h"
++#include "DisplayMeshReuse.h"
++#include <QTimer>
+ 
+ 
+ FC_LOG_LEVEL_INIT("Part", true, true)
+ 
+ using namespace PartGui;
+ 
++namespace
++{
++// Defect 014 (freecad-kernel-fixes, issues/014-freecad-display-mesh-control-surface-deflection):
++// IMeshTools_Parameters::ControlSurfaceDeflection - BRepMesh checks the triangles inside a face against the surface
++// and inserts nodes where they deviate - is the preference Mod/Part/MeshControlSurfaceDeflection. Its default is the
++// one the measurement of the defect chose (README, about the default); OCCT's own default is true.
++constexpr bool meshControlSurfaceDeflectionDefault = true;
++
++bool meshControlSurfaceDeflection()
++{
++    return App::GetApplication()
++        .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Mod/Part")
++        ->GetBool("MeshControlSurfaceDeflection", meshControlSurfaceDeflectionDefault);
++}
++
++// True while a mode that draws the view provider's own shape is shown: the active mode of its own mode switch, or its
++// default mode, which a link shows (LinkView: LinkInfo::updateSwitch -> getDefaultMode()). The two are one mode unless
++// setDefaultMode changed the default mode without the mode switch (Python ViewObject.DefaultMode), so either of them
++// that draws the shape counts. The mask mode of a group extension ("Group",
++// Gui::ViewProviderGeoFeatureGroupExtension::extensionAttach) is the node of the children, getChildRoot(): in that mode
++// the view provider draws its children and none of its own nodes - a PartDesign Body in DisplayModeBody "Through"
++// (PartDesignGui::ViewProviderBody::onChanged -> setDisplayMaskMode("Group")). A view provider without children always
++// draws its shape.
++bool drawsOwnShape(const PartGui::ViewProviderPartExt& vp)
++{
++    SoGroup* children = vp.getChildRoot();
++    SoSwitch* modes = vp.getModeSwitch();
++    if (!children || !modes) {
++        return true;
++    }
++    auto showsChildren = [modes, children](int mode) {
++        return mode >= 0 && mode < modes->getNumChildren() && modes->getChild(mode) == children;
++    };
++    // whichChild is -1 while the view provider is hidden: then only its default mode can be shown (by a link)
++    const int active = modes->whichChild.getValue();
++    return !showsChildren(vp.getDefaultMode()) || (active >= 0 && !showsChildren(active));
++}
++}  // namespace
++
+ PROPERTY_SOURCE(PartGui::ViewProviderPartExt, Gui::ViewProviderGeometryObject)
+ 
+ 
+@@ -294,6 +337,8 @@ ViewProviderPartExt::~ViewProviderPartExt()
+     normb->unref();
+     lineset->unref();
+     nodeset->unref();
++    // lane R-013: the triangulations of this view provider's old shapes are not needed any more
++    DisplayMeshReuse::releaseOwner(this);
+ }
+ 
+ PyObject* ViewProviderPartExt::getPyObject()
+@@ -438,17 +483,26 @@ void ViewProviderPartExt::onChanged(const App::Property* prop)
+         // if the object was invisible and has been changed, recreate the visual
+         if (prop == &Visibility && (isUpdateForced() || Visibility.getValue()) && VisualTouched) {
+             updateVisual();
+-            // updateVisual() may not be triggered by any change (e.g.
+-            // triggered by an external object through forceUpdate()). And
+-            // since ShapeAppearance is not changed here either, do not falsely set
+-            // the document modified status
+-            Base::ObjectStatusLocker<App::Property::Status, App::Property> guard(
+-                App::Property::NoModify,
+-                &ShapeAppearance
+-            );
+-            // The material has to be checked again (#0001736)
+-            onChanged(&ShapeAppearance);
+-            onChanged(&ShowPlacement);
++            // The re-check below belongs to a build of the nodes, which clears VisualTouched - a failed build too:
++            // updateVisual records it as done, so that it is not repeated without a change, and the re-check then
++            // runs as it always did after a build. A deferred build (the active mode draws the children, see
++            // updateVisual) leaves it set: there are no new nodes to re-check, and the virtual
++            // onChanged(&ShapeAppearance) must not reach a derived view provider that would treat it as a change of
++            // its appearance (a PartDesign Body pastes it onto its features). updateVisual() applies this view
++            // provider's own materials itself.
++            if (!VisualTouched) {
++                // updateVisual() may not be triggered by any change (e.g.
++                // triggered by an external object through forceUpdate()). And
++                // since ShapeAppearance is not changed here either, do not falsely set
++                // the document modified status
++                Base::ObjectStatusLocker<App::Property::Status, App::Property> guard(
++                    App::Property::NoModify,
++                    &ShapeAppearance
++                );
++                // The material has to be checked again (#0001736)
++                onChanged(&ShapeAppearance);
++                onChanged(&ShowPlacement);
++            }
+         }
+     }
+ 
+@@ -1103,16 +1157,74 @@ void ViewProviderPartExt::setupCoinGeometry(
+     meshParams.Angle = AngDeflectionRads;
+     meshParams.InParallel = Standard_True;
+     meshParams.AllowQualityDecrease = Standard_True;
++    // defect 014: the surface-deflection control is a preference (default measured, see above)
++    meshParams.ControlSurfaceDeflection = meshControlSurfaceDeflection() ? Standard_True : Standard_False;
+ 
+-    // Clear triangulation and PCurves from geometry which can slow down the process
+ #if OCC_VERSION_HEX < 0x070600
++    // Clear triangulation and PCurves from geometry which can slow down the process
+     BRepTools::Clean(shape);
++    BRepMesh_IncrementalMesh(shape, meshParams);
+ #else
+-    BRepTools::Clean(shape, Standard_True);
++    // defect 013 (freecad-kernel-fixes): only the faces that do not hold the triangulation this mesher made with
++    // these parameters from this geometry are cleaned (FreeCAD 1.1.1 cleaned every face with
++    // BRepTools::Clean(shape, Standard_True)), so after a local edit BRepMesh meshes the changed faces and reuses the
++    // others, taking the edges they share from the kept faces' polygons.
++    // Once a document is closed, the triangulations of its faces are held by the registry alone: they are dropped
++    // right after the deletion, on the event loop (App::Application emits signalDeletedDocument while the document
++    // object still lives, Application.cpp:531-542). Connected once; the connection is never torn down (it must not
++    // outlive App::Application in static destruction).
++    static const bool sweepAfterDocumentClose = [] {
++        App::GetApplication().signalDeletedDocument.connect([] {
++            QTimer::singleShot(0, [] {
++                const std::size_t dropped = DisplayMeshReuse::sweepAll();
++                FC_LOG("display mesh reuse: document closed, dropped " << dropped << " left "
++                       << DisplayMeshReuse::size());
++            });
++        });
++        return true;
++    }();
++    (void)sweepAfterDocumentClose;
++    const DisplayMeshReuse::Params reuseParams {
++        meshParams.Deflection,
++        meshParams.Angle,
++        meshParams.ControlSurfaceDeflection == Standard_True
++    };
++    Base::TimeElapsed reuseStart;
++    DisplayMeshReuse::Stats reuse = DisplayMeshReuse::prepare(shape, reuseParams);
++    const double reusePrepareSeconds = Base::TimeElapsed::diffTimeF(reuseStart, Base::TimeElapsed());
++    FC_LOG(
++        "display mesh reuse: faces " << reuse.faces << " kept " << reuse.kept << " new " << reuse.fresh
++        << " cleaned " << reuse.cleaned() << " (no entry " << reuse.noEntry << ", parameters "
++        << reuse.paramsDiffer << ", other triangulation " << reuse.otherTriangulation << ", edge polygons "
++        << reuse.edgePolygonsMissing << ", geometry " << reuse.geometryChanged << ", healer-refined "
++        << reuse.healerRefined << ") received " << reuse.donated << " (copies " << reuse.donatedCopies
++        << ", pre-filter hits " << reuse.prefilterHits << ")"
++    );
++    // decision D2 (plan D, Task 7; A45 of its ledger): BRepMesh gets only the ring around the faces to mesh
++    // (DisplayMeshReuse::meshingScope) when the registry kept a face - then the whole-shape pass costs more than the
++    // meshing itself; when nothing is kept the ring would be the whole shape, so the shape goes as it is.
++    // R-013 round 2: a kept face whose shared edge the mesher's healer refined is meshed again (DisplayMeshReuse::mesh).
++    DisplayMeshReuse::mesh(shape, meshParams, reuse);
++    if (reuse.meshPasses > 1) {
++        FC_LOG(
++            "display mesh reuse: meshing passes " << reuse.meshPasses << " stale kept faces " << reuse.stale
++            << " whole shape " << reuse.wholeShape
++        );
++    }
++    // F-DLV1: the kept faces get what BRepMesh does to a face it meshes anew (UV points, Modified), before the worker
++    // below starts reading the shape
++    DisplayMeshReuse::afterMeshing(reuse);
++    const double reuseMeshedSeconds = Base::TimeElapsed::diffTimeF(reuseStart, Base::TimeElapsed());
++    // R-013 diagnostic (preference Mod/Part/DisplayMeshReuseVerify, off by default): every face against a stock mesh
++    if (DisplayMeshReuse::verifyEnabled()) {
++        DisplayMeshReuse::verify(shape, meshParams, reuse);
++    }
++    // The new faces are registered on a worker thread while the Coin arrays below are built from the same shape (both
++    // only read it; the fingerprints of the new faces are not paid on the display path); waited for when this
++    // function returns, before anything can write into the shape again.
++    DisplayMeshReuse::PendingRecord pendingRecord = DisplayMeshReuse::recordAsync(shape, reuseParams);
+ #endif
+ 
+-    BRepMesh_IncrementalMesh(shape, meshParams);
+-
+     // We must reset the location here because the transformation data
+     // are set in the placement property
+     TopLoc_Location aLoc;
+@@ -1474,6 +1586,19 @@ void ViewProviderPartExt::setupCoinGeometry(
+     faceset->partIndex.finishEditing();
+     lineset->coordIndex.finishEditing();
+ 
++#if OCC_VERSION_HEX >= 0x070600
++    // R-013: the display path waits here for the keys of the new faces (computed while the Coin arrays were built)
++    Base::TimeElapsed waitStart;
++    pendingRecord.wait();
++    FC_LOG(
++        "display mesh reuse: ms prepare " << reusePrepareSeconds * 1000.0 << " mesh "
++        << (reuseMeshedSeconds - reusePrepareSeconds) * 1000.0 << " wait for keys "
++        << Base::TimeElapsed::diffTimeF(waitStart, Base::TimeElapsed()) * 1000.0 << " total "
++        << Base::TimeElapsed::diffTimeF(reuseStart, Base::TimeElapsed()) * 1000.0 << " registry "
++        << DisplayMeshReuse::size() << " geometry keys " << DisplayMeshReuse::geometryCacheSize()
++    );
++#endif
++
+ #ifdef FC_DEBUG
+     Base::Console().log(
+         "ViewProvider update time: {:f} s\n",
+@@ -1518,6 +1643,7 @@ void ViewProviderPartExt::updateVisual()
+     if (!VisualTouched && lastRenderedShape.IsPartner(shape)) {
+         // shape unchanged so do not rebuild geometry
+         // but still re-apply materials in case colors changed
++        // (also when the last build of this shape failed: it is not tried again, see the end of this function)
+         Gui::SoHighlightElementAction haction;
+         haction.apply(this->faceset);
+         haction.apply(this->lineset);
+@@ -1528,6 +1654,16 @@ void ViewProviderPartExt::updateVisual()
+         return;
+     }
+ 
++    // Nothing draws this shape while the active mode shows the children: tessellating it would only write a display
++    // triangulation into the document object's shape (the shape every link and every consumer reads) and cost the
++    // time of a second mesh. The nodes stay marked stale (VisualTouched) and are built when a mode that draws the
++    // shape becomes active: setModeSwitch below, onChanged(Visibility), forceUpdate. The check comes after the
++    // unchanged-shape test above, so nodes that are still current are not marked stale.
++    if (!drawsOwnShape(*this)) {
++        VisualTouched = true;
++        return;
++    }
++
+     Gui::SoUpdateVBOAction action;
+     action.apply(this->faceset);
+ 
+@@ -1544,6 +1680,8 @@ void ViewProviderPartExt::updateVisual()
+     haction.apply(this->nodeset);
+ 
+     try {
++        // lane R-013: this view provider's passes, so that its previous shape's meshes serve its next shape
++        const DisplayMeshReuse::OwnerScope reuseOwner(this);
+         setupCoinGeometry(
+             shape,
+             coords,
+@@ -1555,10 +1693,6 @@ void ViewProviderPartExt::updateVisual()
+             AngularDeflection.getValue(),
+             NormalsFromUV
+         );
+-
+-        lastRenderedShape = shape;
+-
+-        VisualTouched = false;
+     }
+     catch (const Standard_Failure& e) {
+         FC_ERR(
+@@ -1570,6 +1704,18 @@ void ViewProviderPartExt::updateVisual()
+         FC_ERR("Cannot compute Inventor representation for the shape of " << pcObject->getFullName());
+     }
+ 
++    // The build for this shape and these parameters is done, whether it succeeded or failed. A failed build fails the
++    // same way again, so it is remembered exactly like a successful one and tried again only after a real change: a
++    // new shape (not a partner of this one: updateData), a new Deviation or AngularDeflection (onChanged clears
++    // lastRenderedShape), or a build deferred while the active mode showed the children that a newly active mode needs
++    // (VisualTouched set again above). An update request (forceUpdate, the pulse of Gui::LinkInfo::updateSwitch), a
++    // mode switch, a show or a redraw finds nothing pending, and the error above is printed once per real change.
++    // Left pending, a failed build was repeated by each of them - endlessly while a link showed another mode than this
++    // view provider: the materials re-applied below write the nodes, the link's sensors call updateSwitch, and its
++    // pulse requested the build again.
++    lastRenderedShape = shape;
++    VisualTouched = false;
++
+     // The material has to be checked again
+     setHighlightedFaces(ShapeAppearance.getValues());
+     setHighlightedEdges(LineColorArray.getValues());
+@@ -1579,10 +1725,15 @@ void ViewProviderPartExt::updateVisual()
+ void ViewProviderPartExt::forceUpdate(bool enable)
+ {
+     if (enable) {
+-        if (++forceUpdateCount == 1) {
+-            if (!isShow() && VisualTouched) {
+-                updateVisual();
+-            }
++        ++forceUpdateCount;
++        // Checked at every request, not only at the first one, and also while this view provider is shown: a request
++        // is also the moment a link starts to show a mode of it that it does not show itself - its default mode while
++        // it is hidden, or, while it is shown, a default mode set without the mode switch (setDefaultMode; see
++        // Gui::LinkInfo::updateSwitch). Deferred nodes are built now if a shown mode draws them - updateVisual decides
++        // (drawsOwnShape). Nodes that are current, or whose build already failed for this shape and these parameters
++        // (VisualTouched false, see updateVisual), make this a no-op.
++        if (VisualTouched) {
++            updateVisual();
+         }
+     }
+     else if (forceUpdateCount) {
+@@ -1590,6 +1741,18 @@ void ViewProviderPartExt::forceUpdate(bool enable)
+     }
+ }
+ 
++void ViewProviderPartExt::setModeSwitch()
++{
++    Gui::ViewProviderGeometryObject::setModeSwitch();
++    // A view provider that can show its children instead of its shape (getChildRoot) defers its mesh while it does
++    // (updateVisual); when a mode that draws the shape becomes active - DisplayModeBody "Tip", a mode given back after a
++    // PartDesign Boolean edit (setDefaultMode + show), a restored mode - the pending mesh is made now, at the view
++    // provider's own quality, under the same condition updateData() meshes on.
++    if (VisualTouched && getChildRoot() && (isUpdateForced() || Visibility.getValue()) && drawsOwnShape(*this)) {
++        updateVisual();
++    }
++}
++
+ 
+ void ViewProviderPartExt::handleChangedPropertyName(
+     Base::XMLReader& reader,
+diff --git a/src/Mod/Part/Gui/ViewProviderExt.h b/src/Mod/Part/Gui/ViewProviderExt.h
+index ef0f7da783b20e623d59c7005a41b69a83e69747..f0d89692491d9389a0c72339956efd729ebcd1c5 100644
+--- a/src/Mod/Part/Gui/ViewProviderExt.h
++++ b/src/Mod/Part/Gui/ViewProviderExt.h
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: LGPL-2.1-or-later
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ 
+ /***************************************************************************
+  *   Copyright (c) 2011 Juergen Riegel <juergen.riegel@web.de>             *
+@@ -208,6 +209,8 @@ protected:
+ protected:
+     /// get called by the container whenever a property has been changed
+     void onChanged(const App::Property* prop) override;
++    /// Builds the visual that a newly active display mode draws (deferred by updateVisual)
++    void setModeSwitch() override;
+     bool loadParameter();
+     void updateVisual();
+     void handleChangedPropertyName(

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path d="M0.5 4.0 H63.5 M0.5 60.0 H63.5" fill="none" stroke="#1A73E8" stroke-opacity="0.22" stroke-width="2"/>
+  <path d="M0.5 4.0 L63.5 4.0 M54.0 0.5 L54.0 63.5 M63.5 60.0 L0.5 60.0 M10.0 63.5 L10.0 0.5 M6.0 10.0 L58.0 10.0 M48.0 0.5 L48.0 30.0 M58.0 20.0 L6.0 20.0 M16.0 30.0 L16.0 0.5 M6.0 26.0 L34.0 26.0 M34.0 32.0 L6.0 32.0 M18.0 26.0 L46.0 26.0 M46.0 32.0 L18.0 32.0 M30.0 26.0 L58.0 26.0 M58.0 32.0 L30.0 32.0 M6.0 38.0 L34.0 38.0 M34.0 44.0 L6.0 44.0 M18.0 38.0 L46.0 38.0 M46.0 44.0 L18.0 44.0 M30.0 38.0 L58.0 38.0 M58.0 44.0 L30.0 44.0 M6.0 50.0 L34.0 50.0 M34.0 56.0 L6.0 56.0 M18.0 50.0 L46.0 50.0 M46.0 56.0 L18.0 56.0 M30.0 50.0 L58.0 50.0 M58.0 56.0 L30.0 56.0" fill="none" stroke="#1A73E8" stroke-opacity="0.45" stroke-width="2" stroke-linecap="butt"/>
+  <rect x="10" y="4" width="44" height="56" rx="5" fill="#90CAF9" stroke="#1A73E8" stroke-width="3"/>
+  <rect x="16" y="10" width="32" height="10" rx="1.5" fill="#1A73E8"/>
+  <path d="M16 26 H24 V32 H16 Z M28 26 H36 V32 H28 Z M40 26 H48 V32 H40 Z M16 38 H24 V44 H16 Z M28 38 H36 V44 H28 Z M40 38 H48 V44 H40 Z M16 50 H24 V56 H16 Z M28 50 H36 V56 H28 Z M40 50 H48 V56 H40 Z" fill="#1A73E8"/>
+</svg>

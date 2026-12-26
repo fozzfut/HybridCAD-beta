@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <path d="M0.5 4.0 H63.5 M0.5 46.0 H63.5" fill="none" stroke="#37474F" stroke-opacity="0.22" stroke-width="2"/>
+  <path d="M0.5 4.0 L48.0 4.0 M46.0 0.5 L46.0 40.0 M4.0 0.5 L4.0 50.0" fill="none" stroke="#1A73E8" stroke-opacity="0.45" stroke-width="2" stroke-linecap="butt"/>
+  <rect x="4" y="4" width="42" height="42" fill="#FFFFFF" stroke="#37474F" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M9 9 H21 V21 H9 Z M12 12 V18 H18 V12 Z M29 9 H41 V21 H29 Z M32 12 V18 H38 V12 Z M9 29 H21 V41 H9 Z M12 32 V38 H18 V32 Z" fill="#37474F" fill-rule="evenodd"/>
+  <path d="M24 9 H27 V12 H24 Z M24 15 H27 V21 H24 Z M24 24 H30 V27 H24 Z M9 24 H15 V27 H9 Z M18 24 H21 V27 H18 Z M33 24 H36 V27 H33 Z M24 30 H27 V33 H24 Z" fill="#1A73E8"/>
+  <circle cx="45" cy="45" r="16" fill="#FB8C00" stroke="#37474F" stroke-width="3"/>
+  <path d="M38 34 H46.5 C51 34 53.5 36.3 53.5 39.6 C53.5 41.9 52.2 43.4 50.4 44.1 C52.8 44.7 54.5 46.6 54.5 49.4 C54.5 53.4 51.6 56 47 56 H38 Z M42.5 38 V42.8 H46.2 C48 42.8 49 41.9 49 40.4 C49 38.9 48 38 46.2 38 Z M42.5 46.6 V52 H46.6 C48.6 52 49.8 51 49.8 49.3 C49.8 47.6 48.6 46.6 46.6 46.6 Z" fill="#FFFFFF" fill-rule="evenodd" stroke="#37474F" stroke-width="2" stroke-linejoin="round"/>
+</svg>

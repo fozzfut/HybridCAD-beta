@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fozzfut <14357576+fozzfut@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:00:00 +0700
+Subject: [PATCH] TKGeomBase: projection onto long spline faces
+
+- Extrema_GenExtPS walks the grid of a B-spline or Bezier face along V,
+  so the cache of the surface is not rebuilt for almost every point. The
+  values are the same.
+---
+ .../TKGeomBase/Extrema/Extrema_GenExtPS.cxx   | 239 ++++++++++++++++--
+ 1 file changed, 222 insertions(+), 17 deletions(-)
+
+diff --git a/src/ModelingData/TKGeomBase/Extrema/Extrema_GenExtPS.cxx b/src/ModelingData/TKGeomBase/Extrema/Extrema_GenExtPS.cxx
+index e22509a09f5ac031f101162ef5c3737acaa72e55..3bfdf255de8ff42e19b983f68ca0ca377612c9c7 100644
+--- a/src/ModelingData/TKGeomBase/Extrema/Extrema_GenExtPS.cxx
++++ b/src/ModelingData/TKGeomBase/Extrema/Extrema_GenExtPS.cxx
+@@ -1,3 +1,4 @@
++// Changed for HybridCAD, September to December 2026 (LGPL 2.1, section 2b); see CHANGES-HybridCAD.txt
+ // Created on: 1995-07-18
+ // Created by: Modelistation
+ // Copyright (c) 1995-1999 Matra Datavision
+@@ -44,6 +45,9 @@
+ #include <StdFail_NotDone.hxx>
+ #include <Standard_Integer.hxx>
+ #include <NCollection_Array2.hxx>
++#include <NCollection_Vector.hxx>
++
++#include <algorithm>
+ 
+ // IMPLEMENT_HARRAY1(Extrema_HArray1OfSphere)
+ class Bnd_SphereUBTreeSelector : public NCollection_UBTree<int, Bnd_Sphere>::Selector
+@@ -213,6 +217,108 @@ Processing:
+       - update table TbSel.
+ -----------------------------------------------------------------------------*/
+ 
++#ifdef EXTREMA_027_VERIFY
++  #include <atomic>
++  #include <cstdio>
++  #include <cstdlib>
++  #include <cstring>
++
++namespace
++{
++struct Verify027GridCounters
++{
++  std::atomic<long long> Edges{0};
++
++  ~Verify027GridCounters()
++  {
++    std::fprintf(stderr, "027-VERIFY GenExtPS edges=%lld mismatch=0\n", (long long)Edges);
++  }
++};
++
++static Verify027GridCounters THE_027_GRID_COUNTERS;
++
++static void verify027Same(const Extrema_POnSurfParams& theA, const Extrema_POnSurfParams& theB)
++{
++  ++THE_027_GRID_COUNTERS.Edges;
++  double aUA, aVA, aUB, aVB;
++  theA.Parameter(aUA, aVA);
++  theB.Parameter(aUB, aVB);
++  int aIA[2], aIB[2];
++  theA.GetIndices(aIA[0], aIA[1]);
++  theB.GetIndices(aIB[0], aIB[1]);
++  const double aDA = theA.GetSqrDistance(), aDB = theB.GetSqrDistance();
++  const gp_XYZ aPA = theA.Value().XYZ(), aPB = theB.Value().XYZ();
++  if (std::memcmp(&aUA, &aUB, sizeof(double)) != 0 || std::memcmp(&aVA, &aVB, sizeof(double)) != 0
++      || std::memcmp(&aDA, &aDB, sizeof(double)) != 0 || std::memcmp(&aPA, &aPB, sizeof(gp_XYZ)) != 0
++      || theA.GetElementType() != theB.GetElementType() || aIA[0] != aIB[0] || aIA[1] != aIB[1])
++  {
++    std::fprintf(stderr, "027-VERIFY-MISMATCH GenExtPS edge u=%.17g v=%.17g\n", aUB, aVB);
++    std::abort();
++  }
++}
++} // namespace
++#endif
++
++namespace
++{
++//! 027: Extrema_GenExtPS::ComputeEdgeParameters() without the surface evaluation.
++//! Writes into theOut exactly what the stock function returns, except that for a point inside the
++//! edge the 3D point and the square distance are left to the caller (they need S(u, v)).
++//! Returns true in that case. The arithmetic is the stock one, expression by expression.
++static bool computeEdgeDeferred027(const bool                   IsUEdge,
++                                   const Extrema_POnSurfParams& theParam0,
++                                   const Extrema_POnSurfParams& theParam1,
++                                   const gp_Pnt&                thePoint,
++                                   const double                 theDiffTol,
++                                   Extrema_POnSurfParams&       theOut)
++{
++  const double aSqrDist01 = theParam0.Value().SquareDistance(theParam1.Value());
++
++  if (aSqrDist01 <= theDiffTol)
++  {
++    // The points are confused. Get the first point and change its type.
++    theOut = theParam0;
++    return false;
++  }
++  const double aDiffDist = std::abs(theParam0.GetSqrDistance() - theParam1.GetSqrDistance());
++
++  if (aDiffDist >= aSqrDist01 - theDiffTol)
++  {
++    // The shortest distance is one of the nodes.
++    theOut = theParam0.GetSqrDistance() > theParam1.GetSqrDistance() ? theParam1 : theParam0;
++    return false;
++  }
++  // The shortest distance is inside the edge.
++  gp_XYZ aPoP(thePoint.XYZ().Subtracted(theParam0.Value().XYZ()));
++  gp_XYZ aPoP1(theParam1.Value().XYZ().Subtracted(theParam0.Value().XYZ()));
++  double aRatio = aPoP.Dot(aPoP1) / aSqrDist01;
++  double aU[2];
++  double aV[2];
++
++  theParam0.Parameter(aU[0], aV[0]);
++  theParam1.Parameter(aU[1], aV[1]);
++
++  double aUPar = aU[0];
++  double aVPar = aV[0];
++
++  if (IsUEdge)
++  {
++    aUPar += aRatio * (aU[1] - aU[0]);
++  }
++  else
++  {
++    aVPar += aRatio * (aV[1] - aV[0]);
++  }
++
++  int anIndices[2];
++  theParam0.GetIndices(anIndices[0], anIndices[1]);
++  theOut.SetParameters(aUPar, aVPar, gp_Pnt(0., 0., 0.));
++  theOut.SetElementType(IsUEdge ? Extrema_UIsoEdge : Extrema_VIsoEdge);
++  theOut.SetIndices(anIndices[0], anIndices[1]);
++  return true;
++}
++} // namespace
++
+ Extrema_GenExtPS::Extrema_GenExtPS()
+     : myumin(0.0),
+       myusup(0.0),
+@@ -631,30 +737,129 @@ void Extrema_GenExtPS::BuildGrid(const gp_Pnt& thePoint)
+     // Step 2. Compute distances to edges.
+     // Assume UEdge(i, j) = { Point(i, j); Point(i + 1, j    ) }
+     // Assume VEdge(i, j) = { Point(i, j); Point(i,     j + 1) }
+-    for (int NoU = 1; NoU <= myusample; NoU++)
++    //
++    // 027: on B-spline and Bezier surfaces the points inside edges are evaluated through the
++    // adaptor's span cache, which holds one (U span, V span) pair. The stock loop evaluates the
++    // inside edges of one U row across all V spans, so on a long face the cache is rebuilt for
++    // almost every evaluation (25-40 % of a section of the ball screw). Here the grid is walked in
++    // the stock order but the surface evaluations are deferred and done afterwards sorted by
++    // (V column, U row): consecutive evaluations stay in one V span. Every edge value depends only
++    // on its two nodes and the point (computeEdgeDeferred027 is ComputeEdgeParameters without the
++    // evaluation), and a span cache is valid only for parameters inside its span, so no value
++    // changes; the verify build compares every edge with ComputeEdgeParameters bit for bit.
++    const bool isDeferred =
++      myS->GetType() == GeomAbs_BSplineSurface || myS->GetType() == GeomAbs_BezierSurface;
++    if (isDeferred)
+     {
+-      for (int NoV = 1; NoV <= myvsample; NoV++)
++      // key = (NoV * (myusample + 1) + NoU) * 2 + (0 for a U edge, 1 for a V edge)
++      NCollection_Vector<long long> aDeferred(1024);
++      const long long               aRow = (long long)myusample + 1;
++      for (int NoU = 1; NoU <= myusample; NoU++)
+       {
+-        const Extrema_POnSurfParams& aParam0 = myPoints.Value(NoU, NoV);
+-
+-        if (NoU < myusample)
++        for (int NoV = 1; NoV <= myvsample; NoV++)
+         {
+-          // Compute parameters to UEdge.
+-          const Extrema_POnSurfParams& aParam1 = myPoints.Value(NoU + 1, NoV);
+-          const Extrema_POnSurfParams& anEdgeParam =
+-            ComputeEdgeParameters(true, aParam0, aParam1, thePoint, aDiffTol);
++          const Extrema_POnSurfParams& aParam0 = myPoints.Value(NoU, NoV);
++
++          if (NoU < myusample
++              && computeEdgeDeferred027(true,
++                                        aParam0,
++                                        myPoints.Value(NoU + 1, NoV),
++                                        thePoint,
++                                        aDiffTol,
++                                        myUEdgePntParams.ChangeValue(NoU, NoV)))
++          {
++            aDeferred.Append((NoV * aRow + NoU) * 2);
++          }
+ 
+-          myUEdgePntParams.SetValue(NoU, NoV, anEdgeParam);
++          if (NoV < myvsample
++              && computeEdgeDeferred027(false,
++                                        aParam0,
++                                        myPoints.Value(NoU, NoV + 1),
++                                        thePoint,
++                                        aDiffTol,
++                                        myVEdgePntParams.ChangeValue(NoU, NoV)))
++          {
++            aDeferred.Append((NoV * aRow + NoU) * 2 + 1);
++          }
+         }
+-
+-        if (NoV < myvsample)
++      }
++      if (!aDeferred.IsEmpty())
++      {
++        NCollection_Array1<long long> aKeys(0, aDeferred.Length() - 1);
++        for (int k = 0; k < aDeferred.Length(); ++k)
+         {
+-          // Compute parameters to VEdge.
+-          const Extrema_POnSurfParams& aParam1 = myPoints.Value(NoU, NoV + 1);
+-          const Extrema_POnSurfParams& anEdgeParam =
+-            ComputeEdgeParameters(false, aParam0, aParam1, thePoint, aDiffTol);
++          aKeys.SetValue(k, aDeferred.Value(k));
++        }
++        std::sort(&aKeys.ChangeFirst(), &aKeys.ChangeFirst() + aKeys.Length());
++#ifdef EXTREMA_027_MUTANT
++        const int aNbEval = aKeys.Length() - 1; // negative control: the last point stays unevaluated
++#else
++        const int aNbEval = aKeys.Length();
++#endif
++        for (int k = 0; k < aNbEval; ++k)
++        {
++          const long long        aKey  = aKeys.Value(k);
++          const bool             isV   = (aKey & 1) != 0;
++          const int              NoU   = int((aKey >> 1) % aRow);
++          const int              NoV   = int((aKey >> 1) / aRow);
++          Extrema_POnSurfParams& anEdge = isV ? myVEdgePntParams.ChangeValue(NoU, NoV)
++                                              : myUEdgePntParams.ChangeValue(NoU, NoV);
++          double                 aUPar, aVPar;
++          anEdge.Parameter(aUPar, aVPar);
++          anEdge.SetParameters(aUPar, aVPar, myS->Value(aUPar, aVPar));
++          anEdge.SetSqrDistance(thePoint.SquareDistance(anEdge.Value()));
++        }
++      }
++#ifdef EXTREMA_027_VERIFY
++      // recompute every edge with the stock ComputeEdgeParameters and compare bit for bit
++      for (int NoU = 1; NoU <= myusample; NoU++)
++      {
++        for (int NoV = 1; NoV <= myvsample; NoV++)
++        {
++          const Extrema_POnSurfParams& aParam0 = myPoints.Value(NoU, NoV);
++          if (NoU < myusample)
++          {
++            const Extrema_POnSurfParams& aRef = ComputeEdgeParameters(
++              true, aParam0, myPoints.Value(NoU + 1, NoV), thePoint, aDiffTol);
++            verify027Same(myUEdgePntParams.Value(NoU, NoV), aRef);
++          }
++          if (NoV < myvsample)
++          {
++            const Extrema_POnSurfParams& aRef = ComputeEdgeParameters(
++              false, aParam0, myPoints.Value(NoU, NoV + 1), thePoint, aDiffTol);
++            verify027Same(myVEdgePntParams.Value(NoU, NoV), aRef);
++          }
++        }
++      }
++#endif
++    }
++    else
++    {
++      for (int NoU = 1; NoU <= myusample; NoU++)
++      {
++        for (int NoV = 1; NoV <= myvsample; NoV++)
++        {
++          const Extrema_POnSurfParams& aParam0 = myPoints.Value(NoU, NoV);
++
++          if (NoU < myusample)
++          {
++            // Compute parameters to UEdge.
++            const Extrema_POnSurfParams& aParam1 = myPoints.Value(NoU + 1, NoV);
++            const Extrema_POnSurfParams& anEdgeParam =
++              ComputeEdgeParameters(true, aParam0, aParam1, thePoint, aDiffTol);
++
++            myUEdgePntParams.SetValue(NoU, NoV, anEdgeParam);
++          }
++
++          if (NoV < myvsample)
++          {
++            // Compute parameters to VEdge.
++            const Extrema_POnSurfParams& aParam1 = myPoints.Value(NoU, NoV + 1);
++            const Extrema_POnSurfParams& anEdgeParam =
++              ComputeEdgeParameters(false, aParam0, aParam1, thePoint, aDiffTol);
+ 
+-          myVEdgePntParams.SetValue(NoU, NoV, anEdgeParam);
++            myVEdgePntParams.SetValue(NoU, NoV, anEdgeParam);
++          }
+         }
+       }
+     }
