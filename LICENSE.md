@@ -10,7 +10,7 @@
 | my changes in Open CASCADE Technology | [`patches/occt-8.0.1`](patches/occt-8.0.1) | **open source**: GNU LGPL 2.1 with the Open CASCADE exception |
 | the texts and pictures of these pages | here | Copyright (c) 2026 Ilia Sidorov, all rights reserved; you may quote them with a link |
 
-The texts of the LGPL and of the exception are in [`patches/LICENSES`](patches/LICENSES). The installer of the beta, which I give on request, also has the [terms for testers](BETA-TERMS.md).
+The texts of the LGPL and of the exception are in [`patches/LICENSES`](patches/LICENSES). The program in [Releases](https://github.com/fozzfut/HybridCAD-beta/releases) also has the [terms of the beta](BETA-TERMS.md).
 
 For a licence for work write to me: [iliasidorov.com](https://iliasidorov.com/#contact).
 
@@ -24,6 +24,6 @@ For a licence for work write to me: [iliasidorov.com](https://iliasidorov.com/#c
 | мои изменения в Open CASCADE Technology | [`patches/occt-8.0.1`](patches/occt-8.0.1) | **открытый код**: GNU LGPL 2.1 с исключением Open CASCADE |
 | тексты и картинки этих страниц | здесь | © 2026 Илья Сидоров, все права защищены; цитировать можно, со ссылкой |
 
-Тексты LGPL и исключения лежат в [`patches/LICENSES`](patches/LICENSES). У установщика беты, который я даю по запросу, есть ещё [условия для тестеров](BETA-TERMS.ru.md). Силу имеют английские тексты.
+Тексты LGPL и исключения лежат в [`patches/LICENSES`](patches/LICENSES). У программы в [Releases](https://github.com/fozzfut/HybridCAD-beta/releases) есть ещё [условия беты](BETA-TERMS.ru.md). Силу имеют английские тексты.
 
 За лицензией для работы напишите мне: [iliasidorov.com](https://iliasidorov.com/ru/#contact).

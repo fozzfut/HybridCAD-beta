@@ -8,7 +8,7 @@ This is what HybridCAD adds to FreeCAD: the ribbon, the modelling operations, th
 
 ## How to use it
 
-- The easy way is [the installer](../README.md#ask-for-the-installer): everything in it is ready.
+- The easy way is [the installer](../README.md#install): everything in it is ready.
 - To build HybridCAD yourself, build FreeCAD 26.3, its kernel and its solver with [my patches](../patches/README.md) and copy this folder into the folder `Mod` of that FreeCAD. In a FreeCAD without my patches some operations may refuse or give other results: I do not test that.
 
 ## What is in it
